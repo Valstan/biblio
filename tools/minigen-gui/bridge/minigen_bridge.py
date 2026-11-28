@@ -678,6 +678,11 @@ class Bridge:
         # сортировать по нему было нечего.
         for area in snap.get("areas") or []:
             area["points"] = self._points.get(area["slug"])
+        # ⚠️ Агенты внутри «МиниГена» — **в снимке**, а не отдельным
+        # запросом: мост обслуживает команды по очереди, а снимок и так
+        # идёт каждые 5 секунд. Лишний запрос в очередь ⇒ вкладка
+        # «Настройки» не успевала показать данные (живая флейка 28.11).
+        snap["agent_chats"] = self._agent_chats_view()
         return snap
 
     def cmd_areas_list(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2053,12 +2058,12 @@ class Bridge:
         return agents_mod.agent_state()
 
     # ─────────────────────────────── агенты, запущенные внутри «МиниГена»
-    def cmd_agents_chats(self, args: dict[str, Any]) -> dict[str, Any]:
-        """Агенты, запущенные **внутри** окна (заказ владельца 28.11).
+    def _agent_chats_view(self) -> list[dict[str, Any]]:
+        """Кто запущен внутри «МиниГена»: агенты, их чаты и их вопросы.
 
         ⚠️ Чат можно закрыть — агент от этого не останавливается, а его
-        вопрос («подтвердите действие») виден здесь: закрытый чат не должен
-        прятать вопрос, на который ждут ответа.
+        вопрос («подтвердите действие») виден здесь: закрытый чат не
+        должен прятать вопрос, на который ждут ответа.
         """
         out: list[dict[str, Any]] = []
         for item in agent_chats.load():
@@ -2077,7 +2082,11 @@ class Bridge:
                 "messages": len(chat_store.load(key)),
                 "open": bool(chat),
             })
-        return {"chats": out}
+        return out
+
+    def cmd_agents_chats(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Агенты, запущенные **внутри** окна (заказ владельца 28.11)."""
+        return {"chats": self._agent_chats_view()}
 
     def cmd_agents_chat_open(self, args: dict[str, Any]) -> dict[str, Any]:
         """Запустить агента **внутри** «МиниГена»: чат с ним — в своей вкладке.

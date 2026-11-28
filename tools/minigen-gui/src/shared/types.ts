@@ -654,6 +654,13 @@ export interface Snapshot {
   daemons: DaemonStatus
   stats: Stats
   config_error: string
+  /**
+   * Агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11).
+   *
+   * ⚠️ Едут в снимке, а не отдельным запросом: мост обслуживает команды
+   * по очереди, и лишний запрос в очередь задерживал другие вкладки.
+   */
+  agent_chats?: AgentChat[]
   journal_path: string
   areas_root: string
   daemon_dir: string
