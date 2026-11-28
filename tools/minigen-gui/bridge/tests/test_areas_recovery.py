@@ -155,6 +155,26 @@ class AreasRecoveryTest(unittest.TestCase):
         self.assertTrue(ok, err)
         self.assertEqual(self.read_slugs(), ["одна", "две"])
 
+    def test_write_allows_a_shrinking_list_when_the_owner_deletes(self) -> None:
+        """⚠️ Промт КАРМАНА #208: удаление агента — решение владельца ⇒ список
+        **может** сократиться. Страховка «не уменьшать» не должна мешать."""
+        self.write_config([{"slug": "одна", "title": "Одна"},
+                           {"slug": "две", "title": "Две"}])
+        ok, err = state.write_projects({"projects": [{"slug": "одна"}]},
+                                       allow_shrink=True)
+        self.assertTrue(ok, err)
+        self.assertEqual(self.read_slugs(), ["одна"])
+
+    def test_selfheal_does_not_resurrect_a_deleted_area(self) -> None:
+        """⚠️ Резервная копия не должна воскресить удалённого агента."""
+        self.write_config([{"slug": "был", "title": "Был"}])
+        state.write_projects(state.read_projects())        # ⇒ копия = «был»
+        ok, _err = state.write_projects({"projects": []}, allow_shrink=True)
+        self.assertTrue(ok)
+        res = state.areas_selfheal(force=True)
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(self.read_slugs(), [], "удалённый агент воскрес")
+
     # ── 4) самовосстановление по машине ─────────────────────────────────
     def test_selfheal_rebuilds_the_list_from_the_local_folders(self) -> None:
         """Каталог области (`p-<имя>`) — и есть область на этой машине."""

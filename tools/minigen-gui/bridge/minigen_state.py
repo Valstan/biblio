@@ -415,10 +415,10 @@ def merged_projects() -> list[dict[str, Any]]:
 
     for project in (cfg.get("projects") or []):
         add(project)
-    backup, _err = _read_json(backup_path())
-    if backup:
-        for project in (backup.get("projects") or []):
-            add(project)
+    # ⚠️ Резервная копия сюда **не подмешивается**: `read_projects()` уже
+    # вернул её вместо конфига, когда конфиг потерян (восстановление). Если
+    # же конфиг на месте — он истина, и подмешивание копии воскресило бы
+    # удалённого агента (промт КАРМАНА #208: удаление — решение владельца).
     for slug in local_area_slugs():
         add({"slug": slug})
     # У области без рабочей папки берём папку из реестра (у агента она есть).
