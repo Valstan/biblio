@@ -101,8 +101,10 @@ describe('сторож на переключатели списка област
   })
 
   it('работающий агент помечен цветом всей строки', () => {
-    // класс строки + правило в стилях: фон отличается от обычной строки
-    expect(tab).toContain("area.running ? 'row-running'")
+    // класс строки + правило в стилях: фон отличается от обычной строки.
+    // ⚠️ Объединённая вкладка берёт признак из своей строки (`row.live`),
+    // поэтому ищем по существу, а не по точному тексту.
+    expect(tab).toMatch(/running \? 'row-running'/)
     expect(styles).toContain('tr.row-running')
     expect(styles).toContain('table.grid tbody tr.row-running > td')
   })

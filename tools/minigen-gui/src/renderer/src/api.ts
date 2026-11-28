@@ -99,6 +99,7 @@ export const api = {
   deleteAgentPlan: (slug: string) => call<AgentDeletePlan>('areas.delete_agent', { slug }),
   deleteAgent: (slug: string) =>
     call<AgentDeleteResult>('areas.delete_agent', { slug, confirm: true }),
+  /**
    * Пересобрать список областей по машине (после потери локального
    * конфига): конфиг, его копия, каталоги данных и реестр агентов.
    */
