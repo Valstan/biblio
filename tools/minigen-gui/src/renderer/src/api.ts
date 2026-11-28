@@ -98,6 +98,11 @@ export const api = {
   deleteAgentPlan: (slug: string) => call<AgentDeletePlan>('areas.delete_agent', { slug }),
   deleteAgent: (slug: string) =>
     call<AgentDeleteResult>('areas.delete_agent', { slug, confirm: true }),
+   * Пересобрать список областей по машине (после потери локального
+   * конфига): конфиг, его копия, каталоги данных и реестр агентов.
+   */
+  areasRebuild: () =>
+    call<{ ok: boolean; error?: string; areas?: number; added?: string[] }>('areas.rebuild'),
   sessions: (slug: string) => call<{ sessions: unknown[] }>('sessions.list', { slug }),
   networkCheck: () => call<NetworkState>('network.check'),
   journal: (params: { limit?: number; contains?: string; tag?: string }) =>
