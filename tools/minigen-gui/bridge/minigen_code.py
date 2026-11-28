@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -139,6 +140,49 @@ def _worktrees_dir() -> Path:
 
 WORKTREES = _worktrees_dir()
 STATE_FILE = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui" / "fix-worktree.json"
+
+#: Репозиторий программы (по умолчанию) — для сравнения при подмене.
+DEFAULT_REPO = REPO
+#: Файл состояния правки программы (как раньше).
+DEFAULT_STATE_FILE = STATE_FILE
+#: Папка файлов состояния по репозиториям (у каждого агента — свой).
+STATE_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui" / "worktrees"
+
+
+def _state_file_for(repo: Path) -> Path:
+    """Файл состояния правки — **свой на репозиторий**.
+
+    ⚠️ Два агента, работающие рядом, не должны делить одну правку: у каждого
+    свой файл состояния (и своя папка worktree'ов).
+    """
+    try:
+        same = Path(repo).resolve() == DEFAULT_REPO.resolve()
+    except OSError:
+        same = False
+    if same:
+        return DEFAULT_STATE_FILE
+    digest = hashlib.sha256(str(Path(repo)).encode("utf-8")).hexdigest()[:12]
+    return STATE_DIR / ("%s.json" % digest)
+
+
+@contextlib.contextmanager
+def workspace(repo: Path):
+    """Работать в другом репозитории — агент в своём (заказ владельца 28.11).
+
+    ⚠️ `REPO`, `WORKTREES` и `STATE_FILE` — модульные. Команды моста идут
+    **по очереди**, поэтому подмена на время команды не наезжает на чужую
+    работу. Отдельная правда тут же разошлась бы с «правкой программы»
+    (как «Режим» с «Автоматом»).
+    """
+    global REPO, WORKTREES, STATE_FILE
+    old = (REPO, WORKTREES, STATE_FILE)
+    REPO = Path(repo)
+    WORKTREES = _worktrees_dir()
+    STATE_FILE = _state_file_for(REPO)
+    try:
+        yield REPO
+    finally:
+        REPO, WORKTREES, STATE_FILE = old
 
 MAX_READ = 60_000
 MAX_FILES_LISTED = 400

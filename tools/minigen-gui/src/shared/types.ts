@@ -170,6 +170,31 @@ export interface GeneInstalled {
   rating?: GeneRating
 }
 
+/**
+ * Агент, запущенный **внутри** «МиниГена» (заказ владельца 28.11).
+ *
+ * ⚠️ Чат с агентом можно закрыть — агент от этого не останавливается, а его
+ * вопрос («подтвердите действие») виден в списке: закрытый чат не должен
+ * прятать вопрос, на который ждут ответа.
+ */
+export interface AgentChat {
+  /** Ключ чата: `agent:<слаг>`. */
+  key: string
+  slug: string
+  title: string
+  /** Область агента (где его вход). */
+  area: string
+  /** Рабочее место агента (его репозиторий). */
+  repo: string
+  started_at: number
+  /** Ожидающий вопрос агента (если есть). */
+  pending?: PendingAction | null
+  /** Сколько реплик в переписке. */
+  messages: number
+  /** Чат открыт в окне прямо сейчас. */
+  open: boolean
+}
+
 /** Подсказки наработок. */
 export interface GeneSuggestions {
   suggestions: GeneSuggestion[]

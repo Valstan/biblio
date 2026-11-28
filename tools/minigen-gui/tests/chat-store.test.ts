@@ -102,3 +102,50 @@ describe('ожидающее подтверждение и занятость', 
     expect(chatStore.getPending()).toBeUndefined()
   })
 })
+
+/**
+ * Чатов теперь несколько (заказ владельца 28.11): «Управляющий» и агенты,
+ * запущенные внутри «МиниГена». У каждого — своя переписка, своё
+ * подтверждение и своя занятость: вопрос агента не должен путаться с
+ * вопросом «Управляющего».
+ */
+describe('чаты: состояние по ключу', () => {
+  const pending: PendingAction = {
+    tool: 'code.commit',
+    args: { branch: 'fix/defect' },
+    reason: 'нужно подтверждение владельца',
+    call_id: 't1'
+  }
+
+  beforeEach(() => {
+    chatStore.reset()
+    chatStore.reset('agent:ideas')
+  })
+
+  it('переписка агента и «Управляющего» — разные', () => {
+    chatStore.setMessages([user], 'agent:ideas')
+    chatStore.setMessages([answer])
+    expect(chatStore.getMessages('agent:ideas')).toEqual([user])
+    expect(chatStore.getMessages()).toEqual([answer])
+  })
+
+  it('вопрос агента не путается с вопросом «Управляющего»', () => {
+    chatStore.setPending(pending, 'agent:ideas')
+    expect(chatStore.getPending('agent:ideas')).toEqual(pending)
+    expect(chatStore.getPending()).toBeUndefined()
+  })
+
+  it('очистка одного чата не трогает другой', () => {
+    chatStore.setMessages([user], 'agent:ideas')
+    chatStore.setMessages([answer])
+    chatStore.reset('agent:ideas')
+    expect(chatStore.getMessages('agent:ideas')).toEqual([])
+    expect(chatStore.getMessages()).toEqual([answer])
+  })
+
+  it('занятость у каждого чата своя', () => {
+    chatStore.setBusy(true, 'agent:ideas')
+    expect(chatStore.getBusy('agent:ideas')).toBe(true)
+    expect(chatStore.getBusy()).toBe(false)
+  })
+})

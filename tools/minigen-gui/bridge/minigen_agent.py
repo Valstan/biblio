@@ -247,12 +247,28 @@ class Agent:
     def __init__(self, dispatch: Callable[[str, dict[str, Any]], Any],
                  tools: list[dict[str, Any]],
                  token_provider: Callable[[str], str] | None = None,
-                 settings_provider: Callable[[], dict[str, Any]] | None = None):
+                 settings_provider: Callable[[], dict[str, Any]] | None = None,
+                 system_provider: Callable[[], str] | None = None):
         self.dispatch = dispatch
         self.tools = tools
         self.token_provider = token_provider
         self.settings_provider = settings_provider
+        # ⚠️ Свой системный промпт — у агента это **его конституция**
+        # (AGENTS.md из его репозитория), а не устройство программы
+        # (заказ владельца 28.11: «чат с агентом»).
+        self.system_provider = system_provider
         self.pending: dict[str, Any] | None = None
+
+    def _system(self) -> str:
+        """Системный промпт этого агента (по умолчанию — knowledge-pack)."""
+        if self.system_provider:
+            try:
+                text = str(self.system_provider() or "").strip()
+                if text:
+                    return text
+            except Exception:  # noqa: BLE001 — промпт не должен ронять ход
+                pass
+        return system_prompt()
 
     # ── низкий уровень ──
     def _tool_payload(self, tools: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -385,7 +401,7 @@ class Agent:
             council_text = str(outcome.get("council_text") or "")
             decision = outcome.get("decision") or {}
             messages = outcome.get("history") or messages
-        system = system_prompt()
+        system = self._system()
         if note.strip():
             system = "%s\n\n%s" % (system, note.strip())
         result = self._loop(messages, cfg, [], budget=budget, system=system)
@@ -843,7 +859,7 @@ class Agent:
         messages.append({"role": "user",
                          "content": "владелец подтвердил действие, продолжай."})
         cfg = pending.get("cfg") or self._model_config(area_slug, model)
-        return self._loop(messages, cfg, calls)
+        return self._loop(messages, cfg, calls, system=self._system())
 
     # ─────────────────────────────── ожидающее подтверждение (промт #129)
 

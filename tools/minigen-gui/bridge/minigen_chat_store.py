@@ -44,9 +44,23 @@ def _now() -> int:
     return int(time.time() * 1000)
 
 
-def path() -> Path:
-    """Где лежит история (путь — наружу можно: секретов в файле нет)."""
-    return HISTORY_FILE
+def path(key: str = "") -> Path:
+    """Где лежит история (путь — наружу можно: секретов в файле нет).
+
+    ⚠️ **Свой файл на чат** (заказ владельца 28.11: «чаты с агентами
+    организуй в МиниГене»): у каждого агента своя переписка — её можно
+    закрыть и открыть позже, и работа агента от этого не страдает. Чат
+    «Управляющего» (ключ пустой) живёт в старом файле — как было.
+    """
+    if not key:
+        return HISTORY_FILE
+    return HISTORY_FILE.parent / ("chat-history-%s.json" % _file_key(key))
+
+
+def _file_key(key: str) -> str:
+    """Ключ чата → безопасное имя файла (только буквы, цифры, «-», «_»)."""
+    raw = "".join(ch if (ch.isalnum() or ch in "-_") else "-" for ch in str(key or ""))
+    return raw.strip("-") or "chat"
 
 
 def _clean(message: Any) -> dict[str, Any] | None:
@@ -95,10 +109,11 @@ def _clean(message: Any) -> dict[str, Any] | None:
     return out
 
 
-def load() -> list[dict[str, Any]]:
+def load(key: str = "") -> list[dict[str, Any]]:
     """История с диска (пустая — если файла нет или он битый)."""
+    target = path(key)
     try:
-        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     items = data.get("messages") if isinstance(data, dict) else data
@@ -112,8 +127,9 @@ def load() -> list[dict[str, Any]]:
     return out
 
 
-def save(messages: list[dict[str, Any]]) -> bool:
+def save(messages: list[dict[str, Any]], key: str = "") -> bool:
     """Записать историю (атомарно, с пределами). Успех — True."""
+    target = path(key)
     clean: list[dict[str, Any]] = []
     for message in messages or []:
         item = _clean(message)
@@ -127,11 +143,11 @@ def save(messages: list[dict[str, Any]]) -> bool:
         clean = clean[1:]
         payload = {"version": 1, "updated_at": _now(), "messages": clean}
         text = json.dumps(payload, ensure_ascii=False, indent=2)
-    tmp = HISTORY_FILE.with_suffix(".tmp")
+    tmp = target.with_suffix(".tmp")
     try:
-        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(text, encoding="utf-8")
-        os.replace(str(tmp), str(HISTORY_FILE))
+        os.replace(str(tmp), str(target))
         return True
     except OSError:
         try:
@@ -142,22 +158,23 @@ def save(messages: list[dict[str, Any]]) -> bool:
         return False
 
 
-def append(message: dict[str, Any]) -> list[dict[str, Any]]:
+def append(message: dict[str, Any], key: str = "") -> list[dict[str, Any]]:
     """Дописать реплику в историю и вернуть её целиком."""
     clean = _clean(message)
     if clean is None:
-        return load()
-    items = load()
+        return load(key)
+    items = load(key)
     items.append(clean)
-    save(items)
+    save(items, key)
     return items
 
 
-def clear() -> bool:
+def clear(key: str = "") -> bool:
     """Стереть историю (файл и его содержимое)."""
+    target = path(key)
     try:
-        if HISTORY_FILE.is_file():
-            HISTORY_FILE.unlink()
+        if target.is_file():
+            target.unlink()
     except OSError:
         return False
     return True

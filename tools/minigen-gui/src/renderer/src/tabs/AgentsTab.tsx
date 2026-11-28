@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { AgentsSnapshot, Area, KarmanChannel, Snapshot } from '@shared/types'
+import type { AgentChat, AgentsSnapshot, Area, KarmanChannel, Snapshot } from '@shared/types'
 import { api } from '../api'
 import { verdictClass } from '../format'
 import {
@@ -30,6 +30,12 @@ interface Props {
   snapshot: Snapshot | null
   run: (action: () => Promise<unknown>) => Promise<void>
   busy: boolean
+  /** Агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11). */
+  agentChats: AgentChat[]
+  /** Открыть вкладку чата агента. */
+  onOpenChat: (key: string) => void
+  /** Закрыть вкладку чата агента (агент продолжает работать). */
+  onCloseChat: (key: string) => void
 }
 
 /**
@@ -55,10 +61,21 @@ interface Props {
  * Окно **ничего не дублирует**: данные спрашиваются у моста командами
  * `agents.list`, `karman.status`, `areas.list` и `areas.rebuild`.
  */
-export default function AgentsTab({ areas, snapshot, run, busy }: Props) {
+export default function AgentsTab({
+  areas,
+  snapshot,
+  run,
+  busy,
+  agentChats,
+  onOpenChat,
+  onCloseChat
+}: Props) {
   const [registry, setRegistry] = useState<AgentsSnapshot | null>(null)
   const [channel, setChannel] = useState<KarmanChannel | null>(null)
   const [note, setNote] = useState('')
+  // Занятость наших действий (проводимых в этом окне): отдельна от занятости
+  // моста, которая приходит props'ом.
+  const [working, setWorking] = useState(false)
   const [creatingAgent, setCreatingAgent] = useState(false)
   const [creatingArea, setCreatingArea] = useState(false)
   const [draft, setDraft] = useState<AgentDraft>({ slug: '', title: '', role: '' })
@@ -275,6 +292,71 @@ export default function AgentsTab({ areas, snapshot, run, busy }: Props) {
     )
   }
 
+  /**
+   * Запуск агента: **где** он будет работать (заказ владельца 28.11).
+   *
+   * - «ОК» ⇒ **внутри «МиниГена»**: своя вкладка с чатом с агентом, десктоп
+   *   Минимакса не нужен;
+   * - «Отмена» ⇒ в **десктопе Минимакса** (как раньше).
+   *
+   * ⚠️ Один агент — одна сессия: повторный запуск открывает ту же переписку,
+   * а не заводит вторую. Параллельная работа — **ещё один агент**.
+   */
+  const startAgent = async (row: MergedRow) => {
+    const slug = row.agent?.slug ?? ''
+    if (!slug) {
+      await run(() => api.start(row.area))
+      return
+    }
+    const inside = window.confirm(
+      `Запустить агента «${row.title}»?\n\n` +
+      'ОК — внутри «МиниГена»: своя вкладка с чатом, десктоп Минимакса не нужен.\n' +
+      'Отмена — в десктопе Минимакса (как раньше).'
+    )
+    if (!inside) {
+      await run(() => api.start(row.area))
+      return
+    }
+    setWorking(true)
+    try {
+      const res = await api.agentsChatOpen(slug)
+      if (res.error) {
+        setNote(res.error)
+        return
+      }
+      setNote(
+        `агент «${res.title || slug}» запущен внутри «МиниГена» — чат с ним в своей вкладке`
+      )
+      if (res.key) onOpenChat(res.key)
+    } catch (err) {
+      setNote(`запуск агента не вышел: ${String((err as Error).message || err)}`)
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  /** Остановить агента внутри «МиниГена» (переписка остаётся). */
+  const stopAgent = async (chat: AgentChat) => {
+    if (!window.confirm(
+      `Остановить агента «${chat.title}»?\n\n` +
+      'Чат закроется, переписка останется. Запустить снова можно в любой момент.'
+    )) return
+    setWorking(true)
+    try {
+      const res = await api.agentsChatStop(chat.slug)
+      if (res.error) {
+        setNote(res.error)
+        return
+      }
+      onCloseChat(chat.key)
+      setNote(`агент «${chat.title}» остановлен`)
+    } catch (err) {
+      setNote(`не остановили: ${String((err as Error).message || err)}`)
+    } finally {
+      setWorking(false)
+    }
+  }
+
   const restoreRegistry = async () => {
     if (!window.confirm(
       'Вернуть локальную копию реестра к состоянию GitHub?\n\n' +
@@ -479,6 +561,63 @@ export default function AgentsTab({ areas, snapshot, run, busy }: Props) {
         <p className="muted small">{registrySummary(registry)}</p>
       </div>
 
+      {/* ⚠️ Агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11).
+          Закрытый чат не останавливает агента: работа идёт, переписка
+          сохраняется — и вопрос агента («подтвердите действие») виден здесь. */}
+      <div className="card">
+        <h3>Агенты внутри «МиниГена»</h3>
+        {agentChats.length === 0 ? (
+          <p className="muted small">
+            Ни один агент не запущен внутри «МиниГена». Кнопка «Старт» у
+            агента спросит, где его запустить: внутри «МиниГена» (своя
+            вкладка с чатом) или в десктопе Минимакса.
+          </p>
+        ) : (
+          <table className="grid compact">
+            <thead>
+              <tr>
+                <th>Агент</th>
+                <th>Область (вход)</th>
+                <th>Рабочее место</th>
+                <th>Переписка</th>
+                <th>Действия</th>
+              </tr>
+            </thead>
+            <tbody>
+              {agentChats.map((chat) => (
+                <tr key={chat.key}>
+                  <td>
+                    <div className="title">{chat.title}</div>
+                    <div className="muted small">{chat.slug}</div>
+                    {chat.pending && (
+                      <div className="muted small">ждёт вашего ответа</div>
+                    )}
+                  </td>
+                  <td className="muted small">{chat.area || '—'}</td>
+                  <td className="muted small">{chat.repo || '—'}</td>
+                  <td className="muted small">{chat.messages} реплик</td>
+                  <td className="actions">
+                    <button className="ghost" onClick={() => onOpenChat(chat.key)}>
+                      Открыть чат
+                    </button>
+                    <button className="ghost" onClick={() => onCloseChat(chat.key)}>
+                      Закрыть чат
+                    </button>
+                    <button
+                      className="ghost"
+                      disabled={working}
+                      onClick={() => void stopAgent(chat)}
+                    >
+                      Остановить
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
       <table className="grid">
         <thead>
           <tr>
@@ -523,7 +662,16 @@ export default function AgentsTab({ areas, snapshot, run, busy }: Props) {
                 <td className="actions">
                   {row.live ? (
                     <>
-                      <button className="ghost" disabled={busy} onClick={() => void run(() => api.start(row.area))}>
+                      <button
+                        className="ghost"
+                        disabled={busy}
+                        onClick={() => void (row.agent ? startAgent(row) : run(() => api.start(row.area)))}
+                        title={
+                          row.agent
+                            ? 'Спросим, где запускать: внутри «МиниГена» или в десктопе Минимакса'
+                            : 'Запустить область (десктоп Минимакса)'
+                        }
+                      >
                         Старт
                       </button>
                       <button className="ghost" disabled={busy} onClick={() => void run(() => api.stop(row.area))}>
