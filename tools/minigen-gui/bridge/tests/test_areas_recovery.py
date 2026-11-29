@@ -175,6 +175,31 @@ class AreasRecoveryTest(unittest.TestCase):
         self.assertTrue(res.get("ok"))
         self.assertEqual(self.read_slugs(), [], "удалённый агент воскрес")
 
+    def test_guard_looks_at_the_live_file_not_at_the_stale_backup(self) -> None:
+        """⚠️ Живой случай 29.11: удалённый агент держал запись запертой.
+
+        Владелец удалил агента (промт КАРМАНА #208) ⇒ запись с `allow_shrink`
+        прошла, а **копия** осталась с прошлым списком. Страховка «не
+        уменьшать список» смотрела и на копию ⇒ любая следующая запись
+        выглядела как уменьшение ⇒ **переключатель водителя не писался ни в
+        одной области** (молча, без ошибки в окне).
+
+        Ориентир страховки — **живой файл**: то, что сейчас на диске.
+        """
+        self.write_config([{"slug": "одна", "title": "Одна"},
+                           {"slug": "orca", "title": "Орка"}])
+        state.write_projects(state.read_projects())        # ⇒ копия = «одна», «orca»
+        ok, err = state.write_projects({"projects": [{"slug": "одна"}]},
+                                       allow_shrink=True)
+        self.assertTrue(ok, err)                           # удаление — решение владельца
+        self.assertTrue(Path(str(self.config) + ".bak").is_file(),
+                        "копии рядом нет — этот случай не проверяется")
+        # …а обычная запись (переключатель водителя) обязана пройти.
+        ok, err = state.write_projects(
+            {"projects": [{"slug": "одна", "driver": "automaton"}]})
+        self.assertTrue(ok, err)
+        self.assertEqual(self.read_slugs(), ["одна"])
+
     # ── 4) самовосстановление по машине ─────────────────────────────────
     def test_selfheal_rebuilds_the_list_from_the_local_folders(self) -> None:
         """Каталог области (`p-<имя>`) — и есть область на этой машине."""

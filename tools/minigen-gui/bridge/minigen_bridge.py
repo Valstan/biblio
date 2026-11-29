@@ -2082,11 +2082,17 @@ class Bridge:
         ⚠️ Чат можно закрыть — агент от этого не останавливается, а его
         вопрос («подтвердите действие») виден здесь: закрытый чат не
         должен прятать вопрос, на который ждут ответа.
+
+        ⚠️ `chats` может не быть (мост, собранный без `__init__` — так
+        делает приёмка снимка): тогда смотрим в пустой словарь, а не падаем.
+        Иначе приёмка падала **только на живой машине** (где реестр
+        агентских чатов не пуст), а на CI проходила (реестр пуст).
         """
+        chats = getattr(self, "chats", None) or {}
         out: list[dict[str, Any]] = []
         for item in agent_chats.load():
             key = str(item.get("key") or "")
-            chat = self.chats.get(key)
+            chat = chats.get(key)
             pending = chat["agent"].pending_view() if chat else None
             slug = str(item.get("slug") or agent_chats.slug_of(key))
             out.append({
