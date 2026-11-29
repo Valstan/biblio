@@ -109,7 +109,13 @@ def _own_base() -> str:
 
     Правило **одно** на программу: `core.own_source` (его же зовёт раскатка и
     кнопка «Обновить программу»). Старое ядро — работает как раньше.
+
+    ⚠️ Ref берётся только **существующий**: в чужом репозитории (тесты,
+    временное дерево) `origin/master` может отсутствовать, и `git worktree add`
+    с таким основанием падает («invalid reference»). Тогда — `master`, а если и
+    его нет — `HEAD` (текущий коммит).
     """
+    candidates: list[str] = []
     try:
         import minigen_state as state
         core = state.load_daemons()["core"]
@@ -117,10 +123,14 @@ def _own_base() -> str:
         if fn is not None:
             ref = str((fn(REPO) or {}).get("ref") or "")
             if ref:
-                return ref
+                candidates.append(ref)
     except Exception:  # noqa: BLE001 — правило из ядра, а не из моста
         pass
-    return "master"
+    candidates.extend(["master", "HEAD"])
+    for ref in candidates:
+        if git(["rev-parse", "--verify", "--quiet", ref], REPO).get("ok"):
+            return ref
+    return "HEAD"
 
 
 def refresh_repo() -> Path:
