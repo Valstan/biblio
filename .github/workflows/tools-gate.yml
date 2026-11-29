@@ -84,3 +84,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_carousel_rework_done.py
       - name: Приёмка системы мозга проекта (промт #199)
         run: python3 tools/minimax-project-areas/test_brain_system.py
+      - name: Приёмка «подмена входа не рвёт сессию» (живой случай 29.11)
+        run: python3 tools/minimax-project-areas/test_switch_login_epoch.py

@@ -599,7 +599,19 @@ def build_record(access: str, refresh: str, expires_ms, previous: dict, email: s
         "expiresAtMs": int(expires_ms or (time.time() * 1000 + DEFAULT_TTL_MS)),
         "generation": int(generation if generation is not None
                            else ((previous or {}).get("generation") or 1)),
-        "loginEpoch": str(uuid.uuid4()),
+        # ⚠️ **`loginEpoch` при подмене СОХРАНЯЕТСЯ** (29.11, разбор чужого
+        # опыта «бесшовной смены аккаунта» — и подтверждён по бандлу нашего
+        # же приложения: `hasLoginChanged(auth, loginEpoch)` сверяет эпоху на
+        # **каждом** запросе и при расхождении отдаёт локальный 401
+        # «Authentication session changed.» (десктоп: 50112) ⇒ умирают идущий
+        # turn, субагенты и всё, что поднято после подмены. А токен
+        # подставляется на каждый запрос (`tokenForLogin`) ⇒ при прежней эпохе
+        # следующий запрос просто несёт токен **нового** аккаунта, и работа
+        # продолжается.
+        # Раньше здесь был новый `uuid4()` ⇒ подмена = перелогин ⇒ работа
+        # вставала, и её поднимал сторож сессий. Теперь подмена **живая**.
+        # Новую эпоху заводим только когда прежней нет (первая установка).
+        "loginEpoch": str((previous or {}).get("loginEpoch") or uuid.uuid4()),
     }
     if refresh:
         rec["refreshToken"] = refresh
@@ -616,6 +628,16 @@ def install_pair(area: Path, access: str, refresh: str, expires_ms, email: str =
     store = read_store(area)
     previous = (store.get("records") or {}).get(store_key(area)) or {}
     app = read_app_state(area)
+    # ⚠️ **Сначала проверить токен, потом записывать** (29.11, чужой опыт
+    # «бесшовной смены аккаунта»): подменить заведомо мёртвый токен нельзя —
+    # область останется без живого входа, и лечить придётся отдельно. Раньше
+    # проверка шла **после** записи ⇒ мёртвый токен успевал встать.
+    status, payload = panel(access)
+    alive = status == 200 and (payload.get("base_resp") or {}).get("status_code") == 0
+    if not alive:
+        print("  токен не отвечает панели (%s) — не записываю: область остаётся "
+              "на прежнем входе" % status, file=sys.stderr)
+        return False
     # Новая авторизация = новый вход: поколение выше всего, что видели и стор,
     # и приложение (иначе оно может считать запись устаревшей).
     gen = max(int(previous.get("generation") or 0), int(app.get("generation") or 0)) + 1
@@ -626,9 +648,8 @@ def install_pair(area: Path, access: str, refresh: str, expires_ms, email: str =
     write_app_state(area, record["generation"], record["expiresAtMs"])
     if email or karman_id is not None:
         write_meta(area, email=email, karman_id=karman_id)
-    status, payload = panel(access)
-    ok = status == 200 and (payload.get("base_resp") or {}).get("status_code") == 0
-    cell = today_cell(payload) if ok else {}
+    cell = today_cell(payload) if alive else {}
+    ok = alive
     print("  записано в %s | панель: %s | клетка=%s очки=%s" % (
         area.name, "ок" if ok else "не отвечает (%s)" % status, cell.get("day_no"), cell.get("points")))
     return ok
