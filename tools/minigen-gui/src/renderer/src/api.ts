@@ -211,6 +211,12 @@ export const api = {
     ),
   genesPublish: (payload: { title: string; summary?: string; notes?: string }) =>
     call<GeneActionResult>('genes.publish', payload),
+  /**
+   * Опубликовать **обновление программы** как ген (обмен по модели бактерий:
+   * копии живут отдельно, а новую версию получают геном).
+   */
+  genesPublishUpdate: (payload: { title?: string; notes?: string; from_commit?: string }) =>
+    call<GeneActionResult>('genes.publish_update', payload),
   genesAdopt: (gene: string, title?: string, allowAppearance?: boolean) =>
     call<GeneActionResult>('genes.adopt', {
       gene,

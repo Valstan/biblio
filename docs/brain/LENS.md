@@ -56,13 +56,13 @@
 | Роли совета | `tools/minigen-gui/bridge/council/registry.json` | реестр ролей программы + брифы в `tools/minigen-gui/bridge/council/roles/` |
 | Инструменты | `tools/minigen-gui/bridge/minigen_tools.py` | каталог инструментов встроенной нейросети |
 | Рабочий стол кода | `tools/minigen-gui/bridge/minigen_code.py` | чтение кода, правка в отдельном worktree, проверки, PR, коммит |
-| Гены | `tools/minigen-gui/bridge/minigen_genes.py` | пул наработок: публикация, внедрение, откат, рейтинг, «не ставить» |
+| Гены | `tools/minigen-gui/bridge/minigen_genes.py` | пул наработок: публикация, внедрение, откат, рейтинг, «не ставить»; **обмен обновлениями по модели бактерий**: ген-обновление программы (`program-update`) и «ген внутри гена» (`carries`) |
 | Родословная | `tools/minigen-gui/bridge/minigen_lineage.py` | кто на чём сделан, свой коммит, отметки отката |
 | Карта | `tools/minigen-gui/bridge/minigen_map.py` | карта родословной и пула |
 | Демоны | `tools/minigen-gui/bridge/minigen_daemons.py` | определение демонов, старт/стоп/рестарт |
 | Надзиратель | `tools/minigen-gui/bridge/minigen_lock.py` | ровно один надзиратель демонов (системная блокировка файла) |
 | Установка | `tools/minigen-gui/bridge/minigen_install.py` | установка программы и ярлыков |
-| Обновление | `tools/minigen-gui/bridge/minigen_update.py` | обновление программы «из окна»: своё дерево сборки (`build-src`) → сборка → раскатка |
+| Обновление | `tools/minigen-gui/bridge/minigen_update.py` | обновление программы «из окна»: своя ветка → отдельное дерево сборки (`build-src`) → сборка → раскатка |
 | КАРМАН | `tools/minigen-gui/bridge/minigen_karman.py` | канал промтов раздела `MiniGen` |
 | Промты | `tools/minigen-gui/bridge/minigen_prompts.py` | промты и планы, место хранения |
 | Приём | `tools/minimax-project-areas/minigen_karman_prompts.py` | клиент раздела КАРМАНА `MiniGen` (list/--done) |

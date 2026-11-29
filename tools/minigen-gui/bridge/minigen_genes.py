@@ -405,6 +405,224 @@ def _git_bytes(args: list[str], cwd: Path, timeout: int = 180) -> bytes:
     return proc.stdout or b""
 
 
+def _own_source(repo: Path) -> dict[str, str]:
+    """Откуда эта машина берёт свой код — **одно правило** программы.
+
+    (`core.own_source` — его же зовут раскатка и кнопка «Обновить программу».)
+    """
+    try:
+        import minigen_update
+        source = minigen_update.own_source(repo) or {}
+        if source.get("ref"):
+            return {key: str(source.get(key) or "")
+                    for key in ("ref", "remote", "branch", "kind")}
+    except Exception:  # noqa: BLE001 — правило из ядра, а не из моста
+        pass
+    return {"ref": "origin/master", "remote": "origin", "branch": "master",
+            "kind": ""}
+
+
+UPDATE_GENE_KIND = "program-update"
+
+
+def _published_point() -> str:
+    """Коммит, с которого программа публиковала обновление в прошлый раз."""
+    path = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui" \
+        / "update-gene.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return str((data or {}).get("commit") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def _remember_published_point(commit: str, gene: str) -> None:
+    path = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui" \
+        / "update-gene.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"commit": commit, "gene": gene,
+                                    "at": _now()}, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+    except OSError:
+        pass
+
+
+def publish_update(title: str = "", notes: str = "", from_commit: str = "",
+                   worktree: Path | None = None) -> dict[str, Any]:
+    """Опубликовать **обновление программы** как ген — обмен по модели бактерий.
+
+    ⚠️ **Заказ владельца 29.11: «научи миниген обмениваться обновлениями так
+    же, как бактерии обмениваются своими и чужими заимствованными генами».**
+
+    Бактерия несёт своё ядро и **плазмиду** — маленький кусок чужого кода,
+    который можно передать другому. Так и копия: её ядро — её ветка, а новая
+    версия программы приходит **геном** (предложение), и решение — за
+    человеком.
+
+    Чем этот ген отличается от `genes.publish`:
+    - `genes.publish` — это **текущая незакоммиченная правка** (своя наработка);
+    - `publish_update` — это **уже сделанные коммиты программы** (её версия).
+
+    Ген несёт **цель** (коммит программы и её репозиторий), а копия, беря ген,
+    пересчитывает патч под **свою** базу: своё ядро могло уехать, и чужой
+    патч «с нуля» не пришёлся бы. Поэтому один и тот же ген берут и копии, и
+    программа — как бактерия берёт плазмиду от соседа.
+    """
+    title = (title or "").strip() or "обновление программы"
+    ready, why = _pool_ready()
+    if not ready:
+        return {"error": why}
+    repo = worktree or code.repo_root()
+    if not (repo / ".git").exists():
+        return {"error": "нет репозитория программы"}
+    source = _own_source(repo)
+    ref = source["ref"]
+    target = _git(["rev-parse", "--verify", "--quiet", ref], repo).get("out") or ""
+    if not target:
+        return {"error": "не вижу свою ветку %s — нечего публиковать" % ref}
+    base = (from_commit or "").strip() or _published_point()
+    if not base:
+        return {"error": "не знаю, с какой точки публиковать: скажите, с какого "
+                         "коммита (from_commit) — иначе ген унёс бы всю историю"}
+    if not _git(["rev-parse", "--verify", "--quiet", base], repo).get("ok"):
+        return {"error": "нет такого коммита: %s" % base}
+    diff = _git_bytes(["diff", "%s..%s" % (base, target)], repo)
+    if not diff.strip():
+        return {"error": "с коммита %s изменений нет — публиковать нечего"
+                         % base[:7]}
+    files = [line.strip() for line in
+             (_git(["diff", "--name-only", "%s..%s" % (base, target)],
+                   repo).get("out") or "").splitlines() if line.strip()]
+    data = lineage.instance()
+    gene = gene_id(str(data.get("instance_id") or ""))
+    directory = _manifest(gene).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    remote = source.get("remote") or "origin"
+    slug = _repo_slug(repo, remote)
+    manifest = {
+        "id": gene,
+        "kind": UPDATE_GENE_KIND,
+        "title": title,
+        "summary": "обновление программы: %s → %s (%d файлов)" % (
+            base[:7], target[:7], len(files)),
+        "author": str(data.get("instance_id") or ""),
+        "family": str(data.get("family") or "minigen"),
+        "created_at": _now(),
+        "base_commit": base,
+        "target_commit": target,
+        "target_repo": slug,
+        "target_url": _repo_url(repo, remote),
+        "target_branch": source.get("branch") or "",
+        "files": files,
+        "version": str(data.get("fork_of", {}).get("commit") or ""),
+    }
+    look = appearance_of({"files": files})
+    manifest["appearance"] = {"touches": look["touches"], "files": look["files"]}
+    (directory / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    (directory / "patch.diff").write_bytes(diff)
+    (directory / "notes.md").write_text(
+        (notes or manifest["summary"]).strip()[:MAX_NOTES], encoding="utf-8")
+    local = _local_mode()
+    if is_pool_git():
+        add = _git(["add", "-A", GENES_DIR], pool_dir())
+        if not add.get("ok"):
+            return {"error": "не добавить в индекс: %s" % (add.get("err") or add.get("out"))}
+        commit = _git(["commit", "-m", "gene: %s (%s)" % (title, gene)], pool_dir(),
+                      timeout=180)
+        if not commit.get("ok"):
+            return {"error": "коммит не прошёл: %s" % (commit.get("err") or commit.get("out"))}
+        if not local:
+            push = _git(["push", "origin", "HEAD:refs/heads/pool"], pool_dir(), timeout=300)
+            if not push.get("ok"):
+                return {"error": "пуш в пул не прошёл: %s" % (push.get("err") or push.get("out"))}
+    lineage.published(gene, commit=target[:7], note=title)
+    _append_pool_lineage(gene, "published_update")
+    _remember_published_point(target, gene)
+    if local:
+        return {"ok": True, "gene": gene, "manifest": manifest, "local_only": True,
+                "why": "обновление сохранено только на этой машине: локальный "
+                       "режим, сети нет. Отнесите его соседней копии вручную "
+                       "(genes.export)"}
+    return {"ok": True, "gene": gene, "manifest": manifest,
+            "why": "обновление опубликовано в пул: %s (берут геном, по решению "
+                   "владельца)" % gene}
+
+
+def _repo_slug(repo: Path, remote: str = "origin") -> str:
+    """Репозиторий, из которого взят код: `владелец/имя` (без путей и машин).
+
+    ⚠️ D-038: в пул уходят только имя репозитория и хеши — никаких путей.
+    """
+    url = ""
+    res = _git(["remote", "get-url", remote], repo)
+    if res.get("ok"):
+        url = str(res.get("out") or "")
+    if not url:
+        return ""
+    clean = url.strip()
+    if clean.endswith(".git"):
+        clean = clean[:-4]
+    if clean.startswith("git@"):
+        clean = clean.split(":", 1)[-1]
+    parts = [part for part in clean.replace("://", "/").split("/") if part]
+    if len(parts) >= 2:
+        return "/".join(parts[-2:])
+    return ""
+
+
+def _repo_url(repo: Path, remote: str = "origin") -> str:
+    """Адрес репозитория для `git fetch` — **без учётных данных** (D-038).
+
+    ⚠️ В пул уходит адрес публичного репозитория программы: он и так стоит в
+    письмах и в RUNBOOK, а вот логин с паролем туда попасть не должен.
+    """
+    res = _git(["remote", "get-url", remote], repo)
+    if not res.get("ok"):
+        return ""
+    url = str(res.get("out") or "").strip()
+    if "://" in url:
+        head, _, tail = url.partition("://")
+        host = tail.split("/", 1)[0]
+        if "@" in host:
+            host = host.split("@", 1)[1]
+        url = "%s://%s" % (head, host)
+    return url
+
+
+def _update_patch(manifest: dict[str, Any], repo: Path) -> tuple[bytes, str]:
+    """Патч обновления — **пересчитанный под свою базу**.
+
+    ⚠️ Бактериальная механика: плазмиду берёт тот, у кого своё ядро. Поэтому
+    копия, беря ген-обновление, сама пересчитывает патч от **общего предка**
+    своего кода и кода программы: чужой патч «с нуля» ей не подошёл бы.
+    """
+    target = str(manifest.get("target_commit") or "")
+    if not target:
+        return b"", "ген-обновление без цели"
+    url = str(manifest.get("target_url") or "")
+    if not url:
+        slug = str(manifest.get("target_repo") or "")
+        url = ("https://github.com/%s" % slug) if slug else ""
+    if url:
+        fetch = _git(["fetch", "--quiet", url, target], repo, timeout=600)
+        if not fetch.get("ok"):
+            # сервер может не отдать по хешу — берём ветку
+            branch = str(manifest.get("target_branch") or "") or "master"
+            fetch = _git(["fetch", "--quiet", url, branch], repo, timeout=600)
+            if not fetch.get("ok"):
+                return b"", "не удалось взять код программы: %s" % (
+                    fetch.get("err") or fetch.get("out"))
+    base = _git(["merge-base", "HEAD", target], repo).get("out") or ""
+    if not base:
+        return b"", "не нашёл общей основы с кодом программы — ген не применить"
+    diff = _git_bytes(["diff", "%s..%s" % (base, target)], repo)
+    if not diff.strip():
+        return b"", "с вашей базы в коде программы изменений нет"
+    return diff, base
+
+
 def publish(title: str, summary: str = "", notes: str = "",
             worktree: Path | None = None) -> dict[str, Any]:
     """Опубликовать свою наработку в пул (ветка + push в пул).
@@ -446,6 +664,14 @@ def publish(title: str, summary: str = "", notes: str = "",
     # вид не должен меняться молча, а сюрприз после внедрения — неправило.
     look = appearance_of({"files": files})
     manifest["appearance"] = {"touches": look["touches"], "files": look["files"]}
+    # ⚠️ **Ген внутри гена** (заказ владельца 29.11, модель бактерий): если эта
+    # наработка выросла на **чужом** гене (внедрённом раньше) — ген обязан это
+    # помнить. Иначе сосед не увидит, что забирает не только своё, но и
+    # заимствованное (как бактерия с плазмидой, внутри которой чужая).
+    carries = [str(item.get("id") or "") for item in installed_genes()]
+    carries = [one for one in carries if one]
+    if carries:
+        manifest["carries"] = carries
     (directory / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     # патч — байтами: текстовая запись срезает/ломает переводы строк, и git
@@ -870,6 +1096,14 @@ def adopt(gene: str, title: str = "", allow_appearance: bool = False) -> dict[st
                 "needs_appearance_decision": True,
                 "appearance_files": look["files"],
                 "why": "ген меняет оформление — посмотрите diff и решите"}
+    # ⚠️ **Ген-обновление**: патч пересчитываем под **свою** базу (своё ядро
+    # могло уехать). Как бактерия берёт чужую плазмиду: важна не чужая
+    # упаковка, а своя точка приложения.
+    if str(manifest.get("kind") or "") == UPDATE_GENE_KIND:
+        diff, why = _update_patch(manifest, code.repo_root())
+        if not diff.strip():
+            return {"error": why}
+        patch = diff
     branch_title = title or ("внедрение гена %s: %s" % (gene, manifest.get("title") or gene))
     created = code.create_worktree(branch_title)
     if created.get("error"):

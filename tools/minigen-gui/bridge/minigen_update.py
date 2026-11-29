@@ -321,20 +321,42 @@ def _remote(repo: Path) -> str:
     return remotes[0] if remotes else ""
 
 
-def own_ref(repo: Path) -> str:
-    """Ветка, из которой берёт код **эта** машина (программа или копия).
+def own_source(repo: Path) -> dict[str, str]:
+    """Откуда эта машина берёт код: `ref`, `remote`, `branch`, `kind`.
 
     ⚠️ **Правило одно на программу** — его же зовёт раскатка
-    (`minigen_rollout.py` → `core.own_ref`). Вторая реализация разошлась бы
+    (`minigen_rollout.py` → `core.own_source`). Вторая реализация разошлась бы
     (как «Режим» с «Автоматом»).
 
     ⚠️ Живой случай 28.11: обновление тянуло `upstream/master` — **общий**
     репозиторий программы, — и копия сливалась с ним 1-в-1. Владелец хотел
     наоборот: каждая копия живёт своей жизнью, а чужие наработки приходят
-    **генами** (предложение + решение за человеком). Теперь обновление берёт
-    код **своей** машины: у копии — её собственную ветку `base`.
+    **генами** (предложение + решение за человеком).
 
-    Старое ядро (без `own_ref`) — работает как раньше.
+    ⚠️ Живой случай 29.11 (заказ владельца): копия — **не копия родителя на
+    автомате**. Поэтому правило различает и её рабочую ветку
+    `copies/<идентификатор>`: её код — эта ветка, а не мастер программы.
+
+    Старое ядро (без `own_source`) — работает как раньше.
+    """
+    try:
+        import minigen_state as state
+        core = state.load_daemons()["core"]
+        fn = getattr(core, "own_source", None)
+        if fn is not None:
+            source = fn(repo) or {}
+            if source.get("ref"):
+                return {key: str(source.get(key) or "")
+                        for key in ("ref", "remote", "branch", "kind")}
+    except Exception:  # noqa: BLE001 — правило из ядра, а не из моста
+        pass
+    return {"ref": own_ref(repo), "remote": "", "branch": "", "kind": ""}
+
+
+def own_ref(repo: Path) -> str:
+    """Ветка, из которой берёт код **эта** машина (программа или копия).
+
+    Тонкая обёртка над `own_source` — правило **одно**.
     """
     try:
         import minigen_state as state
@@ -345,6 +367,24 @@ def own_ref(repo: Path) -> str:
     except Exception:  # noqa: BLE001 — правило из ядра, а не из моста
         pass
     return "origin/master"
+
+
+def _source_of(repo: Path) -> tuple[str, str, str]:
+    """Откуда машина берёт код: `(ref, remote, branch)` — с запасным путём.
+
+    ⚠️ Старое ядро (без `own_source`) знает только `own_ref` ⇒ remote и branch
+    неизвестны ⇒ берём их по правилам самого репозитория (иначе окно показало
+    бы «версии нет» там, где всё на месте).
+    """
+    source = own_source(repo)
+    ref = str(source.get("ref") or "")
+    remote = str(source.get("remote") or "")
+    branch = str(source.get("branch") or "")
+    if not remote or not branch:
+        remote, branch = _remote(repo) or "origin", "master"
+        if not ref or "/" not in ref:
+            ref = "%s/%s" % (remote, branch)
+    return ref, remote, branch
 
 
 def installed() -> dict[str, Any]:
@@ -364,8 +404,8 @@ def available() -> dict[str, Any]:
     репозитория» — то самое слияние 1-в-1, которого владелец не хочет.
     """
     repo = repo_dir()
-    ref = own_ref(repo)
-    remote, _, branch = ref.partition("/")
+    source = own_source(repo)
+    ref, remote, branch = _source_of(repo)
     commit = ""
     behind = 0
     if remote and branch:
@@ -376,7 +416,7 @@ def available() -> dict[str, Any]:
             if code == 0 and out.isdigit():
                 behind = int(out)
     return {"commit": commit, "behind": behind, "repo": str(repo),
-            "remote": remote, "ref": ref}
+            "remote": remote, "ref": ref, "kind": source.get("kind", "")}
 
 
 def _cached_available() -> dict[str, Any]:
@@ -440,10 +480,8 @@ def check() -> dict[str, Any]:
     repo = repo_dir()
     if not (repo / ".git").exists():
         return {"ok": False, "why": "исходники программы не найдены: %s" % repo}
-    ref = own_ref(repo)
-    remote, _, branch = ref.partition("/")
-    if not remote or not branch:
-        remote, branch = _remote(repo) or "origin", "master"
+    source = own_source(repo)
+    ref, remote, branch = _source_of(repo)
     code, out, err = _git(["fetch", "--quiet", remote, branch], repo, timeout=300)
     if code != 0:
         return {"ok": False, "why": "сервер не отдал изменения: %s" % (err or out)}
@@ -495,14 +533,14 @@ def _run() -> None:
             _fail("repo", "исходники программы не найдены: %s" % repo)
             return
         # ⚠️ Обновление берёт код **своей** машины: программа — свой
-        # `origin/master`, копия — своя `origin/base`. Тянуть общий репозиторий
-        # программы нельзя: копия слилась бы с ним 1-в-1, а владелец хочет,
-        # чтобы каждая копия жила своей жизнью, а чужие наработки приходили
-        # **генами** (предложение + решение за человеком).
-        ref = own_ref(repo)
-        remote, _, branch = ref.partition("/")
-        if not remote or not branch:
-            remote, branch = _remote(repo) or "origin", "master"
+        # `origin/master`, копия — своя ветка (`origin/base` или
+        # `copies/<идентификатор>` — та ветка, где лежит её код). Тянуть общий
+        # репозиторий программы нельзя: копия слилась бы с ним 1-в-1, а
+        # владелец хочет, чтобы каждая копия жила своей жизнью, а чужие
+        # наработки приходили **генами** (предложение + решение за человеком).
+        source = own_source(repo)
+        ref, remote, branch = _source_of(repo)
+        if not ref:
             ref = "%s/%s" % (remote, branch)
 
         # ⚠️ **Чужая работа обновлению не помеха** (живые случаи 28.11–29.11).
