@@ -119,24 +119,34 @@ class UpdateTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["up_to_date"])
 
-    # ── отказ при чужой работе ─────────────────────────────────────────
-    def test_update_stops_on_dirty_sources(self) -> None:
-        """Незакоммиченные правки ⇒ обновление не идёт и говорит почему."""
+    # ── чужая работа обновлению не помеша ─────────────────────────────
+    def test_update_does_not_stop_on_dirty_sources(self) -> None:
+        """Незакоммиченные правки в дереве агента ⇒ обновление НЕ останавливается.
+
+        Живой случай 29.11: владелец нажал «Обновить программу», а программа
+        ответила «в исходниках есть незакоммиченные правки — обновление чужую
+        работу не трогает; разберись с ними и повтори». Правки были не у
+        программы, а у агента в своём дереве — и обновление из-за них
+        отказывалось работать. Теперь обновление идёт в **отдельное дерево
+        сборки**, а дерево агента не трогает.
+        """
         def fake_git(args, cwd, timeout=120):
             if args and args[0] == "status":
                 return 0, " M tools/minigen-gui/src/main/index.ts", ""
             if args and args[0] == "remote":
                 return 0, "origin", ""
-            return 0, "aaaaaaa", ""
+            return 0, "", ""
+
         update._git = fake_git
         update._stream = lambda args, cwd, step: 0
         update._run()
         with update._lock:
             last = dict(update._last)
             steps = list(update._steps)
-        self.assertFalse(last.get("ok"))
-        self.assertIn("незакоммиченные", last.get("why", ""))
-        self.assertTrue(any(step["status"] == "error" for step in steps))
+        self.assertNotIn("незакоммиченные", last.get("why", ""))
+        # Обновление дошло до сборки окна — значит, чужая правка его не убила.
+        self.assertTrue(any("окно собрано" in step.get("text", "") for step in steps),
+                        "обновление остановилось раньше сборки: %s" % last.get("why"))
 
     def test_update_ignores_untracked_files(self) -> None:
         """Новые незакоммиченные файлы ⇒ обновление НЕ останавливается.
@@ -157,11 +167,9 @@ class UpdateTest(unittest.TestCase):
                 if "--untracked-files=no" in args:
                     return 0, "", ""
                 return 0, "?? .pr-body.md", ""
-            if args[:3] == ["rev-parse", "--abbrev-ref", "HEAD"]:
-                return 0, "master", ""
             if args and args[0] == "remote":
                 return 0, "origin", ""
-            return 0, "aaaaaaa", ""
+            return 0, "", ""
 
         update._git = fake_git
         update._stream = lambda args, cwd, step: 0
@@ -170,51 +178,116 @@ class UpdateTest(unittest.TestCase):
         self.assertIn("--untracked-files=no", seen[0])
         with update._lock:
             last = dict(update._last)
-        # Чужие новые файлы — не повод останавливаться: дальше обновление
-        # упирается в отсутствие node_modules (тестовый репозиторий).
+        # Чужие новые файлы — не повод останавливаться.
         self.assertNotIn("незакоммиченные", last.get("why", ""))
 
-    def test_update_stops_without_node_modules(self) -> None:
-        def fake_git(args, cwd, timeout=120):
-            if args and args[0] == "status":
-                return 0, "", ""
-            if args[:3] == ["rev-parse", "--abbrev-ref", "HEAD"]:
-                return 0, "master", ""
-            if args and args[0] == "remote":
-                return 0, "origin", ""
-            return 0, "aaaaaaa", ""
-        update._git = fake_git
-        update._stream = lambda args, cwd, step: 0
-        update._run()
-        with update._lock:
-            last = dict(update._last)
-        self.assertFalse(last.get("ok"))
-        self.assertIn("node_modules", last.get("why", ""))
+    def test_update_does_not_stop_on_a_branch(self) -> None:
+        """Ветка агента обновлению не помеха — и обновление её не проверяет.
 
-    def test_update_stops_on_a_branch(self) -> None:
-        """Исходники на ветке ⇒ обновление не идёт: окно собирается из master.
-
-        Живой случай 24.11: в дереве была ветка правки, сборка взяла метку из
-        неё, и окно потом вечно спорило с «версией на месте» — перезапуск не
-        помогал, потому что перезапускался тот же бандл.
+        Живой случай 28.11: обновление отказывалось на ветке агента («переключитесь
+        на master»), а `master` на машине занят другим деревом — переключаться
+        некуда, и чужую ветку трогать нельзя.
         """
+        seen: list[list[str]] = []
+
         def fake_git(args, cwd, timeout=120):
+            seen.append(list(args))
             if args and args[0] == "status":
                 return 0, "", ""
-            if args[:3] == ["rev-parse", "--abbrev-ref", "HEAD"]:
-                return 0, "agent/minigen-fix", ""
             if args and args[0] == "remote":
                 return 0, "origin", ""
-            return 0, "aaaaaaa", ""
+            return 0, "", ""
+
         update._git = fake_git
         update._stream = lambda args, cwd, step: 0
         update._run()
+        self.assertFalse(
+            any(args[:3] == ["rev-parse", "--abbrev-ref", "HEAD"] for args in seen),
+            "обновление проверяло ветку агента — а оно теперь не должно")
         with update._lock:
-            last = dict(update._last)
-        self.assertFalse(last.get("ok"))
-        why = last.get("why", "")
-        self.assertIn("ветке", why)
-        self.assertIn("master", why)
+            steps = list(update._steps)
+        self.assertTrue(any("окно собрано" in step.get("text", "") for step in steps))
+
+    def test_update_builds_in_its_own_tree(self) -> None:
+        """Сборка и раскатка идут в дереве сборки, а не в дереве агента."""
+        calls: list[tuple[list[str], str]] = []
+
+        def fake_git(args, cwd, timeout=120):
+            if args and args[0] == "status":
+                return 0, "", ""
+            if args and args[0] == "remote":
+                return 0, "origin", ""
+            if args[:2] == ["worktree", "add"]:
+                # Настоящий git завёл бы дерево — делаем так же.
+                path = Path(args[3])
+                rollout = path.joinpath(*update.ROLLOUT_REL)
+                rollout.parent.mkdir(parents=True, exist_ok=True)
+                rollout.write_text("# заглушка\n", encoding="utf-8")
+                return 0, "", ""
+            return 0, "", ""
+
+        def fake_stream(args, cwd, step):
+            calls.append((list(args), str(cwd)))
+            return 0
+
+        update._git = fake_git
+        update._stream = fake_stream
+        update._run()
+        build = update.build_dir()
+        build_commands = [cwd for args, cwd in calls
+                          if any(part in ("build", "install") for part in args)]
+        self.assertTrue(build_commands, "сборка не запускалась")
+        for cwd in build_commands:
+            self.assertTrue(str(cwd).startswith(str(build)),
+                            "сборка шла не в дереве сборки: %s" % cwd)
+        rollout_calls = [args for args, _ in calls
+                         if any("rollout" in part for part in args)]
+        self.assertTrue(rollout_calls, "раскатка не запускалась")
+        self.assertTrue(str(rollout_calls[0][1]).startswith(str(build)),
+                        "раскатка шла не из дерева сборки: %s" % rollout_calls[0][1])
+
+    # ── зависимости окна в дереве сборки ───────────────────────────────
+    def test_prepare_deps_links_existing_dependencies(self) -> None:
+        """Зависимости уже есть и манифесты совпали ⇒ связываем, а не ставим."""
+        src = Path(self.tmp.name) / "src"
+        gui = src.joinpath(*update.GUI_REL)
+        gui.mkdir(parents=True)
+        (gui / "node_modules").mkdir()
+        (gui / "package.json").write_text("{}", encoding="utf-8")
+        (gui / "package-lock.json").write_text("{}", encoding="utf-8")
+        build = Path(self.tmp.name) / "build"
+        build_gui = build.joinpath(*update.GUI_REL)
+        build_gui.mkdir(parents=True)
+        (build_gui / "package.json").write_text("{}", encoding="utf-8")
+        (build_gui / "package-lock.json").write_text("{}", encoding="utf-8")
+
+        ran: list[list[str]] = []
+        update._stream = lambda args, cwd, step: ran.append(list(args)) or 0
+        ok, why = update.prepare_deps(build, src)
+        self.assertTrue(ok, why)
+        self.assertFalse(ran, "зависимости ставили заново вместо связи: %s" % ran)
+        self.assertTrue(build_gui.joinpath("node_modules").is_dir())
+
+    def test_prepare_deps_installs_when_manifests_differ(self) -> None:
+        """Манифесты разные ⇒ зависимости ставятся по-настоящему."""
+        src = Path(self.tmp.name) / "src"
+        gui = src.joinpath(*update.GUI_REL)
+        gui.mkdir(parents=True)
+        (gui / "node_modules").mkdir()
+        (gui / "package.json").write_text('{"name": "старое"}', encoding="utf-8")
+        (gui / "package-lock.json").write_text("{}", encoding="utf-8")
+        build = Path(self.tmp.name) / "build"
+        build_gui = build.joinpath(*update.GUI_REL)
+        build_gui.mkdir(parents=True)
+        (build_gui / "package.json").write_text('{"name": "новое"}', encoding="utf-8")
+        (build_gui / "package-lock.json").write_text("{}", encoding="utf-8")
+
+        ran: list[list[str]] = []
+        update._stream = lambda args, cwd, step: ran.append(list(args)) or 0
+        ok, why = update.prepare_deps(build, src)
+        self.assertTrue(ok, why)
+        self.assertTrue(ran, "зависимости не поставили — а манифесты разные")
+        self.assertTrue(any("install" in part for part in ran[0]), ran[0])
 
     # ── журнал и статус ────────────────────────────────────────────────
     def test_log_records_steps(self) -> None:
