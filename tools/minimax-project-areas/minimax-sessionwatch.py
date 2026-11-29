@@ -2114,6 +2114,12 @@ def act(area: dict, verdicts: list, state: dict, dry_run: bool = False) -> list:
             actions.append({"session": v["session_id"], "action": "«Продолжай»", "result": res})
             core.log("СЕССИИ: %s — сессия %s: %s → «Продолжай»: %s" % (
                 slug, v["session_id"][:12], v["verdict"], res.get("why")))
+    # Уборка ожиданий ответа: по живым сессиям (иначе файл состояния растёт
+    # вечно — сессии закрываются, а ожидание остаётся).
+    alive_ids = {v["session_id"] for v in verdicts}
+    for sid in list((state.get("revive_pending") or {}).keys()):
+        if sid not in alive_ids:
+            state["revive_pending"].pop(sid, None)
     return actions
 
 
