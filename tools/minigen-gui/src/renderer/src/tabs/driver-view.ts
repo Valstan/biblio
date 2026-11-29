@@ -162,3 +162,34 @@ export function driverHint(area: DriverArea): string {
   const rule = now.source === 'правило' ? ' (по правилу)' : ''
   return `${base}. Сейчас водит: ${now.title}${rule}${why}`
 }
+
+/** Ответ моста на смену водителя. */
+export interface DriverSwitchResult {
+  ok?: boolean
+  error?: string
+  driver?: string
+  title?: string
+}
+
+/**
+ * Отказал ли мост. Отказ обязан быть **виден**: иначе клик по «Миниген»
+ * выглядит как «ничего не произошло», и владелец ищет поломку в кнопке
+ * (живой случай 29.11: запись конфига была заперта стражем, окно молчало).
+ */
+export function driverSwitchFailed(res: DriverSwitchResult | null | undefined): boolean {
+  return Boolean(String(res?.error ?? '').trim())
+}
+
+/**
+ * Что сказать в окне после клика по переключателю.
+ *
+ * ⚠️ Слова те же, что у ядра: мост отдаёт `title` («Управление МиниГеном» /
+ * «Оператор»), окно не заводит своих.
+ */
+export function driverSwitchNote(res: DriverSwitchResult | null | undefined): string {
+  const error = String(res?.error ?? '').trim()
+  if (error) return `водитель не переключился: ${error}`
+  const title = String(res?.title ?? '').trim()
+  if (title) return `водитель сессий: ${title}`
+  return 'водитель переключён'
+}

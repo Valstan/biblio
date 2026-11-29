@@ -11,7 +11,7 @@ import {
   sortColumnsHint,
   type AreaSortKey
 } from './areas-sort'
-import { DRIVER_BUTTONS, driverHint, driverPosition } from './driver-view'
+import { DRIVER_BUTTONS, driverHint, driverPosition, driverSwitchFailed, driverSwitchNote } from './driver-view'
 import ActionRow from './ActionRow'
 import { areaActions, chatActions } from './agent-actions'
 import {
@@ -173,7 +173,11 @@ export default function AgentsTab({
       case 'driver':
         // ⚠️ Промт КАРМАНА #182: на экране эта колонка называется «Сессии»
         // (словарь водителя прежний — поменялся только заголовок).
-        return area ? <DriverCell area={area} busy={busy} run={run} /> : <span className="muted">—</span>
+        return area ? (
+          <DriverCell area={area} busy={busy} run={run} onNote={setNote} />
+        ) : (
+          <span className="muted">—</span>
+        )
       case 'sessions':
         if (!area || area.sessions.length === 0) {
           return <span className="muted">—</span>
@@ -885,11 +889,14 @@ function ActivityLine({ area }: { area: Area }) {
 function DriverCell({
   area,
   busy,
-  run
+  run,
+  onNote
 }: {
   area: Area
   busy: boolean
   run: (action: () => Promise<unknown>) => Promise<void>
+  /** Сказать в окне, чем кончилась смена водителя (успех или отказ). */
+  onNote?: (text: string) => void
 }) {
   const position = driverPosition(area)
   const now = area.driverNow
@@ -911,7 +918,16 @@ function DriverCell({
             title={position === button.value ? driverHint(area) : button.hint}
             aria-pressed={position === button.value}
             onClick={() =>
-              void run(() => api.setDriver(area.slug, button.value))
+              void run(async () => {
+                const res = await api.setDriver(area.slug, button.value)
+                const note = driverSwitchNote(res)
+                // ⚠️ Отказ моста — **видимая ошибка**, а не «ничего не
+                // произошло»: иначе владелец ищет поломку в кнопке (живой
+                // случай 29.11 — запись конфига была заперта стражем, и окно
+                // молчало об отказе).
+                if (driverSwitchFailed(res)) throw new Error(note)
+                onNote?.(note)
+              })
             }
           >
             {button.label}

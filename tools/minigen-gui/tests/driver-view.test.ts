@@ -11,6 +11,8 @@ import {
   driverHint,
   driverLabel,
   driverPosition,
+  driverSwitchFailed,
+  driverSwitchNote,
   driverValue
 } from '../src/renderer/src/tabs/driver-view'
 
@@ -149,5 +151,23 @@ describe('переключатель «водитель проекта»', () =>
     const hint = driverHint(area({ driver: 'automaton' }))
     expect(hint).toContain(DRIVER_HINTS.automaton)
     expect(hint).not.toContain('Сейчас водит')
+  })
+
+  it('отказ моста виден: клик не выглядит «ничего не произошло»', () => {
+    // ⚠️ Живой случай 29.11: запись конфига была заперта стражем, мост отдавал
+    // отказ, а окно его проглатывало ⇒ кнопка выглядела сломанной.
+    const failed = {
+      ok: false,
+      error: 'конфиг не записан: список областей уменьшился (orca) — не пишу'
+    }
+    expect(driverSwitchFailed(failed)).toBe(true)
+    expect(driverSwitchNote(failed)).toContain('не переключился')
+    expect(driverSwitchNote(failed)).toContain('уменьшился')
+  })
+
+  it('успешная смена говорит словами ядра', () => {
+    const ok = { ok: true, driver: 'automaton', title: 'Управление МиниГеном' }
+    expect(driverSwitchFailed(ok)).toBe(false)
+    expect(driverSwitchNote(ok)).toContain('Управление МиниГеном')
   })
 })

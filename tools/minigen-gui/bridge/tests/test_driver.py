@@ -170,6 +170,34 @@ class DriverSwitchTest(unittest.TestCase):
         self.assertTrue(result.get("ok"), result)
         self.assertEqual(self._projects()[0].get("driver"), "manager")
 
+    def test_switch_works_after_the_owner_deleted_another_area(self) -> None:
+        """⚠️ Живой случай 29.11: удалённый агент держал запись запертой.
+
+        Владелец удалил агента (промт КАРМАНА #208) ⇒ запись с `allow_shrink`
+        прошла, а **копия** осталась с прошлым списком. Страховка «не
+        уменьшать список» смотрела и на копию ⇒ любая следующая запись
+        выглядела как уменьшение ⇒ клик по «Миниген» **ни в одной области**
+        не писался, и окно об отказе молчало.
+        """
+        bridge_cls, fake = self._bridge()
+        self.config.write_text(json.dumps({"projects": [
+            {"slug": "brain", "title": "МОЗГ", "autoheal": True},
+            {"slug": "orca", "title": "Орка", "autoheal": True}]},
+            ensure_ascii=False), encoding="utf-8")
+        ok, err = state.write_projects(state.read_projects())
+        self.assertTrue(ok, err)                       # ⇒ копия рядом появилась
+        cfg = state.read_projects()                    # владелец удаляет «orca»
+        cfg["projects"] = [p for p in (cfg.get("projects") or [])
+                           if p.get("slug") != "orca"]
+        ok, err = state.write_projects(cfg, allow_shrink=True)
+        self.assertTrue(ok, err)
+
+        # …и только теперь клик по «Миниген» — он обязан записаться.
+        result = bridge_cls.cmd_set_driver(fake, {"slug": "brain",
+                                                  "driver": "automaton"})
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(self._projects()[0].get("driver"), "automaton")
+
 
 if __name__ == "__main__":
     unittest.main()
