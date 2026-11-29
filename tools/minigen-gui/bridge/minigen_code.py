@@ -100,6 +100,29 @@ def repo_root() -> Path:
 REPO = repo_root()
 
 
+def _own_base() -> str:
+    """От какой ветки растёт правка — **своей** машины.
+
+    ⚠️ Заказ владельца 29.11: правка копии должна расти из **её** кода, а не
+    из мастера программы — иначе копия сама тянет чужие изменения (копия не
+    «копия родителя на автомате», новая версия приходит геном).
+
+    Правило **одно** на программу: `core.own_source` (его же зовёт раскатка и
+    кнопка «Обновить программу»). Старое ядро — работает как раньше.
+    """
+    try:
+        import minigen_state as state
+        core = state.load_daemons()["core"]
+        fn = getattr(core, "own_source", None)
+        if fn is not None:
+            ref = str((fn(REPO) or {}).get("ref") or "")
+            if ref:
+                return ref
+    except Exception:  # noqa: BLE001 — правило из ядра, а не из моста
+        pass
+    return "master"
+
+
 def refresh_repo() -> Path:
     """Пересчитать корень репозитория (после смены режима копии).
 
@@ -435,7 +458,8 @@ def create_worktree(title: str) -> dict[str, Any]:
         slug = "%s-%d" % (base_slug, attempt)
         target = WORKTREES / slug
         branch = "agent/minigen-fix-%s" % slug
-    res = git(["worktree", "add", "-b", branch, str(target), "master"], REPO, timeout=180)
+    res = git(["worktree", "add", "-b", branch, str(target), _own_base()],
+              REPO, timeout=180)
     if not res["ok"]:
         # ветка могла остаться от прошлой попытки — пробуем без -b
         res2 = git(["worktree", "add", str(target), branch], REPO, timeout=180)

@@ -108,6 +108,30 @@ export default function UpdateTab() {
     await desktop.relaunch()
   }
 
+  /**
+   * Опубликовать обновление программы **как ген** (заказ владельца 29.11:
+   * обмен обновлениями по модели бактерий).
+   *
+   * ⚠️ Копии **не обновляются сами**: ген — это предложение, и решение о
+   * внедрении остаётся за владельцем каждой копии.
+   */
+  const publishUpdate = async () => {
+    if (!window.confirm(
+      'Опубликовать обновление программы как ген?\n\n' +
+      'Копии его увидят и смогут взять — по вашему решению. Сами они не ' +
+      'обновляются: каждая копия живёт своим кодом.'
+    )) return
+    setBusy(true)
+    try {
+      const res = await api.genesPublishUpdate({})
+      setNote(res.error || res.why || 'обновление опубликовано')
+    } catch (err) {
+      setNote(String((err as Error).message || err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <section>
       <div className="row head">
@@ -115,6 +139,14 @@ export default function UpdateTab() {
         <div className="row">
           <button className="ghost" onClick={() => void check()} disabled={busy || state?.running}>
             Проверить обновления
+          </button>
+          <button
+            className="ghost"
+            onClick={() => void publishUpdate()}
+            disabled={busy || state?.running}
+            title="Опубликовать уже сделанные коммиты программы как ген: соседние копии увидят его и смогут взять — по своему решению"
+          >
+            Опубликовать для копий
           </button>
           <button className="primary" onClick={() => void start()} disabled={busy || state?.running}>
             Обновить программу

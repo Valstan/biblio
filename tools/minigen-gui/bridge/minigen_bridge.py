@@ -517,6 +517,7 @@ class Bridge:
             "genes.list": self.cmd_genes_list,
             "genes.read": self.cmd_genes_read,
             "genes.publish": self.cmd_genes_publish,
+    "genes.publish_update": self.cmd_genes_publish_update,
             "genes.adopt": self.cmd_genes_adopt,
             # подсказки наработок и ручной обмен (25.11, промт #131)
             "genes.suggest": self.cmd_genes_suggest,
@@ -1231,6 +1232,18 @@ class Bridge:
             title=str(args.get("title") or ""),
             summary=str(args.get("summary") or ""),
             notes=str(args.get("notes") or "")))
+
+    def cmd_genes_publish_update(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Опубликовать **обновление программы** как ген (обмен по модели бактерий).
+
+        ⚠️ Заказ владельца 29.11: копии живут отдельно, а обновления приходят
+        **генами** — как бактерии берут друг у друга плазмиды. Ген несёт цель
+        (коммит программы), а берущая копия пересчитывает патч под свою базу.
+        """
+        return state.jsonable(genes_mod.publish_update(
+            title=str(args.get("title") or ""),
+            notes=str(args.get("notes") or ""),
+            from_commit=str(args.get("from_commit") or "")))
 
     def cmd_genes_adopt(self, args: dict[str, Any]) -> dict[str, Any]:
         """Внедрить чужой ген: ветка → проверки → PR (решение за владельцем).

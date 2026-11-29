@@ -118,19 +118,26 @@ class CopyLifecycleGitTest(unittest.TestCase):
 
     # ─────────────────────────────────────────────────────────────── тесты
 
-    def test_registration_survives_the_program_moving_forward(self) -> None:
-        """⚠️ Живой случай 26.11: повторная регистрация падала как
-        non-fast-forward, и папка копии переставала обновляться."""
+    def test_registration_does_not_pull_the_program_code(self) -> None:
+        """⚠️ Заказ владельца 29.11: копия — **не копия родителя на автомате**.
+
+        Код программы достаётся копии **один раз, при рождении**; дальше её
+        ветка — её собственная. Повторная регистрация не должна втягивать код
+        программы в ветку копии (раньше — вливала, и копия сливалась с
+        родителем 1-в-1).
+        """
         first = clone_mod.register_folder("mg-probe1234", upstream="Valstan/biblio")
         self.assertTrue(first.get("ok"), first)
         self._program_moves_forward()
         second = clone_mod.register_folder("mg-probe1234", upstream="Valstan/biblio")
         self.assertTrue(second.get("ok"), second)
-        # в репозитории программы — новая версия программы на ветке копии
         branch = "copies/mg-probe1234"
         files = self._git("ls-tree", "-r", "--name-only", branch, cwd=self.bare)
-        self.assertIn("new-module.txt", files)
+        # регистрация копии — на месте, а кода программы в ветке копии нет
         self.assertIn("copies/mg-probe1234/copy.json", files)
+        self.assertNotIn("new-module.txt", files,
+                         "код программы втянулся в ветку копии — копия должна "
+                         "жить своим кодом")
 
     def test_copy_branch_gets_tracking(self) -> None:
         """Без слежения `git pull --ff-only` (это делает sync) не знает,
@@ -142,30 +149,49 @@ class CopyLifecycleGitTest(unittest.TestCase):
                              "copies/mg-probe1234@{u}", cwd=self.clone)
         self.assertTrue(tracking, "у ветки копии должно быть слежение")
 
-    def test_sync_updates_the_base_of_the_copy(self) -> None:
-        """Локальный master копии должен догонять программу: правки копии
-        берутся из него (worktree'и)."""
-        report = clone_mod.register_folder("mg-probe1234", upstream="Valstan/biblio")
-        self.assertTrue(report.get("ok"), report)
-        self._program_moves_forward()
-        result = clone_mod.sync()
-        self.assertTrue(result.get("ok"), result)
-        local = self._git("rev-parse", "--verify", "master", cwd=self.clone)
-        fresh = self._git("rev-parse", "--verify", "origin/master", cwd=self.clone)
-        self.assertEqual(local, fresh, "master копии не догнал программу")
-        names = [str(step.get("what")) for step in result["steps"]]
-        self.assertIn("master программы", names)
+    def test_sync_does_not_move_the_copy_code_to_the_program(self) -> None:
+        """⚠️ Заказ владельца 29.11: `sync` **не догоняет** мастер программы.
 
-    def test_sync_brings_the_copy_branch_up_to_date(self) -> None:
-        """Ветка копии в репозитории программы должна знать новую версию."""
+        Копия развивается своим кодом; новая версия программы приходит
+        **геном** (обмен), а не слиянием.
+        """
+        report = clone_mod.register_folder("mg-probe1234", upstream="Valstan/biblio")
+        self.assertTrue(report.get("ok"), report)
+        before = self._git("rev-parse", "--verify", "master", cwd=self.clone)
+        self._program_moves_forward()
+        result = clone_mod.sync()
+        self.assertTrue(result.get("ok"), result)
+        after = self._git("rev-parse", "--verify", "master", cwd=self.clone)
+        self.assertEqual(before, after, "sync сдвинул код копии к программе")
+
+    def test_sync_offers_the_program_version_instead_of_merging_it(self) -> None:
+        """Программа ушла вперёд — обновление **предлагается** (геном), а не
+        вливается, и код копии остаётся прежним."""
         report = clone_mod.register_folder("mg-probe1234", upstream="Valstan/biblio")
         self.assertTrue(report.get("ok"), report)
         self._program_moves_forward()
         result = clone_mod.sync()
         self.assertTrue(result.get("ok"), result)
+        names = [str(step.get("what")) for step in result["steps"]]
+        self.assertIn("программа", names)
+        why = " ".join(str(step.get("why")) for step in result["steps"])
+        self.assertIn("ген", why.lower(),
+                      "sync должен сказать, что новая версия приходит геном")
         files = self._git("ls-tree", "-r", "--name-only",
                           "copies/mg-probe1234", cwd=self.bare)
-        self.assertIn("new-module.txt", files)
+        self.assertNotIn("new-module.txt", files,
+                         "sync влил код программы в ветку копии")
+
+    def test_sync_keeps_the_copy_branch_alone(self) -> None:
+        """Ветка копии — **своя**: обновление программы её не двигает."""
+        report = clone_mod.register_folder("mg-probe1234", upstream="Valstan/biblio")
+        self.assertTrue(report.get("ok"), report)
+        before = self._git("rev-parse", "refs/heads/copies/mg-probe1234", cwd=self.bare)
+        self._program_moves_forward()
+        result = clone_mod.sync()
+        self.assertTrue(result.get("ok"), result)
+        after = self._git("rev-parse", "refs/heads/copies/mg-probe1234", cwd=self.bare)
+        self.assertEqual(before, after, "sync сдвинул ветку копии")
 
     def test_sync_does_not_touch_a_dirty_tree(self) -> None:
         """Локальные правки не трогаем (правило модуля)."""

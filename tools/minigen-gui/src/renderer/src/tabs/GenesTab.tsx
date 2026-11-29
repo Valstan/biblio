@@ -434,7 +434,21 @@ export default function GenesTab({
                   {myGenes.map((gene) => (
                     <tr key={gene.id}>
                       <td className="muted">{gene.id || DASH}</td>
-                      <td>{gene.title || DASH}</td>
+                      <td>
+                        {gene.title || DASH}
+                        {/* ⚠️ Вид гена и «ген внутри гена» (заказ владельца
+                            29.11, обмен по модели бактерий): видно, что это
+                            обновление программы и на каких чужих генах оно
+                            выросло. */}
+                        {gene.kind === 'program-update' && (
+                          <div className="muted small">обновление программы</div>
+                        )}
+                        {gene.carries && gene.carries.length > 0 && (
+                          <div className="muted small">
+                            внутри: {gene.carries.join(', ')}
+                          </div>
+                        )}
+                      </td>
                       <td className="muted">{gene.author || DASH}</td>
                       <td className="muted small">{formatDateTime(gene.created_at) || DASH}</td>
                       <td className="muted">{gene.files?.length ?? 0}</td>

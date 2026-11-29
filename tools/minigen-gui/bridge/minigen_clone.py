@@ -177,6 +177,44 @@ def _tracking(branch: str, cwd: Path) -> str:
     return res.get("out") or ""
 
 
+def _branch_remote(branch: str, cwd: Path, prefer: str = "") -> str:
+    """В каком remote'е лежит ветка копии (пусто — нигде не видно).
+
+    ⚠️ Ветка копии может лежать в **своём** репозитории (режим «свой
+    репозиторий») или в репозитории программы (режим «папка в общем
+    репозитории»). Слежение надо ставить туда, где ветка **есть** — иначе
+    `git pull` не знает, откуда тянуть.
+    """
+    if not branch:
+        return ""
+    names = [name for name in (prefer, "origin", "upstream") if name]
+    for name in names:
+        res = git(["rev-parse", "--verify", "--quiet",
+                   "refs/remotes/%s/%s" % (name, branch)], cwd)
+        if res.get("ok"):
+            return name
+    return ""
+
+
+def _program_ahead(remote: str, cwd: Path) -> str:
+    """Насколько программа ушла вперёд от кода копии — и что с этим делать.
+
+    ⚠️ Заказ владельца 29.11: копия **не обновляется** из родителя сама.
+    Программа ушла вперёд — это **предложение**: новая версия приходит
+    **геном** (обмен), решение — за человеком. Поэтому здесь мы только
+    считаем и говорим, а **не вливаем** и **не подменяем** код копии.
+    """
+    if not remote:
+        return "репозиторий программы не найден"
+    ahead = git(["rev-list", "--count", "HEAD..%s/master" % remote], cwd).get("out") or ""
+    if not ahead.isdigit():
+        return "код программы отсюда не виден"
+    if int(ahead) == 0:
+        return "программа не ушла вперёд"
+    return ("программа ушла вперёд на %s коммитов — новая версия приходит "
+            "**геном** (обмен), а не слиянием: код копии не тронут" % ahead)
+
+
 def _ff_master(remote: str, cwd: Path) -> dict[str, Any]:
     """Догнать локальный `master` до свежего master программы — только вперёд.
 
@@ -303,10 +341,12 @@ def register_folder(instance_id: str = "", upstream: str = DEFAULT_UPSTREAM
     репозиторий программы **без** force. Как только master программы уезжал
     вперёд, push отвергался как non-fast-forward («папка не ушла в репозиторий
     программы»), и регистрация копии переставала обновляться навсегда.
-    Теперь: `master` догоняет программу (только fast-forward) и **вливается**
-    в ветку копии — история ветки дополняется, а не переписывается ⇒ push
-    проходит без force, и у ветки появляется слежение (иначе `sync` не смог бы
-    её обновить).
+
+    ⚠️ Живой случай 29.11 (заказ владельца): **код программы достаётся копии
+    один раз — при рождении.** Раньше повторная регистрация **втягивала** новый
+    мастер программы в ветку копии (копия сливалась с родителем 1-в-1). Теперь
+    существующая ветка копии не трогается: её код — её дело, а новая версия
+    программы приходит **геном** (обмен по модели бактерий).
     """
     data = lineage.instance()
     ident = _safe_ident(instance_id or str(data.get("instance_id") or "copy"))
@@ -326,34 +366,27 @@ def register_folder(instance_id: str = "", upstream: str = DEFAULT_UPSTREAM
         report["why"] = ("не найден remote на репозиторий программы (%s) — "
                          "ветку некуда отправить" % upstream)
         return report
-    # 1) ветка копии: есть — берём её; нет — заводим от master
+    # 1) ветка копии: есть — **её код не трогаем**; нет — заводим от кода
+    #    программы. Это **рождение**: код программы достаётся копии один раз,
+    #    при заведении (заказ владельца 29.11: копия живёт своим кодом, а
+    #    новая версия программы приходит **геном**, а не слиянием).
     checkout = git(["checkout", branch], CLONE_DIR)
     if not checkout.get("ok"):
+        ff = _ff_master(target, CLONE_DIR)
+        if not ff.get("ok"):
+            report["ok"] = False
+            report["why"] = "master программы не обновить: %s" % ff.get("why")
+            return report
         checkout = git(["checkout", "-B", branch, "master"], CLONE_DIR)
         if not checkout.get("ok"):
             report["ok"] = False
             report["why"] = "ветку не создать: %s" % (checkout.get("err") or checkout.get("out"))
             return report
-        report["steps"].append({"branch": branch, "how": "заведена от master"})
+        report["steps"].append({"branch": branch, "how": "заведена от кода программы"})
+        report["steps"].append({"master": ff.get("why"),
+                                "how": "код программы при рождении"})
     else:
-        report["steps"].append({"branch": branch, "how": "уже была — обновляем"})
-    # 2) master программы — свежий (только fast-forward)
-    ff = _ff_master(target, CLONE_DIR)
-    if not ff.get("ok"):
-        report["ok"] = False
-        report["why"] = "master программы не обновить: %s" % ff.get("why")
-        return report
-    report["steps"].append({"master": ff.get("why"), "how": "код программы"})
-    # 3) влить master программы в ветку копии
-    merge = git(["merge", "--no-edit", "master"], CLONE_DIR)
-    if not merge.get("ok"):
-        git(["merge", "--abort"], CLONE_DIR)
-        report["ok"] = False
-        report["why"] = "master программы не влился в ветку копии: %s" % (
-            merge.get("err") or merge.get("out"))
-        return report
-    report["steps"].append({"merge": "master → %s" % branch,
-                            "how": "код программы в ветке копии"})
+        report["steps"].append({"branch": branch, "how": "уже была — её код не трогаем"})
     marker = {
         "instance_id": ident,
         "family": str(data.get("family") or "minigen"),
@@ -596,18 +629,21 @@ def setup(upstream: str = DEFAULT_UPSTREAM, pool: str = DEFAULT_POOL,
 
 
 def sync() -> dict[str, Any]:
-    """Обновить клон и пул (только fast-forward, локальные правки не трогаем).
+    """Обновить пул генов и **увидеть** новую версию программы (код — не трогаем).
 
-    ⚠️ Живой случай 26.11 (промт КАРМАНА #98): `sync` тянул **текущую**
-    ветку клона, а ветка копии `copies/<id>` живёт без слежения ⇒ pull падал
-    («There is no tracking information») ⇒ владелец видел «обновление не
-    прошло» на исправной машине; и локальный `master` не догонял программу ⇒
-    правки копии брались из устаревшего кода.
+    ⚠️ **Живой случай 29.11 (заказ владельца): копии живут отдельно.**
+    Раньше `sync` догонял `master` программы и **вливал** его в ветку копии —
+    копия была «копией родителя на автомате» (в истории клона — «Merge branch
+    'master' into copies/mg-693f8fdd» снова и снова). Теперь:
 
-    Теперь обновление идёт от **master программы**: `master` догоняет программу
-    (только fast-forward) и вливается в ветку копии; ветка копии уходит в
-    репозиторий программы (её собственная ветка) — без force, историю не
-    переписываем.
+    - **пул генов** обновляется (это общий канал обмена — он и должен быть
+      свежим);
+    - **код копии не трогаем**: программа ушла вперёд — это **предложение**
+      (новая версия приходит геном, решение за человеком), а не слияние;
+    - ветка копии подтягивает **своё** опубликованное (не код программы).
+
+    Локальные правки не трогаем (правило модуля) — и говорим прямо, если
+    обновлять нечего.
     """
     out: dict[str, Any] = {"steps": []}
     # ⚠️ Локальный режим (заказ владельца 25.11): сети нет — обновлять
@@ -664,42 +700,26 @@ def sync() -> dict[str, Any]:
                                     "(%s)" % upstream})
         out["ok"] = all(bool(s.get("ok")) for s in out["steps"])
         return out
-    # 2a) master программы — только вперёд
-    ff = _ff_master(remote, CLONE_DIR)
-    out["steps"].append({"what": "master программы", "ok": bool(ff.get("ok")),
-                         "why": ff.get("why")})
-    if not ff.get("ok"):
-        out["ok"] = all(bool(s.get("ok")) for s in out["steps"])
-        return out
-    # 2b) текущая ветка копии: влить master и отправить (своя ветка копии)
+    # 2a) **Код копии не трогаем** (заказ владельца 29.11: копии живут
+    #     отдельно). Программа ушла вперёд — это **предложение**, а не
+    #     слияние: новая версия приходит **геном** (обмен), и решение —
+    #     за человеком.
+    out["steps"].append({"what": "программа", "ok": True,
+                         "why": _program_ahead(remote, CLONE_DIR)})
+    # 2b) ветка копии: подтянуть **своё** опубликованное (своя ветка, не код
+    #     программы) и слежение — туда, где эта ветка живёт.
     branch = _current_branch(CLONE_DIR)
-    if branch.startswith("copies/"):
-        merge = git(["merge", "--no-edit", "master"], CLONE_DIR)
-        if not merge.get("ok"):
-            git(["merge", "--abort"], CLONE_DIR)
-            out["steps"].append({"what": "ветка копии", "ok": False,
-                                 "why": "master программы не влился: %s"
-                                        % (merge.get("err") or merge.get("out"))})
-        else:
-            push = git(["push", remote, "HEAD:refs/heads/%s" % branch],
-                       CLONE_DIR, timeout=600)
-            out["steps"].append({"what": "ветка копии", "ok": bool(push.get("ok")),
-                                 "why": push.get("out") or push.get("err")})
-            if push.get("ok"):
-                # ⚠️ Живой случай 26.11: без слежения `git pull --ff-only` в
-                # клоне падает («There is no tracking information»), и
-                # владелец видит «обновление не прошло». Ветка копии — своя
-                # ветка копии в репозитории программы ⇒ следим за ней.
-                git(["branch", "--set-upstream-to=%s/%s" % (remote, branch),
-                     branch], CLONE_DIR)
-    else:
-        if not _tracking(branch, CLONE_DIR):
-            # ветка без слежения: пробуем поставить (иначе pull ругается
-            # невнятной ошибкой git — говорим своим словом)
-            git(["branch", "--set-upstream-to=%s/%s" % (remote, branch),
+    if branch and not _tracking(branch, CLONE_DIR):
+        where = _branch_remote(branch, CLONE_DIR)
+        if where:
+            git(["branch", "--set-upstream-to=%s/%s" % (where, branch),
                  branch], CLONE_DIR)
+    if branch and _tracking(branch, CLONE_DIR):
         pull = git(["pull", "--ff-only"], CLONE_DIR, timeout=600)
         out["steps"].append({"what": "клон", "ok": bool(pull.get("ok")),
                              "why": pull.get("out") or pull.get("err")})
+    else:
+        out["steps"].append({"what": "клон", "ok": True,
+                             "why": "ветка копии без слежения — обновлять нечего"})
     out["ok"] = all(bool(s.get("ok")) for s in out["steps"])
     return out

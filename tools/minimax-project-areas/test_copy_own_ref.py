@@ -53,6 +53,11 @@ class OwnRefTest(unittest.TestCase):
 
         ⚠️ «Удалённый» репозиторий — **bare**: в обычный пуш в его текущую
         ветку запрещён (`receive.denyCurrentBranch`), и ветка бы не доехала.
+
+        ⚠️ Глобальный хук машины (ADR-0002) запрещает пуш в `master` — в том
+        числе во временный репозиторий приёмки. Здесь проверяется механика
+        правила, а не канон репозитория ⇒ хук в приёмке выключаем (как в
+        `bridge/tests/test_clone_lifecycle.py`).
         """
         remote = self.root / ("remote-" + branch)
         work = self.root / ("work-" + branch)
@@ -60,6 +65,9 @@ class OwnRefTest(unittest.TestCase):
         git(["init", "-q", "--initial-branch=" + branch, str(work)], self.root)
         git(["config", "user.email", "test@example.com"], work)
         git(["config", "user.name", "Тест"], work)
+        nohooks = self.root / "nohooks"
+        nohooks.mkdir(parents=True, exist_ok=True)
+        git(["config", "core.hooksPath", str(nohooks)], work)
         (work / "file.txt").write_text("код\n", encoding="utf-8")
         git(["add", "-A"], work)
         git(["commit", "-q", "-m", "первый"], work)
@@ -76,10 +84,32 @@ class OwnRefTest(unittest.TestCase):
         self.assertEqual(core.own_ref(repo), "origin/master")
 
     def test_the_copy_takes_its_own_base(self):
-        """⚠️ Живой случай 28.11: у копии ветки `master` нет — есть `base`."""
+        """Живой случай 28.11: у копии ветки `master` нет — есть `base`."""
         repo = self._repo_with("base")
         self.assertEqual(core.own_ref(repo), "origin/base",
                          "копия взяла бы чужую ветку — раскатка бы упала")
+
+    def test_the_copy_takes_its_own_working_branch(self):
+        """Заказ владельца 29.11: копия в «общем» режиме живёт в репозитории
+        программы, но её код — в ветке `copies/<идентификатор>`. Источник —
+        **она**, а не мастер программы."""
+        repo = self._repo_with("master")
+        git(["checkout", "-q", "-b", "copies/mg-test0000"], repo)
+        source = core.own_source(repo)
+        self.assertEqual(source["ref"], "copies/mg-test0000",
+                         "копия взяла бы мастер программы — она должна жить "
+                         "своим кодом")
+        self.assertEqual(source["kind"], "копия")
+
+    def test_the_source_says_where_to_fetch(self):
+        """Кнопка обновления тянет свою ветку — значит, правило должно сказать
+        и remote, и ветку (иначе пришлось бы разбирать ref по косой)."""
+        repo = self._repo_with("master")
+        source = core.own_source(repo)
+        self.assertEqual(source["ref"], "origin/master")
+        self.assertEqual(source["remote"], "origin")
+        self.assertEqual(source["branch"], "master")
+        self.assertEqual(source["kind"], "программа")
 
     def test_a_missing_repository_is_not_a_crash(self):
         self.assertEqual(core.own_ref(self.root / "нет-такого"), "origin/master")
@@ -100,9 +130,29 @@ class RolloutUsesTheRuleTest(unittest.TestCase):
         source = (REPO / "tools" / "minigen-gui" / "bridge" /
                   "minigen_update.py").read_text(encoding="utf-8")
         self.assertIn("def own_ref(", source)
-        self.assertIn("ref = own_ref(repo)", source)
         # Тянуть общий репозиторий программы нельзя: копия слилась бы с ним.
         self.assertNotIn('["pull", "--ff-only", remote, "master"]', source)
+
+    def test_the_update_button_uses_own_source(self):
+        """⚠️ Заказ владельца 29.11: обновление тянет **свою** ветку (remote +
+        ветка), а не разбирает ref «по косой» — иначе ветка копии
+        `copies/<идентификатор>` была бы взята за `copies` + `<идентификатор>`."""
+        source = (REPO / "tools" / "minigen-gui" / "bridge" /
+                  "minigen_update.py").read_text(encoding="utf-8")
+        self.assertIn("def own_source(", source)
+        self.assertIn("source = own_source(repo)", source)
+
+    def test_the_copy_code_is_not_taken_from_the_program_automatically(self):
+        """Ключевое правило владельца: копия **не обновляется** из родителя
+        сама. Ни `sync`, ни регистрация папки не вливают мастер программы в
+        код копии."""
+        clone = (REPO / "tools" / "minigen-gui" / "bridge" /
+                 "minigen_clone.py").read_text(encoding="utf-8")
+        sync = clone[clone.index("def sync("):]
+        self.assertNotIn('git(["merge", "--no-edit", "master"]', sync)
+        self.assertNotIn('_ff_master(remote, CLONE_DIR)', sync)
+        # а новая версия программы — **предложение** (геном), а не слияние
+        self.assertIn("геном", sync)
 
     def test_the_rollout_warns_when_the_own_branch_is_behind(self):
         """⚠️ Живой случай 28.11: своя ветка копии отставала на 153 коммита —
