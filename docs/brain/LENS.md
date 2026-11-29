@@ -62,7 +62,7 @@
 | Демоны | `tools/minigen-gui/bridge/minigen_daemons.py` | определение демонов, старт/стоп/рестарт |
 | Надзиратель | `tools/minigen-gui/bridge/minigen_lock.py` | ровно один надзиратель демонов (системная блокировка файла) |
 | Установка | `tools/minigen-gui/bridge/minigen_install.py` | установка программы и ярлыков |
-| Обновление | `tools/minigen-gui/bridge/minigen_update.py` | обновление программы «из окна» |
+| Обновление | `tools/minigen-gui/bridge/minigen_update.py` | обновление программы «из окна»: своё дерево сборки (`build-src`) → сборка → раскатка |
 | КАРМАН | `tools/minigen-gui/bridge/minigen_karman.py` | канал промтов раздела `MiniGen` |
 | Промты | `tools/minigen-gui/bridge/minigen_prompts.py` | промты и планы, место хранения |
 | Приём | `tools/minimax-project-areas/minigen_karman_prompts.py` | клиент раздела КАРМАНА `MiniGen` (list/--done) |
@@ -120,6 +120,11 @@
    раскатка (за владельцем).
 4. **Совет в программе**: агент-цикл → `minigen_council.py` → роли из
    `bridge/council/registry.json` → решение → исполнители.
+5. **Обновление**: кнопка «Обновить программу» → мост → `fetch` своей ветки →
+   **отдельное дерево сборки** (`%LOCALAPPDATA%\minigen-gui\build-src`, отдельный
+   worktree на коммите своей ветки) → `npm run build` → раскатка → демоны и окно
+   на месте. Дерево агента (его ветка и его правки) при этом **не трогают**:
+   обновление больше не отказывает из-за чужой работы.
 
 ## Где живёт мозг проекта
 

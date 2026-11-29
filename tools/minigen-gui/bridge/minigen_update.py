@@ -19,8 +19,12 @@
 - **одна реализация раскатки**: шаг «поставить программу» зовёт тот же
   скрипт, что и вручную (`tools/minimax-project-areas/minigen_rollout.py`),
   а не второй, «упрощённый»;
-- **чужая работа не затирается**: если в исходниках есть незакоммиченные
-  правки — обновление останавливается и говорит об этом;
+- **чужая работа не затирается — и не мешает**: обновление идёт в
+  **отдельном дереве сборки** (`build-src`) на коммите своей ветки, поэтому
+  дерево агента (его ветка, его незакоммиченные правки) обновление не
+  трогает **вовсе** (живые случаи 28.11–29.11: «в исходниках есть
+  незакоммиченные правки», «исходники на ветке … — переключитесь на master» —
+  обновление из-за чужой работы отказывалось);
 - **окно перезапускается отдельно**: раскатка меняет файлы на диске, а
   запущенное окно продолжает работать на старом коде. Поэтому программа
   честно показывает «на диске новее, чем в окне» и предлагает перезапуск
@@ -133,6 +137,147 @@ def _npm(args: list[str]) -> list[str]:
 
 
 # ──────────────────────────────────────────────────────────── исходники
+
+#: Отдельное дерево, из которого собирается окно (машинный каталог программы).
+#:
+#: ⚠️ **Почему не то дерево, где работает агент** (живые случаи 28.11–29.11):
+#: исходники программы лежат в рабочем дереве, где агент ведёт свою ветку и
+#: свои незакоммиченные правки. Обновление из окна проверяло «дерево чистое и
+#: на master» — и отказывалось: «в исходниках есть незакоммиченные правки»,
+#: «исходники на ветке … — переключитесь на master». Переключать **чужую**
+#: ветку нельзя (это отняло бы работу у агента), да и `master` на машине
+#: занят другим деревом — переключиться некуда.
+#:
+#: Поэтому окно собирается в **отдельном дереве**: `git worktree add --detach`
+#: на коммите своей ветки (`own_ref`: программа — `origin/master`, копия —
+#: `origin/base`). Ветка агента не тронута, дерево обновления не мешает
+#: работе, и обновление идёт **автоматически**.
+BUILD_DIR_NAME = "build-src"
+
+
+def build_dir() -> Path:
+    """Дерево, из которого собирается окно (отдельное, не дерево агента)."""
+    return LOCAL / BUILD_DIR_NAME
+
+
+def _same_path(one: Path, other: Path) -> bool:
+    """Один и тот же путь (Windows регистр не различает)."""
+    return os.path.normcase(str(one)) == os.path.normcase(str(other))
+
+
+def _worktree_registered(repo: Path, path: Path) -> bool:
+    """Зарегистрировано ли `path` деревом этого репозитория."""
+    code, out, _ = _git(["worktree", "list", "--porcelain"], repo)
+    if code != 0:
+        return False
+    for line in out.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        try:
+            found = Path(line[len("worktree "):].strip())
+        except OSError:
+            continue
+        if _same_path(found, path):
+            return True
+    return False
+
+
+def prepare_build_tree(repo: Path, ref: str) -> tuple[bool, str]:
+    """Дерево сборки: отдельное, detached, на своей ветке (`ref`).
+
+    ⚠️ Дерево сборки — **собственность программы**: в нём живут только
+    `out/` (сборка) и `node_modules` (зависимости), оба в игноре. Работы
+    агента там не бывает, поэтому обновить его можно смело — иначе окно
+    собиралось бы из чужой ветки (та самая беда, что чинится).
+
+    Возвращает (готово, почему нет).
+    """
+    build = build_dir()
+    if _worktree_registered(repo, build):
+        # Дерево уже есть — переводим его на свежий коммит своей ветки.
+        # `--force` здесь безопасен: см. предупреждение выше.
+        code, out, err = _git(["checkout", "--detach", "--force", ref], build,
+                              timeout=300)
+        if code != 0:
+            return False, ("дерево сборки %s не переведено на %s: %s"
+                           % (build, ref, err or out))
+        return True, ""
+    # Дерева нет (первый раз или каталог убрали) — заводим.
+    if os.path.lexists(str(build)):
+        # Каталог программы, а не чужое дерево: убрать можно.
+        shutil.rmtree(build, ignore_errors=True)
+    build.parent.mkdir(parents=True, exist_ok=True)
+    code, out, err = _git(["worktree", "add", "--detach", str(build), ref],
+                          repo, timeout=600)
+    if code != 0:
+        return False, ("не завёл дерево сборки %s: %s" % (build, err or out))
+    return True, ""
+
+
+def _same_manifest(build: Path, repo: Path) -> bool:
+    """Совпадают ли манифесты окна в дереве сборки и в дереве агента.
+
+    ⚠️ Связывать зависимости можно только когда манифесты **одинаковые**:
+    иначе в дереве агента может не быть нового модуля — и сборка упадёт.
+    """
+    for name in ("package.json", "package-lock.json"):
+        try:
+            same = (build.joinpath(*GUI_REL, name).read_bytes()
+                    == repo.joinpath(*GUI_REL, name).read_bytes())
+        except OSError:
+            return False
+        if not same:
+            return False
+    return True
+
+
+def _link_deps(link: Path, target: Path) -> tuple[bool, str]:
+    """Связать зависимости окна с уже поставленными (быстро, без сети)."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(str(link)):
+        try:
+            os.rmdir(link)          # junction (Windows)
+        except OSError:
+            try:
+                os.unlink(link)     # symlink (Linux/macOS)
+            except OSError as exc:
+                return False, "не убрал старые зависимости: %s" % exc
+    try:
+        if os.name == "nt":
+            # ⚠️ Junction (`mklink /J`) — права администратора не нужны.
+            res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                 capture_output=True, text=True, timeout=60,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if res.returncode != 0:
+                return False, (res.stderr or res.stdout or "").strip()[:200]
+        else:
+            os.symlink(str(target), str(link), target_is_directory=True)
+    except OSError as exc:
+        return False, str(exc)
+    return True, ""
+
+
+def prepare_deps(build: Path, repo: Path) -> tuple[bool, str]:
+    """Зависимости окна в дереве сборки.
+
+    ⚠️ Ставить их заново — минуты и сеть. Поэтому, если в дереве агента
+    зависимости уже есть и манифесты совпадают, мы **связываем** их
+    (junction на Windows) — это мгновенно. Не совпали ⇒ ставим по-настоящему.
+    """
+    gui = build.joinpath(*GUI_REL)
+    deps = gui / "node_modules"
+    if deps.is_dir():
+        return True, ""
+    src_deps = repo.joinpath(*GUI_REL, "node_modules")
+    if src_deps.is_dir() and _same_manifest(build, repo):
+        ok, why = _link_deps(deps, src_deps)
+        if ok:
+            return True, ""
+    code = _stream(_npm(["install"]), gui, "deps")
+    if code != 0:
+        return False, "не поставились зависимости (npm install) — смотри журнал"
+    return True, ""
+
 
 def repo_dir() -> Path:
     """Репозиторий, из которого ставится программа.
@@ -340,45 +485,14 @@ def _fail(step: str, why: str) -> None:
 
 
 def _run() -> None:
-    """Обновление целиком: исходники → сборка → раскатка."""
+    """Обновление целиком: своя ветка → отдельное дерево сборки → раскатка."""
     global _running, _last
     repo = repo_dir()
     try:
         # 1) исходники
-        _log("repo", "исходники: %s" % repo)
-        # ⚠️ Только отслеживаемые файлы (`--untracked-files=no`).
-        # Живой случай 25.11: в корне исходников лежали служебные файлы агента
-        # (тела PR и тексты коммитов) — `git status --porcelain` показывает их
-        # как `??`, и обновление из окна останавливалось с «в исходниках есть
-        # незакоммиченные правки»: владелец не мог обновить программу одной
-        # кнопкой из-за файлов, которых обновление не трогает. Новые файлы
-        # обновление не затирает (сборка пишет в `out/`, который в игноре), а
-        # если fast-forward упрётся в такой файл — git скажет об этом сам и
-        # обновление остановится на шаге «pull» с понятным текстом.
-        code, out, err = _git(["status", "--porcelain", "--untracked-files=no"], repo)
-        if code != 0:
-            _fail("repo", "исходники не читаются: %s" % (err or out))
-            return
-        if out.strip():
-            _fail("repo", "в исходниках есть незакоммиченные правки — обновление "
-                          "чужую работу не трогает; разберись с ними и повтори")
-            return
-        # ⚠️ Ветка (живой случай 24.11): обновление собирает окно и ставит его
-        # на место — а сборка метку берёт из того, что в дереве. Если в дереве
-        # была **ветка разработки**, на место попадала сборка из неё, и окно
-        # потом вечно спорило с «версией на месте». Поэтому обновление идёт
-        # только из master — и говорит об этом прямо.
-        code, out, err = _git(["rev-parse", "--abbrev-ref", "HEAD"], repo)
-        branch = out.strip() if code == 0 else ""
-        if branch and branch not in ("master", "main"):
-            _fail("repo", "исходники на ветке «%s» — обновление собирает окно из "
-                          "master. Переключитесь на master (git checkout master) "
-                          "и повторите" % branch)
-            return
-        gui = repo.joinpath(*GUI_REL)
-        if not (gui / "node_modules").is_dir():
-            _fail("repo", "в исходниках нет node_modules — поставь зависимости "
-                          "(npm install в tools/minigen-gui) и повтори")
+        _log("repo", "исходники программы: %s" % repo)
+        if not (repo / ".git").exists():
+            _fail("repo", "исходники программы не найдены: %s" % repo)
             return
         # ⚠️ Обновление берёт код **своей** машины: программа — свой
         # `origin/master`, копия — своя `origin/base`. Тянуть общий репозиторий
@@ -389,22 +503,45 @@ def _run() -> None:
         remote, _, branch = ref.partition("/")
         if not remote or not branch:
             remote, branch = _remote(repo) or "origin", "master"
+            ref = "%s/%s" % (remote, branch)
 
-        # 2) забрать новую версию
+        # ⚠️ **Чужая работа обновлению не помеха** (живые случаи 28.11–29.11).
+        # Дерево агента бывает грязным и на своей ветке — и раньше обновление
+        # из-за этого отказывалось («в исходниках есть незакоммиченные правки»,
+        # «исходники на ветке … — переключитесь на master»). Переключать чужую
+        # ветку нельзя, да и `master` на машине занят другим деревом.
+        # Теперь обновление **не трогает** дерево агента: сборка и раскатка
+        # идут в отдельном дереве (`build-src`) на коммите своей ветки.
+        # Поэтому проверять тут нечего — только сказать владельцу, что дерево
+        # агента осталось целым.
+        code, out, _ = _git(["status", "--porcelain", "--untracked-files=no"], repo)
+        if code == 0 and out.strip():
+            _log("repo", "в дереве агента есть свои правки — обновление их не "
+                         "трогает: сборка идёт в отдельном дереве")
+
+        # 2) забрать новую версию. Только **ссылки** (`fetch`): рабочее дерево
+        # агента не трогаем и ветку его не двигаем (иначе обновление уводило бы
+        # чужую ветку вперёд под ногами агента).
         _log("pull", "забираю изменения из %s/%s" % (remote, branch))
         code, out, err = _git(["fetch", "--quiet", remote, branch], repo, timeout=600)
         if code != 0:
             _fail("pull", "сервер не отдал изменения: %s" % (err or out))
             return
-        before = _git(["rev-parse", "--short", "HEAD"], repo)[1]
-        code, out, err = _git(["pull", "--ff-only", remote, branch], repo, timeout=600)
-        if code != 0:
-            _fail("pull", "обновить исходники не вышло: %s" % (err or out))
-            return
-        after = _git(["rev-parse", "--short", "HEAD"], repo)[1]
-        _log("pull", "исходники: %s → %s (%s/%s)" % (before, after, remote, branch), "ok")
 
-        # 3) сборка окна
+        # 3) отдельное дерево сборки — свой, чистое, на коммите своей ветки
+        build = build_dir()
+        _log("build", "дерево сборки: %s (%s)" % (build, ref))
+        ok, why = prepare_build_tree(repo, ref)
+        if not ok:
+            _fail("build", why)
+            return
+        ok, why = prepare_deps(build, repo)
+        if not ok:
+            _fail("build", why)
+            return
+
+        # 4) сборка окна — в дереве сборки, из кода своей ветки
+        gui = build.joinpath(*GUI_REL)
         _log("build", "собираю окно (npm run build) — это минута-две")
         code = _stream(_npm(["run", "build"]), gui, "build")
         if code != 0:
@@ -412,19 +549,20 @@ def _run() -> None:
             return
         _log("build", "окно собрано", "ok")
 
-        # 4) раскатка (тот же скрипт, что и вручную)
-        rollout = repo.joinpath(*ROLLOUT_REL)
+        # 5) раскатка (тот же скрипт, что и вручную) — из дерева сборки,
+        #    поэтому на место встаёт код своей ветки, а не код чужой ветки
+        rollout = build.joinpath(*ROLLOUT_REL)
         if not rollout.is_file():
             _fail("rollout", "нет скрипта раскатки: %s" % rollout)
             return
         _log("rollout", "ставлю программу на место и перезапускаю демонов")
-        code = _stream([sys.executable, str(rollout)], repo, "rollout")
+        code = _stream([sys.executable, str(rollout)], build, "rollout")
         if code != 0:
             _fail("rollout", "раскатка не прошла — смотри журнал")
             return
         _log("rollout", "программа поставлена", "ok")
 
-        # 5) готово
+        # 6) готово
         version = installed()
         with _lock:
             _cache["at"] = 0.0
