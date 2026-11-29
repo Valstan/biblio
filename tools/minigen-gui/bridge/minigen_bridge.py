@@ -1660,7 +1660,12 @@ class Bridge:
         agent = Agent(self._chat_dispatch(key), tools.TOOLS,
                       token_provider=self._area_token,
                       settings_provider=state.read_settings,
-                      system_provider=lambda: self._agent_system(repo))
+                      # ⚠️ Конституция агента — **в момент вызова**, а не при
+                      # создании чата: чат мог быть заведён раньше, чем агента
+                      # запустили (тогда репозиторий был неизвестен ⇒ чат
+                      # отвечал голосом Управляющего «МиниГена»).
+                      system_provider=lambda: self._agent_system(
+                          str((agent_chats.get(key) or {}).get("repo") or "")))
         return {"key": key, "agent": agent,
                 "history": chat_store.load(key),
                 "area": area, "repo": repo,

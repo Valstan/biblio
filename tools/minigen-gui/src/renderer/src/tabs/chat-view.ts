@@ -22,9 +22,31 @@ const GREETING =
 const NO_MODEL =
   'Нейросеть недоступна. Управление остаётся у алгоритмических функций — сторожа продолжают работу.'
 
+/**
+ * Кто ведёт этот чат.
+ *
+ * ⚠️ Заказ владельца 28.11: «чат с агентом» — значит с **его** характером и
+ * правилами, а не с характером программы. Поэтому приветствие зависит от
+ * чата: у агента — своё имя и своя конституция, у Управляющего — устройство
+ * программы.
+ */
+export interface ChatWho {
+  /** Название агента (для чата агента внутри «МиниГена»). */
+  title?: string
+}
+
 /** Приветствие окна: первая реплика переписки. */
-export function greetingMessage(): ChatMessage {
-  return { role: 'system', text: GREETING }
+export function greetingText(who?: ChatWho): string {
+  const title = (who?.title || '').trim()
+  if (title) {
+    return `Я — агент «${title}». Работаю в своём репозитории по своей конституции и выполняю действия через инструменты. Скажите, что сделать или починить.`
+  }
+  return GREETING
+}
+
+/** Приветствие окна: первая реплика переписки. */
+export function greetingMessage(who?: ChatWho): ChatMessage {
+  return { role: 'system', text: greetingText(who) }
 }
 
 /** Русская форма слова: 1 действие / 2-4 действия / 5+ действий. */
@@ -86,9 +108,9 @@ export function pendingNote(pending: PendingAction): string {
  * Привести сообщения моста к виду окна: убрать мусор (пустой текст без
  * вызовов), сохранить порядок, вернуть приветствие первым.
  */
-export function restoreMessages(stored: ChatMessage[]): ChatMessage[] {
+export function restoreMessages(stored: ChatMessage[], who?: ChatWho): ChatMessage[] {
   const clean = (stored ?? []).filter(isVisible).filter((message) => message.text !== GREETING)
-  return [greetingMessage(), ...clean]
+  return [greetingMessage(who), ...clean]
 }
 
 /** Дописать реплику в переписку. */
