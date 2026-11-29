@@ -310,8 +310,8 @@ def git_out(args: list[str], cwd: Path, timeout: int = 60) -> str:
     return (proc.stdout or "").strip()
 
 
-def own_ref(repo: Path) -> str:
-    """Ветка-источник, из которой берёт код **эта** машина.
+def own_source(repo: Path) -> dict[str, str]:
+    """Откуда эта машина берёт свой код: `ref`, `remote`, `branch`, `kind`.
 
     ⚠️ **Живой случай 28.11: раскатка на копии падала.** Копия программы —
     отдельный репозиторий (`Valstan/minigen-<идентификатор>`), и ветки
@@ -321,30 +321,77 @@ def own_ref(repo: Path) -> str:
     раскатываю» ⇒ **раскатка останавливалась**, и копия не обновлялась
     вовсе (в журнале обновления 28.11 — так и было).
 
+    Живой случай 29.11 (заказ владельца): **копии живут отдельно.** Копия —
+    не копия родителя «на автомате»: её код не должен сливаться с кодом
+    программы без решения человека. Обмен — генами (как у бактерий: свой ген
+    можно передать, чужой — принять, решение всегда за человеком).
+
     ⚠️ Правило **одно на всю программу**: и раскатка, и кнопка «Обновить
     программу» зовут эту функцию. Вторая правда тут же разошлась бы
     (как с «Режимом» и «Автоматом»).
 
-    Порядок:
-    1. `origin/master` есть ⇒ это репозиторий **программы** (оригинал);
-    2. иначе `origin/base` есть ⇒ это репозиторий **копии** ⇒ своя ветка;
-    3. иначе — ветка, за которой следит текущая (`@{upstream}`);
-    4. иначе — `origin/master` (как раньше: пусть скажет git, что не вышло).
+    Порядок (по **фактам на машине**, а не по предположению «у всех есть
+    master»):
+    1. рабочая ветка `copies/<идентификатор>` ⇒ это **копия** в «общем»
+       режиме: её код — эта ветка (она лежит в репозитории программы), а **не**
+       мастер программы;
+    2. `origin/master` есть ⇒ это репозиторий **программы** (оригинал);
+    3. иначе `origin/base` есть ⇒ это репозиторий **копии** ⇒ своя ветка;
+    4. иначе — ветка, за которой следит текущая (`@{upstream}`);
+    5. иначе — `origin/master` (как раньше: пусть скажет git, что не вышло).
+
+    `remote` и `branch` — откуда забирать свежее (кнопка «Обновить
+    программу» тянет ими), `ref` — что именно ставится на место.
     """
     try:
         repo = Path(repo)
     except TypeError:
         repo = Path(str(repo))
+    fallback = {"ref": "origin/master", "remote": "origin", "branch": "master",
+                "kind": "программа"}
     if not repo.is_dir():
-        return "origin/master"
-    for ref in ("origin/master", "origin/base"):
+        return fallback
+    # 1. копия в «общем» режиме: её рабочая ветка — `copies/<идентификатор>`
+    #    ⚠️ Ищем **все** локальные ветки `copies/*`, а не только текущую:
+    #    отдельное дерево сборки (`build-src`) — detached, и по текущей ветке
+    #    копию было бы не узнать (а сборка поехала бы из кода родителя).
+    current = git_out(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+    copies = [line.strip() for line in
+              (git_out(["for-each-ref", "--format=%(refname:short)",
+                        "refs/heads/copies/"], repo) or "").splitlines()
+              if line.strip()]
+    if copies:
+        branch = current if current in copies else copies[0]
+        tracked = git_out(["rev-parse", "--abbrev-ref", "--symbolic-full-name",
+                            "%s@{u}" % branch], repo)
+        remote, _, tracked_branch = tracked.partition("/") if tracked else ("", "", "")
+        if not remote:
+            remote, tracked_branch = "upstream", branch
+        return {"ref": branch, "remote": remote, "branch": tracked_branch,
+                "kind": "копия"}
+    # 2-3. программа или копия со своим репозиторием
+    for ref, remote, branch, kind in (("origin/master", "origin", "master",
+                                       "программа"),
+                                      ("origin/base", "origin", "base", "копия")):
         if git_out(["rev-parse", "--verify", "--quiet", ref], repo):
-            return ref
+            return {"ref": ref, "remote": remote, "branch": branch, "kind": kind}
+    # 4. ветка, за которой следит текущая
     tracked = git_out(["rev-parse", "--abbrev-ref", "--symbolic-full-name",
                         "@{upstream}"], repo)
     if tracked and "/" in tracked:
-        return tracked
-    return "origin/master"
+        remote, _, branch = tracked.partition("/")
+        return {"ref": tracked, "remote": remote, "branch": branch,
+                "kind": "копия"}
+    return fallback
+
+
+def own_ref(repo: Path) -> str:
+    """Ветка-источник, из которой берёт код **эта** машина.
+
+    Тонкая обёртка над `own_source` — правило **одно** (живой случай 28.11 и
+    заказ владельца 29.11 про независимые копии).
+    """
+    return own_source(repo)["ref"]
 
 
 # ────────────────────────────────────────────────────────── конфиги
