@@ -510,6 +510,21 @@ def auth_switched_at(area_dir: Path) -> int:
         return 0
 
 
+def note_revive_pending(state: dict, session_id: str, verdict: dict,
+                        text: str = "") -> None:
+    """Пометить: ждём **ответа агента** на «Продолжай» («отправлено» ≠ «готово»).
+
+    ⚠️ 29.11, чужой опыт: команда ушла — но работа продолжилась ли? Ответ
+    приходит новым сообщением ⇒ запоминаем, где остановились, и на следующем
+    проходе сравниваем (см. `revive_confirmation`).
+    """
+    state.setdefault("revive_pending", {})[session_id] = {
+        "at": int(time.time()),
+        "msg_id": int(verdict.get("last_msg_id") or 0),
+        "text": (text or "")[:120],
+    }
+
+
 def revive_confirmation(verdict: dict, pending: dict) -> str:
     """Что сказать про подтверждение продолжения.
 
@@ -1462,11 +1477,7 @@ def apply_decision(area: dict, sess: dict, verdict: dict, decision: dict,
             # ⚠️ «Отправлено» ≠ «готово» (29.11, чужой опыт): команда ушла —
             # но **продолжилась ли работа**? Подтверждаем по факту ответа
             # агента (на следующем проходе), а не по факту отправки.
-            state.setdefault("revive_pending", {})[sess["session_id"]] = {
-                "at": int(time.time()),
-                "msg_id": int(verdict.get("last_msg_id") or 0),
-                "text": (text or "")[:120],
-            }
+            note_revive_pending(state, sess["session_id"], verdict, text)
         return report
     if action == thread.FINISH:
         # Закрывать можно: отчёт о выполнении есть либо решил «Управляющий».
@@ -2033,6 +2044,31 @@ def act(area: dict, verdicts: list, state: dict, dry_run: bool = False) -> list:
             actions.append({"session": v["session_id"], "action": "«Продолжай» после вендора", "result": res})
             core.log("СЕССИИ: %s — сессия %s упала на нестабильности модели, вендор ожил: %s" % (
                 slug, v["session_id"][:12], res.get("why")))
+            continue
+        if v["verdict"] == "смена аккаунта":
+            # ⚠️ Ход прерван сменой входа (50112): работа **не закончена** — она
+            # просто прервана. Продолжаем (как брошенную нитку), но **не**
+            # сообщаем о падении кода: причина понятна — это смена входа, а не
+            # дефект программы (иначе «Управляющий» будет чинить не то).
+            if cool:
+                continue
+            if dry_run:
+                actions.append({"session": v["session_id"],
+                                "action": "«Продолжай» после смены входа (сухой прогон)"})
+                continue
+            res = send_to_session(area, {"session_id": v["session_id"],
+                                         "workspace_dir": area.get("folder", "")},
+                                  REVIVE_PROMPT, background=True,
+                                  tag="смена входа:%s" % (v.get("turn_id") or ""),
+                                  why="«Продолжай» после смены входа")
+            state.setdefault("revived", {})[v["session_id"]] = int(time.time())
+            if res.get("ok"):
+                note_revive_pending(state, v["session_id"], v)
+            actions.append({"session": v["session_id"],
+                            "action": "«Продолжай» после смены входа", "result": res})
+            core.log("СЕССИИ: %s — сессия %s: ход прерван сменой входа → "
+                     "«Продолжай»: %s" % (
+                         slug, v["session_id"][:12], res.get("why")))
             continue
         if v["verdict"] == "ошибка":
             # ⚠️ Промт КАРМАНА #185: ход агента упал, и это **не сеть и не

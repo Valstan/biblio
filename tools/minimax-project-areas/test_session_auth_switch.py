@@ -208,5 +208,68 @@ class AuthSwitchTest(unittest.TestCase):
         self.assertEqual(note, "")
 
 
+class FakeProc:
+    """Процесс `mcode exec`, который «пошёл»."""
+
+    pid = 4242
+
+    def poll(self):
+        return None
+
+
+class AuthSwitchRouteTest(unittest.TestCase):
+    """Маршрут вердикта «смена аккаунта»: продолжаем, а не считаем падением кода."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.area_dir = make_area(self.root)
+        self.watcher = _watcher()
+        self.sent: list[str] = []
+        self.reports: list[tuple] = []
+        self.logs: list[str] = []
+        watcher = self.watcher
+
+        def fake_run(args, area_dir, timeout=300, background=False, logfile=None,
+                     **kwargs):
+            self.sent.append(" ".join(str(a) for a in args))
+            return FakeProc()
+
+        watcher.core.mcode_run = fake_run
+        watcher.core.log = lambda msg, *a, **k: self.logs.append(str(msg))
+        watcher.core.report = lambda level, kind, text, area="": self.reports.append(
+            (level, kind, text))
+        watcher.core.refresh_env = lambda: {}
+        # Лекарка команд — во временный каталог: живое состояние машины не трогаем.
+        watcher.core.SESSION_SENDS_STATE = self.root / "sends.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_the_session_is_continued_not_reported_as_a_crash(self) -> None:
+        """Ход прерван сменой входа ⇒ «Продолжай», и **без** отчёта о падении.
+
+        ⚠️ Иначе «Управляющий» будет чинить код программы, который цел: причина
+        (смена входа) понятна.
+        """
+        add_session(self.area_dir, "sess-1", error_code=50112,
+                    error_message="Authentication session changed.")
+        area = {"slug": "test", "dir": self.area_dir,
+                "folder": str(self.area_dir), "title": "ТЕСТ", "autoheal": True}
+        state: dict = {}
+        verdicts = self.watcher.survey(area, state)
+        by_id = {v["session_id"]: v for v in verdicts}
+        self.assertEqual((by_id.get("sess-1") or {}).get("verdict"),
+                         "смена аккаунта")
+        actions = self.watcher.act(area, verdicts, state)
+        self.assertTrue(self.sent, "сессию после смены входа не продолжили")
+        self.assertIn("Продолжай", self.sent[-1])
+        # и никакого «падения программы»: причина понятна
+        crashes = [item for item in self.reports if item[1] == "crash"]
+        self.assertEqual(crashes, [], "смена входа не должна выглядеть падением кода")
+        # и мы ждём ответа агента («отправлено» ≠ «готово»)
+        self.assertIn("sess-1", state.get("revive_pending") or {})
+
+
 if __name__ == "__main__":
     unittest.main()
