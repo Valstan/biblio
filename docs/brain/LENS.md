@@ -87,6 +87,7 @@
 | Мост в окно | `tools/minigen-gui/src/preload/index.ts` | `contextBridge`: `call`, `openExternal`, `saveText`, `pickFiles` |
 | Оболочка | `tools/minigen-gui/src/renderer/src/App.tsx` | вкладки, опрос состояния, обработка ошибок |
 | Вкладки | `tools/minigen-gui/src/renderer/src/tabs/` | Области · Статистика · Сеть · Чат · Журнал · Гены · Агенты · Промты · Обновление · Настройки |
+| Ряд действий агента | `tools/minigen-gui/src/renderer/src/tabs/ActionRow.tsx`, `tools/minigen-gui/src/renderer/src/tabs/agent-actions.ts` | кнопки управления агентом — **в одну строку**; не помещаются ⇒ значки, подпись **над** кнопкой при наведении |
 | Контракт | `tools/minigen-gui/src/shared/types.ts` | общий контракт данных окна и моста |
 
 ### Слой 4 — встроенная нейросеть

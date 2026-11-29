@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { AREA_COLUMNS, sortColumnsHint } from '../src/renderer/src/tabs/areas-sort'
 import { TABS } from '../src/renderer/src/tabs/tabs'
 import { DRIVER_BUTTONS, DRIVER_LABELS, DRIVER_VALUES } from '../src/renderer/src/tabs/driver-view'
+import { areaActions } from '../src/renderer/src/tabs/agent-actions'
 
 /**
  * Сторож на переключатели в списке областей (промт КАРМАНА #177; два
@@ -110,11 +111,38 @@ describe('сторож на переключатели списка област
   })
 
   it('кнопка удаления агента — рядом с остальными действиями строки', () => {
-    expect(tab).toContain('Удалить')
     expect(api).toContain('deleteAgent')
     expect(api).toContain('deleteAgentPlan')
-    // кнопка удаления — в той же ячейке действий, что и «Старт»/«Стоп»
-    expect(tab).toContain('className="actions"')
+    // ⚠️ Заказ владельца 29.11: действия строки — **один ряд кнопок**
+    // (`ActionRow`), и удаление среди них, а не отдельной кнопкой внизу.
+    expect(tab).toContain('ActionRow')
+    expect(tab).toContain('areaActions(row)')
+    const actions = areaActions({
+      area: 'ideas',
+      agent: null,
+      live: {
+        slug: 'ideas',
+        title: 'Идеи',
+        folder: 'D:/ideas',
+        karman: 'IDEAS',
+        autoheal: true,
+        dir: 'C:/areas/p-ideas',
+        running: true,
+        exists: true,
+        account: { state: 'живой' },
+        sessions: []
+      },
+      title: 'Идеи',
+      role: '—',
+      repo: '—',
+      skills: [],
+      requests: 0,
+      missing: [],
+      areaMissing: false
+    })
+    expect(actions.map((action) => action.key)).toContain('delete')
+    // и удаление — опасное действие (другая краска, а не «как все»)
+    expect(actions.find((action) => action.key === 'delete')?.danger).toBe(true)
   })
 
   it('в окне нет ни колонки «Режим», ни её модуля с кнопками', () => {
@@ -160,8 +188,34 @@ describe('сторож на переключатели списка област
   })
 
   it('«Новый вход» — запасной ручной путь, и это сказано в подсказке', () => {
-    expect(tab).toContain('Новый вход')
-    expect(tab).toContain('Запасной ручной путь')
+    // ⚠️ Заказ владельца 29.11: кнопки в узком виде — значки, а подпись
+    // приходит по наведению. Значит, смысл кнопки должен быть в **подсказке**
+    // (она появляется над кнопкой), а не только в надписи.
+    const relogin = areaActions({
+      area: 'ideas',
+      agent: null,
+      live: {
+        slug: 'ideas',
+        title: 'Идеи',
+        folder: 'D:/ideas',
+        karman: 'IDEAS',
+        autoheal: true,
+        dir: 'C:/areas/p-ideas',
+        running: true,
+        exists: true,
+        account: { state: 'живой' },
+        sessions: []
+      },
+      title: 'Идеи',
+      role: '—',
+      repo: '—',
+      skills: [],
+      requests: 0,
+      missing: [],
+      areaMissing: false
+    }).find((action) => action.key === 'relogin')
+    expect(relogin?.label).toBe('Новый вход')
+    expect(relogin?.hint).toContain('Запасной ручной путь')
   })
 
   it('колонка водителя узкая, а строка «сейчас: …» её не раздувает', () => {
