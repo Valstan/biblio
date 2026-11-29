@@ -88,3 +88,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_switch_login_epoch.py
       - name: Приёмка «сторож знает смену входа и подтверждает подъём по факту» (29.11)
         run: python3 tools/minimax-project-areas/test_session_auth_switch.py
+      - name: Приёмка «область агента внутри «МиниГена» — под присмотром лечащего» (29.11)
+        run: python3 tools/minimax-project-areas/test_agent_chat_areas.py

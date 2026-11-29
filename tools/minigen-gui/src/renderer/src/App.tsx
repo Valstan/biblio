@@ -290,6 +290,10 @@ export default function App() {
   const areas = snapshot?.areas ?? []
   // Вкладки агентов: закрытые скрыты, но агенты продолжают работать.
   const visibleChats = agentChats.filter((chat) => !closedChats.includes(chat.key))
+  // Имя агента для его чата: приветствие должно звучать его голосом, а не
+  // голосом Управляющего (живой случай 29.11).
+  const agentTitleOf = (key: string): string =>
+    agentChats.find((chat) => chat.key === key)?.title || ''
 
   // ── индикатор «жив ли МиниГен» (23.11, вопрос владельца) ──────────────
   // Показываем в шапке, на любой вкладке: сколько демонов живо, кто ими
@@ -413,7 +417,9 @@ export default function App() {
           />
         )}
         {/* Чат агента, запущенного внутри «МиниГена». */}
-        {tab.startsWith('agent:') && <ChatTab chat={tab} />}
+        {tab.startsWith('agent:') && (
+          <ChatTab chat={tab} agentTitle={agentTitleOf(tab)} />
+        )}
         {tab === 'stats' && <StatsTab run={run} busy={busy} />}
         {tab === 'network' && <NetworkTab snapshot={snapshot} run={run} busy={busy} />}
         {tab === 'chat' && <ChatTab />}

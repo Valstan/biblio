@@ -48,7 +48,11 @@ import {
  * в контекст хода. Приложенный файл уходит в модель (в вендор) — об этом
  * окно предупреждает честно, а не молча.
  */
-export default function ChatTab({ chat = '' }: { chat?: string }) {
+export default function ChatTab({ chat = '', agentTitle = '' }: { chat?: string; agentTitle?: string }) {
+  // Кто ведёт этот чат: у агента внутри «МиниГена» — его имя (приветствие
+  // должно звучать его голосом, а не голосом Управляющего — заказ владельца
+  // 28.11, живой случай 29.11).
+  const who = { title: agentTitle }
   // ⚠️ **Ключ чата**: пусто — «Управляющий», `agent:<слаг>` — агент,
   // запущенный внутри «МиниГена» (заказ владельца 28.11). У каждого чата
   // своя переписка, своё ожидающее подтверждение и своя занятость.
@@ -121,10 +125,10 @@ export default function ChatTab({ chat = '' }: { chat?: string }) {
   const loadHistory = async () => {
     try {
       const history = await api.chatHistory(chat)
-      chatStore.restore(restoreMessages(history?.messages ?? []), chat)
+      chatStore.restore(restoreMessages(history?.messages ?? [], who), chat)
     } catch (err) {
       setMessages(
-        appendMessage(restoreMessages([]), {
+        appendMessage(restoreMessages([], who), {
           role: 'system',
           text: `мост не ответил — переписка не восстановлена: ${(err as Error).message}`
         })
@@ -374,7 +378,7 @@ export default function ChatTab({ chat = '' }: { chat?: string }) {
   const clear = () => {
     chatStore.reset(chat)
     // приветствие остаётся: это приветствие окна, а не реплика истории
-    setMessages(restoreMessages([]))
+    setMessages(restoreMessages([], who))
     setPending(undefined)
     void api.chatReset(chat)
   }

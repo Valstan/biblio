@@ -288,6 +288,38 @@ def write_state(path: Path, data: dict) -> None:
         pass
 
 
+#: Реестр агентских чатов программы: кто запущен **внутри** «МиниГена» (заказ
+#: владельца 28.11 — чат с агентом в отдельной вкладке).
+#:
+#: ⚠️ Живой случай 29.11: у агента «Идеи» **нет своего десктопа** ⇒ его область
+#: не попадала в «запущенные» ⇒ лечащий её не смотрел ⇒ токен протух (8 ч) ⇒
+#: чат отдавал «вендор ответил 401: invalid access token». Агент внутри
+#: «МиниГена» — тоже работающая область, её вход нужен каждый день.
+AGENT_CHATS_FILE = (Path(os.environ.get("LOCALAPPDATA", "")) / "minigen-gui"
+                    / "agent-chats.json")
+
+
+def agent_chat_areas() -> set:
+    """Области агентов, запущенных внутри «МиниГена» (пусто — никого нет).
+
+    ⚠️ Читаем **тот же** файл, что и программа (одна правда ✓): реестр чатов
+    ведёт мост, а лечащий (ядро) берёт из него список областей под присмотр.
+    """
+    try:
+        data = json.loads(AGENT_CHATS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return set()
+    items = data.get("chats") if isinstance(data, dict) else data
+    out: set = set()
+    for item in (items or []):
+        if not isinstance(item, dict):
+            continue
+        area = str(item.get("area") or "").strip()
+        if area:
+            out.add(area)
+    return out
+
+
 # ──────────────────────────────────────── откуда машина берёт свой код
 
 def git_out(args: list[str], cwd: Path, timeout: int = 60) -> str:
