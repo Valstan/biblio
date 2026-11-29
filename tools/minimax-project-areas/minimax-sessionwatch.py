@@ -71,6 +71,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -86,6 +87,13 @@ import minigen_core as core  # noqa: E402
 import minigen_thread as thread  # noqa: E402
 
 BALANCE_CODE = 50110
+# ⚠️ **Смена входа** (29.11, разбор чужого опыта про «бесшовную смену
+# аккаунта»): локальный 401 рантайма «Authentication session changed.» —
+# эпоха логина не совпала с той, под которую был начат ход. Раньше сторож
+# этот отпечаток не знал ⇒ смерть выглядела «загадочной ошибкой», и агент
+# искал **потерянный контекст** вместо прерванного turn'а.
+AUTH_EPOCH_CODE = 50112
+AUTH_EPOCH_MARKERS = ("authentication session changed", "authentication_error")
 # Код провайдера «соединение с моделью оборвалось» (21.11: `50113`,
 # error_message «Connection error.»). Это сеть, а не аккаунт.
 NET_CODE = 50113
@@ -119,6 +127,9 @@ PROBE_TEXTS = ("ping", "пинг", "probe")
 # (`driver_of`, `live_manager_session`, `live_sessions`).
 RECOVERY_WAIT = 900      # после восстановления сети ждём 15 минут перед «Продолжай»
 REVIVE_COOLDOWN = 900    # не чаще одного «Продолжай» на сессию за 15 минут
+#: ⚠️ «Отправлено» ≠ «готово» (29.11, чужой опыт про подъём сессии): сколько
+#: ждём **ответа агента** на «Продолжай», прежде чем сказать «не ответил».
+REVIVE_CONFIRM_WAIT = 300
 #: ⚠️ ПРОМТ КАРМАНА #177 (п. 7): зависшая сессия (ход идёт, а сообщений
 #: нет) — это «задание не выполнено, но нитка встала». Встроенная нейросеть
 #: решает, что с ней делать, а «продолжать» — это **попытка продолжения**.
@@ -478,6 +489,61 @@ def context_peak(con, session_id: str, window_ms: int = 24 * 3600 * 1000) -> dic
     return {"peak_tokens": int(r[0][0] or 0) if r else 0}
 
 
+def auth_switched_at(area_dir: Path) -> int:
+    """Когда в области последний раз меняли вход (0 — неизвестно).
+
+    ⚠️ Факт берём у **переключателя** (`minimax-switch.py`) — он и пишет его
+    при подмене. Своё время сторож не вычисляет: иначе «окно смерти» считалось
+    бы не по факту (а по mtime файла, который пишет и сам рантайм).
+    """
+    if not area_dir:
+        return 0
+    try:
+        import importlib.util
+        path = Path(__file__).resolve().parent / "minimax-switch.py"
+        spec = importlib.util.spec_from_file_location("minimax_switch_meta", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        meta = mod.read_meta(Path(area_dir))
+        return int(meta.get("switched_at_ms") or 0)
+    except Exception:  # noqa: BLE001 — время смены не критично для вердикта
+        return 0
+
+
+def note_revive_pending(state: dict, session_id: str, verdict: dict,
+                        text: str = "") -> None:
+    """Пометить: ждём **ответа агента** на «Продолжай» («отправлено» ≠ «готово»).
+
+    ⚠️ 29.11, чужой опыт: команда ушла — но работа продолжилась ли? Ответ
+    приходит новым сообщением ⇒ запоминаем, где остановились, и на следующем
+    проходе сравниваем (см. `revive_confirmation`).
+    """
+    state.setdefault("revive_pending", {})[session_id] = {
+        "at": int(time.time()),
+        "msg_id": int(verdict.get("last_msg_id") or 0),
+        "text": (text or "")[:120],
+    }
+
+
+def revive_confirmation(verdict: dict, pending: dict) -> str:
+    """Что сказать про подтверждение продолжения.
+
+    ⚠️ «Отправлено» ≠ «готово» (29.11, чужой опыт про подъём сессии): команда
+    ушла — но **продолжилась ли работа**? Ответ агента приходит новым
+    сообщением ⇒ сравниваем последние сообщения. Если ответа нет дольше
+    `REVIVE_CONFIRM_WAIT` — говорим честно, что продолжение не подтверждено.
+
+    Возвращает: «подтверждено ответом» / «ответа нет» / «» (ещё ждём).
+    """
+    new_id = int(verdict.get("last_msg_id") or 0)
+    sent_at = int(pending.get("at") or 0)
+    if new_id > int(pending.get("msg_id") or 0):
+        return "подтверждено ответом"
+    if int(time.time()) - sent_at > REVIVE_CONFIRM_WAIT:
+        return "ответа нет"
+    return ""
+
+
 def classify(area: dict, sess: dict, con, compacted: dict = None) -> dict:
     """Вердикт по сессии: что с ней и надо ли что-то делать."""
     sid = sess["session_id"]
@@ -578,6 +644,27 @@ def classify(area: dict, sess: dict, con, compacted: dict = None) -> dict:
             or sess["status"] in ("error", "aborted")
             or outcome in ("failed", "aborted")):
         blob = ("%s %s" % (sess["error_message"] or "", turn.get("input_json") or "")).lower()
+        # ⚠️ **Смена входа** (29.11, разбор чужого опыта): локальный 401
+        # «Authentication session changed.» — эпоха логина не совпала с той, под
+        # которую был начат ход ⇒ прерван **turn**, а не потерян контекст.
+        # Называть причину неверно нельзя: агент тогда ищет потерянный контекст
+        # вместо того, чтобы продолжить прерванную работу.
+        #
+        # ⚠️ **Временное окно смерти**: у каждой смерти своё окно. Ошибка,
+        # пришедшая уже после **следующей** подмены, относится к
+        # **предыдущей** — и говорить «это смена входа» тогда неверно.
+        if sess["error_code"] == AUTH_EPOCH_CODE or any(m in blob for m in AUTH_EPOCH_MARKERS):
+            died_at = int(turn.get("completed_at_ms") or sess.get("updated_at_ms") or 0)
+            switched_at = auth_switched_at(area.get("dir") or "")
+            earlier = bool(switched_at and died_at and died_at < switched_at)
+            v["verdict"] = "смена аккаунта"
+            v["reason"] = ("ход прерван сменой входа (50112) — это **прерванный "
+                           "turn**, а не потерянный контекст"
+                           + ("; смена была раньше — прерывание относится к ней"
+                              if earlier else ""))
+            v["auth_switch"] = {"died_at": died_at, "switched_at": switched_at,
+                                "previous_switch": earlier}
+            return v
         net = any(m in blob for m in NET_MARKERS) or sess["error_code"] == NET_CODE
         v["reason"] = "ход упал: %s" % ((sess["error_message"] or "без текста")[:120])
         if net:
@@ -1386,6 +1473,11 @@ def apply_decision(area: dict, sess: dict, verdict: dict, decision: dict,
         report["ok"] = bool(res.get("ok"))
         report["why"] = ("подтолкнули продолжить работу по нитке: %s"
                          % res.get("why")) if res.get("ok") else res.get("why")
+        if res.get("ok"):
+            # ⚠️ «Отправлено» ≠ «готово» (29.11, чужой опыт): команда ушла —
+            # но **продолжилась ли работа**? Подтверждаем по факту ответа
+            # агента (на следующем проходе), а не по факту отправки.
+            note_revive_pending(state, sess["session_id"], verdict, text)
         return report
     if action == thread.FINISH:
         # Закрывать можно: отчёт о выполнении есть либо решил «Управляющий».
@@ -1670,6 +1762,20 @@ def act(area: dict, verdicts: list, state: dict, dry_run: bool = False) -> list:
         if (by_id.get(sid) or {}).get("verdict") != "кончились очки":
             seen_map.pop(sid, None)
     for v in verdicts:
+        # ⚠️ «Отправлено» ≠ «готово» (29.11, чужой опыт про подъём сессии):
+        # если мы подтолкнули продолжение — результат говорим **по факту
+        # ответа агента**, а не по факту отправки команды.
+        pending = (state.get("revive_pending") or {}).get(v["session_id"])
+        if pending:
+            note = revive_confirmation(v, pending)
+            if note:
+                state["revive_pending"].pop(v["session_id"], None)
+                actions.append({"session": v["session_id"],
+                                "action": "продолжение: %s" % note})
+                core.log("СЕССИИ: %s — продолжение: %s" % (v["session_id"][:12], note))
+                core.report("info" if note == "подтверждено ответом" else "warn",
+                            "session", "%s: продолжение — %s" % (slug, note),
+                            area=slug)
         last = int((state.get("revived") or {}).get(v["session_id"]) or 0)
         cool = int(time.time()) - last < REVIVE_COOLDOWN
         if v["verdict"] == "управляющий":
@@ -1939,6 +2045,31 @@ def act(area: dict, verdicts: list, state: dict, dry_run: bool = False) -> list:
             core.log("СЕССИИ: %s — сессия %s упала на нестабильности модели, вендор ожил: %s" % (
                 slug, v["session_id"][:12], res.get("why")))
             continue
+        if v["verdict"] == "смена аккаунта":
+            # ⚠️ Ход прерван сменой входа (50112): работа **не закончена** — она
+            # просто прервана. Продолжаем (как брошенную нитку), но **не**
+            # сообщаем о падении кода: причина понятна — это смена входа, а не
+            # дефект программы (иначе «Управляющий» будет чинить не то).
+            if cool:
+                continue
+            if dry_run:
+                actions.append({"session": v["session_id"],
+                                "action": "«Продолжай» после смены входа (сухой прогон)"})
+                continue
+            res = send_to_session(area, {"session_id": v["session_id"],
+                                         "workspace_dir": area.get("folder", "")},
+                                  REVIVE_PROMPT, background=True,
+                                  tag="смена входа:%s" % (v.get("turn_id") or ""),
+                                  why="«Продолжай» после смены входа")
+            state.setdefault("revived", {})[v["session_id"]] = int(time.time())
+            if res.get("ok"):
+                note_revive_pending(state, v["session_id"], v)
+            actions.append({"session": v["session_id"],
+                            "action": "«Продолжай» после смены входа", "result": res})
+            core.log("СЕССИИ: %s — сессия %s: ход прерван сменой входа → "
+                     "«Продолжай»: %s" % (
+                         slug, v["session_id"][:12], res.get("why")))
+            continue
         if v["verdict"] == "ошибка":
             # ⚠️ Промт КАРМАНА #185: ход агента упал, и это **не сеть и не
             # вендор** (эти два случая разобраны выше). Значит, сообщение —
@@ -1983,6 +2114,12 @@ def act(area: dict, verdicts: list, state: dict, dry_run: bool = False) -> list:
             actions.append({"session": v["session_id"], "action": "«Продолжай»", "result": res})
             core.log("СЕССИИ: %s — сессия %s: %s → «Продолжай»: %s" % (
                 slug, v["session_id"][:12], v["verdict"], res.get("why")))
+    # Уборка ожиданий ответа: по живым сессиям (иначе файл состояния растёт
+    # вечно — сессии закрываются, а ожидание остаётся).
+    alive_ids = {v["session_id"] for v in verdicts}
+    for sid in list((state.get("revive_pending") or {}).keys()):
+        if sid not in alive_ids:
+            state["revive_pending"].pop(sid, None)
     return actions
 
 
