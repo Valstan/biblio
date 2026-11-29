@@ -12,6 +12,8 @@ import {
   type AreaSortKey
 } from './areas-sort'
 import { DRIVER_BUTTONS, driverHint, driverPosition } from './driver-view'
+import ActionRow from './ActionRow'
+import { areaActions, chatActions } from './agent-actions'
 import {
   applyConfirmText,
   channelView,
@@ -144,17 +146,19 @@ export default function AgentsTab({
     switch (key) {
       case 'area':
         return (
-          <>
-            <div className="title">{area?.title || row.area}</div>
-            <div className="muted small">
+          <div className="cell-area">
+            <div className="title ellipsis" title={area?.title || row.area}>
+              {area?.title || row.area}
+            </div>
+            {/* ⚠️ Рабочая папка — в подсказку: в строке она занимала бы
+                половину ширины и раздувала столбец (заказ владельца 29.11 —
+                строка агента должна быть компактной). */}
+            <div className="muted small ellipsis" title={area?.folder || row.area}>
               {row.area}
-              {area?.folder ? ` · ${area.folder}` : ''}
             </div>
             {area && <ActivityLine area={area} />}
-            {row.areaMissing && (
-              <div className="muted small">область не заведена</div>
-            )}
-          </>
+            {row.areaMissing && <div className="small warn-line">область не заведена</div>}
+          </div>
         )
       case 'account':
         if (!area) return <span className="muted">—</span>
@@ -175,8 +179,11 @@ export default function AgentsTab({
           return <span className="muted">—</span>
         }
         return (
+          // ⚠️ Два чипа, а не три (заказ владельца 29.11 — строка агента
+          // компактная): в столбце иначе они встают столбиком и строка
+          // растёт вчетверо. Остальные — счётчиком «+N».
           <div className="chips">
-            {area.sessions.slice(0, 3).map((session) => (
+            {area.sessions.slice(0, 2).map((session) => (
               <span
                 key={session.session_id}
                 className={`chip ${verdictClass(session.verdict)}`}
@@ -186,8 +193,8 @@ export default function AgentsTab({
                 {session.fill ? ` ${session.fill}%` : ''}
               </span>
             ))}
-            {area.sessions.length > 3 && (
-              <span className="chip muted">+{area.sessions.length - 3}</span>
+            {area.sessions.length > 2 && (
+              <span className="chip muted">+{area.sessions.length - 2}</span>
             )}
           </div>
         )
@@ -196,27 +203,33 @@ export default function AgentsTab({
     }
   }
 
-  /** Ячейка «Агент»: кто в этой области работает. */
-  const agentCell = (row: MergedRow) => (
-    <>
-      <div className="title">{row.agent ? row.title : (row.live?.title || row.area)}</div>
-      <div className="muted small">
-        {row.agent ? row.agent.slug : 'агента нет'}
+  /** Ячейка «Агент»: кто в этой области работает — **компактно** (заказ 29.11). */
+  const agentCell = (row: MergedRow) => {
+    const title = row.agent ? row.title : (row.live?.title || row.area)
+    const details = [
+      row.agent ? row.agent.slug : 'агента нет',
+      row.agent?.role && row.agent.role !== '—' ? row.agent.role : '',
+      row.agent?.repo && row.agent.repo !== '—' ? row.agent.repo : '',
+      row.skills.length > 0 ? `скиллы: ${row.skills.join(', ')}` : ''
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    return (
+      <div className="cell-agent">
+        <div className="title ellipsis" title={title}>
+          {title}
+        </div>
+        {/* ⚠️ Подробности — одной строкой, а полный текст — в подсказке:
+            строка агента должна быть компактной (заказ владельца 29.11). */}
+        <div className="muted small ellipsis" title={details}>
+          {details}
+        </div>
+        {row.missing.length > 0 && (
+          <div className="small warn-line">в манифесте нет: {row.missing.join(', ')}</div>
+        )}
       </div>
-      {row.agent?.role && row.agent.role !== '—' && (
-        <div className="muted small">{row.agent.role}</div>
-      )}
-      {row.agent?.repo && row.agent.repo !== '—' && (
-        <div className="muted small">{row.agent.repo}</div>
-      )}
-      {row.skills.length > 0 && (
-        <div className="muted small">скиллы: {row.skills.join(', ')}</div>
-      )}
-      {row.missing.length > 0 && (
-        <div className="muted small">в манифесте нет: {row.missing.join(', ')}</div>
-      )}
-    </>
-  )
+    )
+  }
 
   /** Ячейка «Заявки»: сколько заявок и в какие разделы они ушли. */
   const requestCell = (row: MergedRow) => {
@@ -412,6 +425,45 @@ export default function AgentsTab({
     await run(() => api.snapshot())
   }
 
+  /**
+   * Действие строки агента — по ключу кнопки.
+   *
+   * ⚠️ Кнопок много, а строка узкая (заказ владельца 29.11), поэтому в узком
+   * виде кнопки — **значки**, а подпись приходит по наведению. Значит, смысл
+   * кнопки должен быть виден и без наведения: он есть в подсказке, которая
+   * появляется **над** кнопкой.
+   */
+  const runAreaAction = async (row: MergedRow, key: string) => {
+    switch (key) {
+      case 'start':
+        await (row.agent ? startAgent(row) : run(() => api.start(row.area)))
+        return
+      case 'stop':
+        await run(() => api.stop(row.area))
+        return
+      case 'restart':
+        await run(() => api.restart(row.area))
+        return
+      case 'relogin':
+        await run(() => api.relogin(row.area))
+        return
+      case 'folder':
+        if (row.live?.folder) await api.openFolder(row.live.folder)
+        return
+      case 'delete':
+        if (row.live) await askDelete(row.live)
+        return
+      case 'make-area':
+        await makeArea(row)
+        return
+      case 'restore':
+        if (row.agent) await restore(row.agent)
+        return
+      default:
+        return
+    }
+  }
+
   return (
     <section>
       <div className="row head">
@@ -601,7 +653,7 @@ export default function AgentsTab({
             вкладка с чатом) или в десктопе Минимакса.
           </p>
         ) : (
-          <table className="grid compact">
+          <table className="grid compact agents">
             <thead>
               <tr>
                 <th>Агент</th>
@@ -615,29 +667,26 @@ export default function AgentsTab({
               {agentChats.map((chat) => (
                 <tr key={chat.key}>
                   <td>
-                    <div className="title">{chat.title}</div>
-                    <div className="muted small">{chat.slug}</div>
+                    <div className="title ellipsis">{chat.title}</div>
+                    <div className="muted small ellipsis">{chat.slug}</div>
                     {chat.pending && (
-                      <div className="muted small">ждёт вашего ответа</div>
+                      <div className="small warn-line">ждёт вашего ответа</div>
                     )}
                   </td>
-                  <td className="muted small">{chat.area || '—'}</td>
-                  <td className="muted small">{chat.repo || '—'}</td>
+                  <td className="muted small ellipsis">{chat.area || '—'}</td>
+                  <td className="muted small ellipsis">{chat.repo || '—'}</td>
                   <td className="muted small">{chat.messages} реплик</td>
-                  <td className="actions">
-                    <button className="ghost" onClick={() => onOpenChat(chat.key)}>
-                      Открыть чат
-                    </button>
-                    <button className="ghost" onClick={() => onCloseChat(chat.key)}>
-                      Закрыть чат
-                    </button>
-                    <button
-                      className="ghost"
+                  <td className="act-cell">
+                    {/* Ряд кнопок — в одну строку (заказ владельца 29.11). */}
+                    <ActionRow
+                      actions={chatActions()}
                       disabled={working}
-                      onClick={() => void stopAgent(chat)}
-                    >
-                      Остановить
-                    </button>
+                      onAction={(key) => {
+                        if (key === 'open-chat') onOpenChat(chat.key)
+                        else if (key === 'close-chat') onCloseChat(chat.key)
+                        else if (key === 'stop-agent') void stopAgent(chat)
+                      }}
+                    />
                   </td>
                 </tr>
               ))}
@@ -726,12 +775,12 @@ export default function AgentsTab({
         </div>
       )}
 
-      <table className="grid">
+      <table className="grid agents agents-list">
         <thead>
           <tr>
-            <th>Агент</th>
+            <th className="col-agent">Агент</th>
             {AREA_COLUMNS.map((column) => (
-              <th key={column.key}>
+              <th key={column.key} className={`col-${column.key}`}>
                 <button
                   className={`sort${sort.key === column.key ? ' active' : ''}`}
                   onClick={() => setSort((current) => nextSort(current, column.key))}
@@ -745,8 +794,8 @@ export default function AgentsTab({
                 </button>
               </th>
             ))}
-            <th>Заявки</th>
-            <th>Действия</th>
+            <th className="col-requests">Заявки</th>
+            <th className="col-actions">Действия</th>
           </tr>
         </thead>
         <tbody>
@@ -772,78 +821,15 @@ export default function AgentsTab({
                   </td>
                 ))}
                 <td className="muted">{requestCell(row)}</td>
-                <td className="actions">
-                  {row.live ? (
-                    <>
-                      <button
-                        className="ghost"
-                        disabled={busy}
-                        onClick={() => void (row.agent ? startAgent(row) : run(() => api.start(row.area)))}
-                        title={
-                          row.agent
-                            ? 'Спросим, где запускать: внутри «МиниГена» или в десктопе Минимакса'
-                            : 'Запустить область (десктоп Минимакса)'
-                        }
-                      >
-                        Старт
-                      </button>
-                      <button className="ghost" disabled={busy} onClick={() => void run(() => api.stop(row.area))}>
-                        Стоп
-                      </button>
-                      <button
-                        className="ghost"
-                        disabled={busy}
-                        onClick={() => void run(() => api.restart(row.area))}
-                      >
-                        Перезапуск
-                      </button>
-                      <button
-                        className="ghost"
-                        disabled={busy}
-                        onClick={() => void run(() => api.relogin(row.area))}
-                        // Запасной **ручной** путь (промт КАРМАНА #182, п. 2):
-                        // автоматика сама берёт свежий аккаунт, а эта кнопка — на
-                        // случай сбоя автоматики.
-                        title="Запасной ручной путь: взять следующий аккаунт у КАРМАНА, если автоматика не сработала"
-                      >
-                        Новый вход
-                      </button>
-                      {row.live.folder && (
-                        <button
-                          className="ghost"
-                          onClick={() => void api.openFolder(row.live!.folder)}
-                        >
-                          → Папка
-                        </button>
-                      )}
-                      {/* ⚠️ Промт КАРМАНА #208: удаление агента целиком —
-                          рядом с остальными действиями строки. Кнопка сначала
-                          показывает, что именно исчезнет, и спрашивает
-                          подтверждение. */}
-                      <button
-                        className="ghost danger-ghost"
-                        disabled={busy}
-                        onClick={() => void askDelete(row.live!)}
-                        title="Удалить агента целиком: папку проекта, запись из настроек, папку агента, паспорта ниток, авторизацию и ярлык. Перед удалением — проверка, что всё отправлено на GitHub."
-                      >
-                        Удалить
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      className="ghost"
-                      disabled={busy}
-                      onClick={() => void makeArea(row)}
-                      title="Завести область этого агента: каталог данных, авторизация и запись в список"
-                    >
-                      Завести область
-                    </button>
-                  )}
-                  {row.agent && (
-                    <button className="ghost" disabled={busy} onClick={() => void restore(row.agent!)}>
-                      Восстановить
-                    </button>
-                  )}
+                <td className="act-cell">
+                  {/* ⚠️ Ряд кнопок — **в одну строку** (заказ владельца 29.11):
+                      надписи, если помещаются, иначе значки с подсказкой над
+                      кнопкой. */}
+                  <ActionRow
+                    actions={areaActions(row)}
+                    disabled={busy}
+                    onAction={(key) => void runAreaAction(row, key)}
+                  />
                 </td>
               </tr>
             ))
@@ -878,8 +864,10 @@ function ActivityLine({ area }: { area: Area }) {
     ? `Активность: ${total} (выдач: ${granted}, обновлений: ${updated}); последнее событие ${activity.last}`
     : `Активность: ${total} (выдач: ${granted}, обновлений: ${updated})`
   return (
-    <div className="muted small activity" title={title}>
-      активность: {total} · выдач {granted} · обновлений {updated}
+    // ⚠️ В строке — только счётчик (заказ владельца 29.11: строка компактная),
+    // разбивка (выдачи и обновления) — в подсказке.
+    <div className="muted small activity ellipsis" title={title}>
+      активность: {total}
     </div>
   )
 }
