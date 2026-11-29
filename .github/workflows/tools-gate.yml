@@ -86,3 +86,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_brain_system.py
       - name: Приёмка «подмена входа не рвёт сессию» (живой случай 29.11)
         run: python3 tools/minimax-project-areas/test_switch_login_epoch.py
+      - name: Приёмка «сторож знает смену входа и подтверждает подъём по факту» (29.11)
+        run: python3 tools/minimax-project-areas/test_session_auth_switch.py

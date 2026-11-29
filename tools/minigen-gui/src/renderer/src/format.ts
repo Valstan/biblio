@@ -18,6 +18,10 @@ export function verdictClass(verdict: string): string {
     case 'вендор недоступен':
     case 'кончились очки':
       return 'bad'
+    case 'смена аккаунта':
+      // ⚠️ Ход прерван сменой входа (50112) — причина **понятна** (не потерян
+      // контекст), поэтому это «предупреждение», а не «беда» (29.11).
+      return 'warn'
     case 'ждёт владельца':
       return 'info'
     default:

@@ -1023,6 +1023,11 @@ def read_journal(mods: dict[str, Any], limit: int = 200, contains: str = "",
 REASON_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("отказ по очкам", ("50110", "insufficient balance", "отказ по очкам",
                         "очки кончились", "нехватка баланса")),
+    # ⚠️ Смена входа (29.11, разбор чужого опыта): локальный 401 рантайма
+    # «Authentication session changed.» — эпоха логина не совпала. Это **прерванный
+    # turn**, а не потерянный контекст ⇒ и в отчёте причина называется так.
+    ("смена входа", ("50112", "authentication session changed",
+                      "authentication_error", "смена аккаунта", "смена входа")),
     ("обрыв сети", ("упала по сети", "connection error", "fetch failed",
                      "сеть недоступна", "обрыв связи", "econnreset", "таймаут")),
     ("нестабильность вендора", ("вендор недоступен", "model service is unstable",

@@ -195,6 +195,11 @@ def write_meta(area: Path, email: str = "", karman_id=None) -> None:
     if karman_id is not None:
         data["karman_account_id"] = int(karman_id)
     data["project"] = area_project(area)
+    # ⚠️ **Время смены входа** (29.11, разбор чужого опыта про «бесшовную
+    # смену аккаунта»): сторож сессий по нему отличает смерть, случившуюся
+    # из-за **этой** смены, от смерти, пришедшей после **следующей** подмены
+    # (у каждой смерти своё временное окно).
+    data["switched_at_ms"] = int(time.time() * 1000)
     data["updated_at"] = mtime.fmt_now("%Y-%m-%dT%H:%M:%S")
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
