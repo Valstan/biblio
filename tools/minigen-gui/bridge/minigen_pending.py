@@ -47,21 +47,30 @@ def _now() -> int:
     return int(time.time() * 1000)
 
 
-def path() -> Path:
-    """Где лежит ожидающее подтверждение (путь наружу можно: секретов нет)."""
-    return PENDING_FILE
+def path(key: str = "") -> Path:
+    """Где лежит ожидающее подтверждение (путь наружу можно: секретов нет).
+
+    ⚠️ **Свой файл на чат** (заказ владельца 28.11: «чаты с агентами
+    организуй в МиниГене»): вопрос каждого агента — его. Закрытый чат не
+    мешает ответить: вопрос лежит на диске и виден в списке агентов.
+    """
+    if not key:
+        return PENDING_FILE
+    raw = "".join(ch if (ch.isalnum() or ch in "-_") else "-"
+                  for ch in str(key or ""))
+    return PENDING_FILE.parent / ("chat-pending-%s.json" % (raw.strip("-") or "chat"))
 
 
-def _write(payload: dict[str, Any]) -> bool:
+def _write(payload: dict[str, Any], target: Path) -> bool:
     """Записать снимок атомарно. Не влезает — False (файл не трогаем)."""
     text = json.dumps(payload, ensure_ascii=False, default=str)
     if len(text.encode("utf-8")) > MAX_BYTES:
         return False
-    tmp = PENDING_FILE.with_suffix(".tmp")
+    tmp = target.with_suffix(".tmp")
     try:
-        PENDING_FILE.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(text, encoding="utf-8")
-        os.replace(str(tmp), str(PENDING_FILE))
+        os.replace(str(tmp), str(target))
         return True
     except OSError:
         try:
@@ -72,17 +81,18 @@ def _write(payload: dict[str, Any]) -> bool:
         return False
 
 
-def save(snapshot: dict[str, Any] | None) -> bool:
+def save(snapshot: dict[str, Any] | None, key: str = "") -> bool:
     """Сохранить снимок ожидающего подтверждения (None ⇒ стереть).
 
     ⚠️ Если снимок не влезает в предел — пробуем ещё раз с обрезанными
     результатами вызовов: вендор видел обрезанные, значит и продолжение хода
     увидит то же самое.
     """
+    target = path(key)
     if not snapshot:
-        return clear()
+        return clear(key)
     payload = {"version": VERSION, "updated_at": _now(), "pending": snapshot}
-    if _write(payload):
+    if _write(payload, target):
         return True
     trimmed = dict(snapshot)
     trimmed["results"] = [[item[0], {"truncated": True,
@@ -90,13 +100,13 @@ def save(snapshot: dict[str, Any] | None) -> bool:
                           for item in (snapshot.get("results") or [])
                           if isinstance(item, (list, tuple)) and len(item) == 2]
     payload = {"version": VERSION, "updated_at": _now(), "pending": trimmed}
-    return _write(payload)
+    return _write(payload, target)
 
 
-def load() -> dict[str, Any] | None:
+def load(key: str = "") -> dict[str, Any] | None:
     """Снимок ожидающего подтверждения с диска (нет файла — None)."""
     try:
-        data = json.loads(PENDING_FILE.read_text(encoding="utf-8"))
+        data = json.loads(path(key).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -107,11 +117,12 @@ def load() -> dict[str, Any] | None:
     return snapshot
 
 
-def clear() -> bool:
+def clear(key: str = "") -> bool:
     """Стереть ожидающее подтверждение (файла нет — уже стёрто)."""
+    target = path(key)
     try:
-        if PENDING_FILE.is_file():
-            PENDING_FILE.unlink()
+        if target.is_file():
+            target.unlink()
     except OSError:
         return False
     return True

@@ -223,7 +223,13 @@ def _stop_processes(core: Any, mods: dict[str, Any], slug: str) -> dict[str, Any
 
 
 def _drop_config_record(slug: str) -> tuple[bool, str]:
-    """Убрать запись области из настройки областей."""
+    """Убрать запись области из настройки областей.
+
+    ⚠️ Здесь список областей **сокращается** — и это законно: удаление
+    агента сделано владельцем осознанно (промт КАРМАНА #208). Поэтому
+    запись идёт с `allow_shrink=True`: обычная страховка «список не может
+    уменьшиться» здесь была бы ложной тревогой.
+    """
     import minigen_state as state
     cfg = state.read_projects()
     projects = cfg.get("projects") or []
@@ -231,7 +237,7 @@ def _drop_config_record(slug: str) -> tuple[bool, str]:
     if len(kept) == len(projects):
         return True, "записи не было"
     cfg["projects"] = kept
-    ok, err = state.write_projects(cfg)
+    ok, err = state.write_projects(cfg, allow_shrink=True)
     return ok, err
 
 

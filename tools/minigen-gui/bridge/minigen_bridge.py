@@ -60,6 +60,7 @@ import minigen_lock as minigen_lock    # noqa: E402
 import minigen_lineage as lineage      # noqa: E402
 import minigen_provider as provider_mod  # noqa: E402
 import minigen_agents as agents_mod    # noqa: E402
+import minigen_agent_chats as agent_chats  # noqa: E402 — агенты, запущенные внутри «МиниГена»
 import minigen_ingest as ingest        # noqa: E402
 import minigen_karman as karman_mod    # noqa: E402
 import minigen_prompts as prompts_mod  # noqa: E402
@@ -68,6 +69,7 @@ import minigen_install as install_mod  # noqa: E402
 import minigen_repos as repos_mod      # noqa: E402
 import minigen_errors as errors_mod     # noqa: E402 — свои критические ошибки (#185)
 from minigen_agent import Agent, ModelUnavailable  # noqa: E402
+import minigen_agent as agent_mod  # noqa: E402 — системный промпт по умолчанию
 
 POINTS_TTL_MS = 60_000
 #: Сколько символов содержимого приложенного файла показывается **совету**
@@ -256,6 +258,11 @@ class Bridge:
         # (промт #129): иначе перезапуск окна **молча съедает** вопрос
         # владельцу («подтвердите действие»), а действие не выполняется.
         self._pending_from_disk = self.agent.restore_pending(pending_store.load())
+        # ⚠️ **Агентские чаты**: у каждого агента, запущенного внутри
+        # «МиниГена», свой агент, своя переписка и своё ожидающее
+        # подтверждение (заказ владельца 28.11: «чаты с агентами организуй
+        # в МиниГене»). Ключ — `agent:<слаг>`.
+        self.chats: dict[str, dict[str, Any]] = {}
         self._points: dict[str, dict[str, Any]] = {}
         self._points_at: dict[str, int] = {}
         self._points_lock = threading.Lock()
@@ -266,8 +273,40 @@ class Bridge:
         self.handlers = self._build_handlers()
         self.migrate_legacy_prompts()
         enforce_autoheal()
+        self.heal_areas()
         self.start_daemon_supervision()
         self.start_prompt_dispatch()
+
+    def heal_areas(self) -> None:
+        """Починить список областей, если он потерян (живой случай 28.11).
+
+        ⚠️ Конфиг областей — **локальная вещь машины**: его нет в git, и
+        единственная страховка — копия рядом. На живой машине конфиг
+        пропал (файл удалили), и программа полдня показывала «0 областей»,
+        а создание агента область не заводило (дефект `or []` в
+        `cmd_create`). Теперь список собирается заново из того, что
+        машина знает: копии конфига, локальных каталогов и реестра агентов.
+
+        Обычный путь (список на месте) — ничего не пишет.
+        """
+        try:
+            res = state.areas_selfheal()
+        except Exception as exc:  # noqa: BLE001 — починка не роняет программу
+            try:
+                self.core.log("Панель «МиниГен»: не удалось починить список областей: %s"
+                              % exc)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if not res.get("healed"):
+            return
+        try:
+            self.core.log(
+                "Панель «МиниГен»: список областей восстановлен — всего %d, "
+                "добавлено: %s" % (int(res.get("areas") or 0),
+                                   ", ".join(res.get("added") or []) or "нет"))
+        except Exception:  # noqa: BLE001
+            pass
 
     def migrate_legacy_prompts(self) -> None:
         """Перенести старую базу хранилища промтов в универсальную базу.
@@ -403,6 +442,7 @@ class Bridge:
             "areas.relogin": self.cmd_relogin,
             "areas.create": self.cmd_create,
             "areas.delete_agent": self.cmd_delete_agent,
+            "areas.rebuild": self.cmd_areas_rebuild,
             "sessions.list": self.cmd_sessions_list,
             "sessions.read": self.cmd_sessions_read,
             "sessions.send": self.cmd_sessions_send,
@@ -505,6 +545,10 @@ class Bridge:
             # агенты «МиниГена»: реестр, создание, восстановление (24.11)
             "agents.list": self.cmd_agents_list,
             "agents.state": self.cmd_agents_state,
+            # агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11)
+            "agents.chats": self.cmd_agents_chats,
+            "agents.chat.open": self.cmd_agents_chat_open,
+            "agents.chat.stop": self.cmd_agents_chat_stop,
             "agents.create": self.cmd_agents_create,
             "agents.apply": self.cmd_agents_apply,
             "agents.registry_restore": self.cmd_agents_registry_restore,
@@ -634,6 +678,11 @@ class Bridge:
         # сортировать по нему было нечего.
         for area in snap.get("areas") or []:
             area["points"] = self._points.get(area["slug"])
+        # ⚠️ Агенты внутри «МиниГена» — **в снимке**, а не отдельным
+        # запросом: мост обслуживает команды по очереди, а снимок и так
+        # идёт каждые 5 секунд. Лишний запрос в очередь ⇒ вкладка
+        # «Настройки» не успевала показать данные (живая флейка 28.11).
+        snap["agent_chats"] = self._agent_chats_view()
         return snap
 
     def cmd_areas_list(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -849,6 +898,21 @@ class Bridge:
         заведён (область недоделана: копирование шаблона упало на занятом
         файле). Тогда шаблон **доносится** в существующий каталог, а проект
         регистрируется.
+
+        ⚠️ **Живой случай 28.11: область не появлялась в списке.**
+        Здесь было `projects = cfg.get("projects") or []` — при **пустом**
+        списке `or` даёт **новый** список, и `projects.append(...)` уходил
+        в этот временный список, а в конфиг писался пустой. Список от
+        этого оставался пустым, и **ни одна** область не заводилась
+        (живой случай: агент создан, а в «Рабочих областях» пусто).
+
+        Теперь:
+        - список берётся **объединением** известного (`merged_projects`):
+          конфиг, его копия, локальные каталоги и реестр агентов ⇒ потеря
+          конфига больше не стирает области;
+        - `cfg["projects"]` пересобирается перед записью — append не теряется;
+        - каталог области есть, а в списке её нет ⇒ область **доделывается**
+          (дожимаем шаблон и регистрируем), а не отвергаемся.
         """
         slug = str(args.get("slug") or "").strip().lower()
         title = str(args.get("title") or slug).strip()
@@ -857,14 +921,19 @@ class Bridge:
         if not slug or not all(ch.isalnum() or ch in "-_" for ch in slug):
             return {"error": "slug: только латиница, цифры, дефис и подчёркивание"}
         cfg = state.read_projects()
-        projects = cfg.get("projects") or []
-        if any(p.get("slug") == slug for p in projects):
+        if any(str((p or {}).get("slug") or "") == slug
+               for p in (cfg.get("projects") or [])):
             return {"error": "область %s уже есть" % slug}
+        # Всё, что машина знает об областях, — плюс новая. Ничего не теряем.
+        projects = state.merged_projects()
         area_dir = state.AREAS_ROOT / ("p-" + slug)
         resume = bool(args.get("resume"))
         if area_dir.exists() and not resume:
-            return {"error": "каталог %s уже есть" % area_dir}
-        template = str(cfg.get("authTemplate") or "")
+            # Каталог есть, а области в списке нет ⇒ область недоделана
+            # (список потерялся, а каталог остался). Доделываем её, а не
+            # отказываем: иначе потерянная область не вернётся никогда.
+            resume = True
+        template = state.auth_template()
         copied = ""
         skipped: list[str] = []
         if template and Path(template).is_dir():
@@ -872,13 +941,22 @@ class Bridge:
             copied = template
         else:
             area_dir.mkdir(parents=True, exist_ok=True)
-        projects.append({
+        entry = {
             "slug": slug, "title": title, "folder": folder,
             "karman": karman,
             # ⚠️ Промт КАРМАНА #182: новая область стартует **в автомате** —
             # автомат аккаунтов всегда включён, ручного режима нет.
             "autoheal": True,
-        })
+        }
+        known = next((p for p in projects
+                      if str(p.get("slug") or "") == slug), None)
+        if known is None:
+            projects.append(entry)
+        else:
+            # область уже известна (каталог на диске или реестр агентов) —
+            # дополняем её сведениями, а не заводим вторую
+            known.update({key: value for key, value in entry.items() if value})
+        cfg["projects"] = projects
         ok, err = state.write_projects(cfg)
         if not ok:
             return {"error": "конфиг не записан: %s" % err}
@@ -946,6 +1024,25 @@ class Bridge:
             self.core.log("Панель «МиниГен»: удаление агента %s НЕ прошло — %s" % (
                 slug, result.get("error") or "не удалено"))
         return result
+    def cmd_areas_rebuild(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Пересобрать список областей по машине (кнопка «Починить список»).
+
+        ⚠️ После потери конфига области возвращаются из того, что машина
+        знает: локальной копии конфига, каталогов данных (`p-<имя>`) и
+        реестра агентов (живой случай 28.11 — конфиг пропал, окно показало
+        «0 областей», и агент создан, а область не появилась).
+        """
+        res = state.areas_selfheal(force=True)
+        if not res.get("ok"):
+            return {"error": res.get("error") or "список областей не собран"}
+        added = res.get("added") or []
+        try:
+            self.core.log("Панель «МиниГен»: список областей пересобран — всего %d, "
+                          "добавлено: %s" % (int(res.get("areas") or 0),
+                                             ", ".join(added) or "нет"))
+        except Exception:  # noqa: BLE001
+            pass
+        return res
 
     # ────────────────────────────────────────────────────────────── сессии
     def _area(self, slug: str) -> dict[str, Any]:
@@ -1514,14 +1611,118 @@ class Bridge:
         return state.jsonable(state.daemons_status(self.mods))
 
     # ──────────────────────────────────────────────────────────────── чат
+    # ──────────────────────────────────────────── чаты: и «Управляющий», и агентские
+    #
+    # ⚠️ **Ключ чата**: пустой — «Управляющий» (как было); `agent:<слаг>` —
+    # агент, запущенный **внутри** «МиниГена» (заказ владельца 28.11:
+    # «пусть при запуске агента создаётся окно в МиниГене, вкладка с
+    # названием агента и в ней чат с агентом»).
+    #
+    # У каждого агента — своя переписка, своё ожидающее подтверждение и своя
+    # сессия: **один агент — одна сессия** (параллельная работа — ещё один
+    # агент, заказ владельца).
+
+    def _chat_state(self, key: str = "") -> dict[str, Any]:
+        """Состояние чата по ключу (агентский создаётся на лету)."""
+        if not key:
+            return {"key": "", "agent": self.agent, "history": self.chat_history,
+                    "area": str(state.read_settings().get("modelArea") or "minigen"),
+                    "repo": "",
+                    "pending_from_disk": getattr(self, "_pending_from_disk", False)}
+        chats = getattr(self, "chats", None)
+        if chats is None:
+            chats = {}
+            self.chats = chats
+        chat = chats.get(key)
+        if chat is None:
+            chat = self._new_chat(key)
+            chats[key] = chat
+        return chat
+
+    def _new_chat(self, key: str) -> dict[str, Any]:
+        """Новый агентский чат: свой агент, своя переписка, свой промпт."""
+        meta = agent_chats.get(key) or {}
+        area = self._agent_area(str(meta.get("area") or ""))
+        repo = str(meta.get("repo") or "")
+        agent = Agent(self._chat_dispatch(key), tools.TOOLS,
+                      token_provider=self._area_token,
+                      settings_provider=state.read_settings,
+                      system_provider=lambda: self._agent_system(repo))
+        return {"key": key, "agent": agent,
+                "history": chat_store.load(key),
+                "area": area, "repo": repo,
+                "pending_from_disk": False}
+
+    def _agent_area(self, area: str) -> str:
+        """Область агента — его; нет своей на этой машине — область программы.
+
+        ⚠️ Честно: у агента должен быть **свой** вход (его аккаунт и его
+        очки). Если своей области на этой машине нет — работа идёт на
+        аккаунте программы, и окно это показывает.
+        """
+        if area:
+            try:
+                if state.area_by_slug(self.mods, area):
+                    return area
+            except Exception:  # noqa: BLE001 — область не нашлась ⇒ программная
+                pass
+        return str(state.read_settings().get("modelArea") or "minigen")
+
+    def _agent_system(self, repo: str) -> str:
+        """Системный промпт агента — его **конституция** (`AGENTS.md`).
+
+        ⚠️ Заказ владельца 28.11: «чат с агентом» — значит с его
+        собственным характером и правилами, а не с характером программы.
+        """
+        text = ""
+        if repo:
+            try:
+                text = (Path(repo) / "AGENTS.md").read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+        if not text.strip():
+            return agent_mod.system_prompt()
+        return ("Ты — агент программы «МиниГен». Твоя конституция — ниже; "
+                "она главнее описания устройства программы.\n\n"
+                "Твоё рабочее место: %s\n\n%s" % (repo or "не указано", text))
+
+    def _chat_dispatch(self, key: str):
+        """Команды агента: код — в его репозитории."""
+        def dispatch(cmd: str, args: dict[str, Any]) -> Any:
+            return self._dispatch_chat(key, cmd, args)
+        return dispatch
+
+    def _dispatch_chat(self, key: str, cmd: str,
+                       args: dict[str, Any]) -> Any:
+        """Исполнение команды от имени агента.
+
+        ⚠️ Команды `code.*` идут **в репозиторий агента**: агент правит
+        свой проект, а не программу (заказ владельца 28.11: каждый
+        работает со своим).
+        """
+        if not cmd.startswith("code."):
+            return self.dispatch(cmd, args)
+        chat = self.chats.get(key) or {}
+        repo = str(chat.get("repo") or "")
+        if not repo:
+            return self.dispatch(cmd, args)
+        try:
+            with code.workspace(Path(repo)):
+                return self.dispatch(cmd, args)
+        except Exception:  # noqa: BLE001 — чужой репозиторий не должен ронять ход
+            return self.dispatch(cmd, args)
+
     def cmd_chat_send(self, args: dict[str, Any]) -> dict[str, Any]:
         text = str(args.get("text") or "").strip()
         attachments = [item for item in (args.get("attachments") or [])
                        if isinstance(item, dict)]
         if not text and not attachments:
             return {"status": "error", "error": "пустой запрос"}
+        key = str(args.get("chat") or "")
+        chat = self._chat_state(key)
         settings = state.read_settings()
-        area_slug = str(args.get("area") or settings.get("modelArea") or "minigen")
+        area_slug = str(args.get("area") or chat.get("area")
+                        or settings.get("modelArea") or "minigen")
         model = str(args.get("model") or settings.get("model") or "")
         # Прокси-переменные живут в реестре, а процесс мог устареть ⇒ перечитываем
         # их перед запросом (иначе модель «недоступна» при живом интернете).
@@ -1535,10 +1736,10 @@ class Bridge:
         # репликой владельца) и уходит в ход отдельным блоком.
         tasks = self._program_tasks()
         if tasks:
-            chat_store.append({"role": "system", "text": tasks})
+            chat_store.append({"role": "system", "text": tasks}, key)
         # Реплика владельца — в историю сразу: даже если модель недоступна,
         # вопрос остаётся в переписке (промт #129).
-        chat_store.append({"role": "user", "text": text, "attachments": notes})
+        chat_store.append({"role": "user", "text": text, "attachments": notes}, key)
         # Свежие отчёты программы — в контекст хода (заказ владельца 24.11):
         # нейросеть знает, что сторож и инструменты сделали, пока её не
         # спрашивали. ⚠️ Это **подсказка хода**, а не реплика: отчёты сторожей
@@ -1549,32 +1750,41 @@ class Bridge:
         # Если оператор приложил файлы, но ничего не написал, модели надо
         # сказать, что делать: без текста задача пустая.
         task = text or self._attachment_task(notes)
+        agent = chat["agent"]
         try:
-            result = self.agent.ask(list(self.chat_history), task, area_slug,
-                                    model, note=note, blocks=blocks,
-                                    council_note=council_note)
+            result = agent.ask(list(chat["history"]), task, area_slug,
+                               model, note=note, blocks=blocks,
+                               council_note=council_note)
         except ModelUnavailable as exc:
-            chat_store.append({"role": "system", "text": str(exc)})
+            chat_store.append({"role": "system", "text": str(exc)}, key)
             return {"status": "unavailable", "error": str(exc),
                     "text": "", "calls": []}
         if result.get("status") == "done":
-            self.chat_history = self._trim_history(result.get("history") or [])
-        self._save_pending()
-        return state.jsonable(self._remember_reply(result))
+            chat["history"] = self._trim_history(result.get("history") or [])
+        self._save_pending(key)
+        return state.jsonable(self._remember_reply(result, key))
 
-    def _save_pending(self) -> None:
+    def _save_pending(self, key: str = "") -> None:
         """Ожидающее подтверждение — на диск (переживает перезапуск окна).
 
         ⚠️ Пишем после **каждого** хода чата: подтверждение может появиться,
         исчезнуть или смениться (опасных вызовов в ходе может быть несколько —
         они подтверждаются по одному). Пустое ожидание ⇒ файл стирается.
+
+        ⚠️ У каждого чата **свой** файл (заказ владельца 28.11): вопрос
+        агента не должен путаться с вопросом «Управляющего» — и вопрос
+        закрытого чата должен дождаться ответа.
         """
-        snapshot = self.agent.pending_snapshot()
-        self._pending_from_disk = False
+        chat = self._chat_state(key)
+        agent = chat["agent"]
+        snapshot = agent.pending_snapshot()
+        chat["pending_from_disk"] = False
+        if key:
+            self._pending_from_disk = False
         if snapshot is None:
-            pending_store.clear()
+            pending_store.clear(key)
             return
-        if not pending_store.save(snapshot):
+        if not pending_store.save(snapshot, key):
             # Честно: подтверждение не переживёт перезапуск — говорим в журнал.
             self.core.log("ЧАТ: ожидающее подтверждение не сохранено на диск "
                           "(ход велик) — после перезапуска окна его не будет")
@@ -1707,7 +1917,8 @@ class Bridge:
                     return True
         return False
 
-    def _remember_reply(self, result: dict[str, Any]) -> dict[str, Any]:
+    def _remember_reply(self, result: dict[str, Any],
+                        key: str = "") -> dict[str, Any]:
         """Ответ модели — в видимую историю (на диске) и в ответ окну.
 
         ⚠️ Промежуточный ответ (`status: confirm`) в историю пишется **без**
@@ -1720,25 +1931,27 @@ class Bridge:
             calls = []
         text = str(result.get("text") or "")
         if status in ("done", "confirm"):
-            chat_store.append({"role": "assistant", "text": text, "calls": calls})
+            chat_store.append({"role": "assistant", "text": text, "calls": calls}, key)
         elif status in ("unavailable", "error"):
             error = str(result.get("error") or "")
-            chat_store.append({"role": "system", "text": error or text})
+            chat_store.append({"role": "system", "text": error or text}, key)
         out = dict(result)
         out["calls"] = calls
         return out
 
     def cmd_chat_confirm(self, args: dict[str, Any]) -> dict[str, Any]:
         approved = bool(args.get("approved"))
+        key = str(args.get("chat") or "")
+        chat = self._chat_state(key)
         settings = state.read_settings()
-        area_slug = str(settings.get("modelArea") or "minigen")
+        area_slug = str(chat.get("area") or settings.get("modelArea") or "minigen")
         model = str(settings.get("model") or "")
         self.core.refresh_env()
-        result = self.agent.confirm(approved, self.chat_history, area_slug, model)
+        result = chat["agent"].confirm(approved, chat["history"], area_slug, model)
         if result.get("status") == "done":
-            self.chat_history = self._trim_history(result.get("history") or [])
-        self._save_pending()
-        return state.jsonable(self._remember_reply(result))
+            chat["history"] = self._trim_history(result.get("history") or [])
+        self._save_pending(key)
+        return state.jsonable(self._remember_reply(result, key))
 
     def cmd_chat_pending(self, args: dict[str, Any]) -> dict[str, Any]:
         """Ожидающее подтверждение после перезапуска окна (или пусто).
@@ -1747,26 +1960,44 @@ class Bridge:
         подтверждения и мост перезапустился, владелец снова увидит вопрос
         (промт #129). `restored` — честная пометка: это действие ждало ответа
         **до** перезапуска окна.
+
+        ⚠️ У каждого чата **свой** вопрос (заказ владельца 28.11): вопрос
+        агента не путается с вопросом «Управляющего», и вопрос закрытого
+        чата дожидается ответа.
         """
-        view = self.agent.pending_view()
+        key = str(args.get("chat") or "")
+        chat = self._chat_state(key)
+        view = chat["agent"].pending_view()
         if not view:
             return {"pending": None, "restored": False}
         return {"pending": state.jsonable(view),
-                "restored": bool(self._pending_from_disk)}
+                "restored": bool(chat.get("pending_from_disk"))}
 
     def cmd_chat_reset(self, args: dict[str, Any]) -> dict[str, Any]:
-        """Очистить переписку: и в памяти, и в файле на диске."""
-        self.chat_history = []
-        self.agent.pending = None
-        self._pending_from_disk = False
-        chat_store.clear()
-        pending_store.clear()
+        """Очистить переписку: и в памяти, и в файле на диске.
+
+        ⚠️ Для агента это — **завершить сессию и открыть новую** (заказ
+        владельца 28.11): переписка чиста, ожидание снято, а сам агент и его
+        чат остаются (параллельная работа — завести ещё одного агента).
+        """
+        key = str(args.get("chat") or "")
+        chat = self._chat_state(key)
+        chat["history"] = []
+        chat["agent"].pending = None
+        chat["pending_from_disk"] = False
+        if not key:
+            self.chat_history = []
+            self.agent.pending = None
+            self._pending_from_disk = False
+        chat_store.clear(key)
+        pending_store.clear(key)
         return {"ok": True}
 
     def cmd_chat_history(self, args: dict[str, Any]) -> dict[str, Any]:
         """Видимая история чата с диска (окно восстанавливает её при старте)."""
-        return {"messages": state.jsonable(chat_store.load()),
-                "path": str(chat_store.path()),
+        key = str(args.get("chat") or "")
+        return {"messages": state.jsonable(chat_store.load(key)),
+                "path": str(chat_store.path(key)),
                 "limit": chat_store.MAX_MESSAGES}
 
     @staticmethod
@@ -1826,6 +2057,79 @@ class Bridge:
         """Состояние реестра агентов (что заведено, где лежит, что есть)."""
         return agents_mod.agent_state()
 
+    # ─────────────────────────────── агенты, запущенные внутри «МиниГена»
+    def _agent_chats_view(self) -> list[dict[str, Any]]:
+        """Кто запущен внутри «МиниГена»: агенты, их чаты и их вопросы.
+
+        ⚠️ Чат можно закрыть — агент от этого не останавливается, а его
+        вопрос («подтвердите действие») виден здесь: закрытый чат не
+        должен прятать вопрос, на который ждут ответа.
+        """
+        out: list[dict[str, Any]] = []
+        for item in agent_chats.load():
+            key = str(item.get("key") or "")
+            chat = self.chats.get(key)
+            pending = chat["agent"].pending_view() if chat else None
+            slug = str(item.get("slug") or agent_chats.slug_of(key))
+            out.append({
+                "key": key,
+                "slug": slug,
+                "title": str(item.get("title") or slug),
+                "area": str(item.get("area") or ""),
+                "repo": str(item.get("repo") or ""),
+                "started_at": int(item.get("started_at") or 0),
+                "pending": state.jsonable(pending) if pending else None,
+                "messages": len(chat_store.load(key)),
+                "open": bool(chat),
+            })
+        return out
+
+    def cmd_agents_chats(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Агенты, запущенные **внутри** окна (заказ владельца 28.11)."""
+        return {"chats": self._agent_chats_view()}
+
+    def cmd_agents_chat_open(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Запустить агента **внутри** «МиниГена»: чат с ним — в своей вкладке.
+
+        ⚠️ **Один агент — одна сессия** (заказ владельца 28.11): повторный
+        запуск открывает ту же переписку, а не заводит вторую. Параллельная
+        работа — **ещё один агент**.
+        """
+        slug = str(args.get("slug") or "").strip().lower()
+        if not slug:
+            return {"error": "нужен слаг агента"}
+        manifest: dict[str, Any] = {}
+        for item in agents_mod.list_agents():
+            if str(item.get("slug") or "") == slug:
+                manifest = item
+                break
+        if not manifest:
+            return {"error": "агент %s не заведён в реестре" % slug}
+        area = agents_mod.area_slug(manifest) or slug
+        repo = ""
+        repo_slug = str(manifest.get("repo") or "")
+        if repo_slug:
+            repo = str(agents_mod.work_repo_path(repo_slug))
+        entry = agent_chats.add(slug, title=str(manifest.get("title") or slug),
+                                area=area, repo=repo)
+        chat = self._chat_state(entry["key"])
+        return {"ok": True, "key": entry["key"], "slug": slug,
+                "title": entry.get("title") or slug,
+                "area": str(chat.get("area") or area),
+                "repo": repo,
+                "why": "агент запущен внутри «МиниГена»: чат с ним — в своей "
+                       "вкладке, десктоп Минимакса не нужен"}
+
+    def cmd_agents_chat_stop(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Остановить агента внутри «МиниГена» (переписка остаётся на диске)."""
+        key = str(args.get("key") or "") or agent_chats.key_of(
+            str(args.get("slug") or ""))
+        if not key:
+            return {"error": "нужен ключ чата"}
+        self.chats.pop(key, None)
+        removed = agent_chats.remove(key)
+        return {"ok": True, "removed": bool(removed), "key": key}
+
     def cmd_agents_create(self, args: dict[str, Any]) -> dict[str, Any]:
         """Создать агента: репозиторий, конституция, скиллы, область.
 
@@ -1849,9 +2153,14 @@ class Bridge:
             return created
         result = dict(created)
         if make_area:
-            area_dir = state.AREAS_ROOT / ("p-" + area_slug)
-            if area_dir.exists():
-                result["area_note"] = "область %s уже была" % area_slug
+            # ⚠️ Область заводим **по списку**, а не по каталогу: каталог
+            # мог остаться, а область из списка выпасть (живой случай 28.11 —
+            # потерялся конфиг, и агент создан, а в «Рабочих областях» пусто).
+            cfg = state.read_projects()
+            registered = any(str((p or {}).get("slug") or "") == area_slug
+                             for p in (cfg.get("projects") or []))
+            if registered:
+                result["area_note"] = "область %s уже есть" % area_slug
             else:
                 area = self.cmd_create({
                     "slug": area_slug,
@@ -1880,11 +2189,16 @@ class Bridge:
         if applied.get("error"):
             return applied
         result = dict(applied)
-        area_slug = str(result.get("area") or "")
-        area_dir = state.AREAS_ROOT / ("p-" + area_slug)
-        if area_slug and not area_dir.exists():
+        area_name = str(result.get("area") or "")
+        # ⚠️ Как и при создании: область заводим **по списку**, а не по
+        # каталогу — «Восстановить» должно возвращать агента вместе с его
+        # областью, а не только файлы (живой случай 28.11).
+        cfg = state.read_projects()
+        registered = any(str((p or {}).get("slug") or "") == area_name
+                         for p in (cfg.get("projects") or []))
+        if area_name and not registered:
             created = self.cmd_create({
-                "slug": area_slug,
+                "slug": area_name,
                 "title": slug,
                 "folder": str(result.get("repo_path") or ""),
                 "karman": slug,
@@ -1893,7 +2207,7 @@ class Bridge:
                 result["area_note"] = "область не заведена: %s" % created.get("error")
             else:
                 result["area_dir"] = created.get("dir")
-                again = agents_mod.install_skills(area_slug, Path(result["repo_path"]))
+                again = agents_mod.install_skills(area_name, Path(result["repo_path"]))
                 result["skills_installed"] = again.get("installed") or []
         return result
 
