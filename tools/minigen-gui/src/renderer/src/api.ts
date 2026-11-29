@@ -1,6 +1,7 @@
 import type {
   AgentDeletePlan,
   AgentDeleteResult,
+  AgentChat,
   Area,
   AgentsSnapshot,
   ChatAttachment,
@@ -98,6 +99,12 @@ export const api = {
   deleteAgentPlan: (slug: string) => call<AgentDeletePlan>('areas.delete_agent', { slug }),
   deleteAgent: (slug: string) =>
     call<AgentDeleteResult>('areas.delete_agent', { slug, confirm: true }),
+  /**
+   * Пересобрать список областей по машине (после потери локального
+   * конфига): конфиг, его копия, каталоги данных и реестр агентов.
+   */
+  areasRebuild: () =>
+    call<{ ok: boolean; error?: string; areas?: number; added?: string[] }>('areas.rebuild'),
   sessions: (slug: string) => call<{ sessions: unknown[] }>('sessions.list', { slug }),
   networkCheck: () => call<NetworkState>('network.check'),
   journal: (params: { limit?: number; contains?: string; tag?: string }) =>
@@ -105,16 +112,21 @@ export const api = {
   stats: (days: number) => call<Stats>('stats.summary', { days }),
   settings: () => call<Settings>('settings.get'),
   saveSettings: (patch: Partial<Settings>) => call<Settings>('settings.set', patch),
-  chatSend: (text: string, attachments?: ChatAttachment[]) =>
-    call<ChatReply>('chat.send', { text, attachments }),
-  chatConfirm: (approved: boolean) => call<ChatReply>('chat.confirm', { approved }),
+  // ⚠️ `chat` — ключ чата: пусто («Управляющий»), `agent:<слаг>` — агент,
+  // запущенный внутри «МиниГена» (заказ владельца 28.11). У каждого чата
+  // своя переписка и своё ожидающее подтверждение.
+  chatSend: (text: string, attachments?: ChatAttachment[], chat?: string) =>
+    call<ChatReply>('chat.send', chat ? { text, attachments, chat } : { text, attachments }),
+  chatConfirm: (approved: boolean, chat?: string) =>
+    call<ChatReply>('chat.confirm', chat ? { approved, chat } : { approved }),
   // История чата с диска машины: переписка не теряется при перезапуске окна.
-  chatHistory: () => call<{ messages: ChatMessage[]; path?: string }>('chat.history'),
+  chatHistory: (chat?: string) =>
+    call<{ messages: ChatMessage[]; path?: string }>('chat.history', chat ? { chat } : {}),
   // Ожидающее подтверждение опасного действия: переживает перезапуск окна
   // (промт #129) — иначе вопрос владельцу исчезает молча.
-  chatPending: () =>
-    call<{ pending?: PendingAction; restored?: boolean }>('chat.pending'),
-  chatReset: () => call<{ ok: boolean }>('chat.reset'),
+  chatPending: (chat?: string) =>
+    call<{ pending?: PendingAction; restored?: boolean }>('chat.pending', chat ? { chat } : {}),
+  chatReset: (chat?: string) => call<{ ok: boolean }>('chat.reset', chat ? { chat } : {}),
   daemonsStatus: () => call<DaemonStatus>('daemons.status'),
   programVersion: () => call<ProgramVersion>('program.version'),
   lineageShow: () => call<{ lineage: LineageInfo }>('lineage.show'),
@@ -134,6 +146,16 @@ export const api = {
   openFolder: (path: string) => call<{ ok: boolean; error?: string }>('app.open_folder', { path }),
   // ── агенты «МиниГена» (вкладка «Агенты», 25.11) ─────────────────────────
   agentsList: () => call<AgentsSnapshot>('agents.list'),
+  // ── агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11) ──
+  /** Кто запущен в окне: агенты, их чаты и ожидающие вопросы. */
+  agentsChats: () => call<{ chats: AgentChat[] }>('agents.chats'),
+  /** Запустить агента внутри «МиниГена»: чат с ним — в своей вкладке. */
+  agentsChatOpen: (slug: string) =>
+    call<{ ok?: boolean; error?: string; key?: string; title?: string; area?: string;
+            repo?: string; why?: string }>('agents.chat.open', { slug }),
+  /** Остановить агента внутри «МиниГена» (переписка остаётся). */
+  agentsChatStop: (slug: string) =>
+    call<{ ok?: boolean; removed?: boolean; error?: string }>('agents.chat.stop', { slug }),
   agentsApply: async (slug: string) => {
     const result = await call<{ ok: boolean; error?: string; area?: string; skills_installed?: string[] }>(
       'agents.apply',

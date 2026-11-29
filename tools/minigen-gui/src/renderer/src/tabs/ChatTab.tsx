@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
-import type { ChatAttachment, ChatReply, ModelCatalog, ModelEntry } from '@shared/types'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
+import type { ChatAttachment, ChatMessage, ChatReply, ModelCatalog, ModelEntry, PendingAction } from '@shared/types'
 import { api } from '../api'
 import * as chatStore from './chat-store'
 import {
@@ -48,15 +48,31 @@ import {
  * в контекст хода. Приложенный файл уходит в модель (в вендор) — об этом
  * окно предупреждает честно, а не молча.
  */
-export default function ChatTab() {
+export default function ChatTab({ chat = '' }: { chat?: string }) {
+  // ⚠️ **Ключ чата**: пусто — «Управляющий», `agent:<слаг>` — агент,
+  // запущенный внутри «МиниГена» (заказ владельца 28.11). У каждого чата
+  // своя переписка, своё ожидающее подтверждение и своя занятость.
+  const subscribe = useCallback(
+    (listener: () => void) => chatStore.subscribe(listener, chat),
+    [chat]
+  )
   // Переписка — из стора модуля: размонтирование вкладки её не стирает.
-  const messages = useSyncExternalStore(chatStore.subscribe, chatStore.getMessages)
+  const messages = useSyncExternalStore(
+    subscribe,
+    useCallback(() => chatStore.getMessages(chat), [chat])
+  )
   // Ожидающее подтверждение и занятость — **тоже** в сторе (промт #129):
   // уход на другую вкладку не должен молча съедать вопрос Управляющего
   // владельцу («подтвердите действие») и не должен оставлять возможность
   // слать вторую реплику, пока первая ещё думается.
-  const pending = useSyncExternalStore(chatStore.subscribe, chatStore.getPending)
-  const busy = useSyncExternalStore(chatStore.subscribe, chatStore.getBusy)
+  const pending = useSyncExternalStore(
+    subscribe,
+    useCallback(() => chatStore.getPending(chat), [chat])
+  )
+  const busy = useSyncExternalStore(
+    subscribe,
+    useCallback(() => chatStore.getBusy(chat), [chat])
+  )
   const [input, setInput] = useState('')
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
   const [model, setModel] = useState('')
@@ -75,8 +91,15 @@ export default function ChatTab() {
   // «детьми» зоны (счётчик растёт и падает на каждом элементе внутри).
   const dragDepth = useRef(0)
   // Сеттеры стора — те же имена, чтобы код хода не менялся по сути.
-  const setBusy = chatStore.setBusy
-  const setPending = chatStore.setPending
+  const setBusy = useCallback((next: boolean) => chatStore.setBusy(next, chat), [chat])
+  const setPending = useCallback(
+    (next: PendingAction | undefined) => chatStore.setPending(next, chat),
+    [chat]
+  )
+  const setMessages = useCallback(
+    (next: ChatMessage[]) => chatStore.setMessages(next, chat),
+    [chat]
+  )
 
   const loadCatalog = async () => {
     try {
@@ -97,10 +120,10 @@ export default function ChatTab() {
    */
   const loadHistory = async () => {
     try {
-      const history = await api.chatHistory()
-      chatStore.restore(restoreMessages(history?.messages ?? []))
+      const history = await api.chatHistory(chat)
+      chatStore.restore(restoreMessages(history?.messages ?? []), chat)
     } catch (err) {
-      chatStore.setMessages(
+      setMessages(
         appendMessage(restoreMessages([]), {
           role: 'system',
           text: `мост не ответил — переписка не восстановлена: ${(err as Error).message}`
@@ -120,7 +143,7 @@ export default function ChatTab() {
    */
   const loadPending = async () => {
     try {
-      const res = await api.chatPending()
+      const res = await api.chatPending(chat)
       const action = res?.pending
       if (action) {
         setPending({ ...action, restored: Boolean(res?.restored) })
@@ -135,7 +158,7 @@ export default function ChatTab() {
     void loadPending()
     // Историю спрашиваем, только если переписки ещё нет: вернувшись на
     // вкладку, владелец видит ту же переписку, а не пустоту.
-    if (chatStore.getMessages().length === 0) {
+    if (chatStore.getMessages(chat).length === 0) {
       void loadHistory()
     } else {
       setLoadingHistory(false)
@@ -194,7 +217,7 @@ export default function ChatTab() {
 
   /** Ответ моста → реплики в переписке. */
   const applyReply = (reply: ChatReply) => {
-    chatStore.setMessages(appendAssistant(chatStore.getMessages(), reply))
+    setMessages(appendAssistant(chatStore.getMessages(chat), reply))
     setPending(reply.pending ?? undefined)
   }
 
@@ -308,8 +331,8 @@ export default function ChatTab() {
     setAttachments([])
     // Реплика владельца попадает в переписку сразу — не дожидаясь моста.
     // Вложения — вместе с ней, чтобы в логе сразу было видно, что приложено.
-    chatStore.setMessages(
-      appendMessage(chatStore.getMessages(), {
+    setMessages(
+      appendMessage(chatStore.getMessages(chat), {
         role: 'user',
         text,
         attachments: files.length > 0 ? visibleAttachments(files) : undefined
@@ -317,10 +340,10 @@ export default function ChatTab() {
     )
     setBusy(true)
     try {
-      applyReply(await api.chatSend(text, files.length > 0 ? files : undefined))
+      applyReply(await api.chatSend(text, files.length > 0 ? files : undefined, chat))
     } catch (err) {
-      chatStore.setMessages(
-        appendMessage(chatStore.getMessages(), {
+      setMessages(
+        appendMessage(chatStore.getMessages(chat), {
           role: 'system',
           text: `чат недоступен: ${(err as Error).message}`
         })
@@ -333,10 +356,10 @@ export default function ChatTab() {
   const confirm = async (approved: boolean) => {
     setBusy(true)
     try {
-      applyReply(await api.chatConfirm(approved))
+      applyReply(await api.chatConfirm(approved, chat))
     } catch (err) {
-      chatStore.setMessages(
-        appendMessage(chatStore.getMessages(), {
+      setMessages(
+        appendMessage(chatStore.getMessages(chat), {
           role: 'system',
           text: `чат недоступен: ${(err as Error).message}`
         })
@@ -349,11 +372,11 @@ export default function ChatTab() {
 
   /** «Очистить»: стираем переписку в окне и просим мост стереть файл. */
   const clear = () => {
-    chatStore.reset()
+    chatStore.reset(chat)
     // приветствие остаётся: это приветствие окна, а не реплика истории
-    chatStore.setMessages(restoreMessages([]))
+    setMessages(restoreMessages([]))
     setPending(undefined)
-    void api.chatReset()
+    void api.chatReset(chat)
   }
 
   return (

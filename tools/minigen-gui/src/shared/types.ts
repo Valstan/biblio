@@ -170,6 +170,31 @@ export interface GeneInstalled {
   rating?: GeneRating
 }
 
+/**
+ * Агент, запущенный **внутри** «МиниГена» (заказ владельца 28.11).
+ *
+ * ⚠️ Чат с агентом можно закрыть — агент от этого не останавливается, а его
+ * вопрос («подтвердите действие») виден в списке: закрытый чат не должен
+ * прятать вопрос, на который ждут ответа.
+ */
+export interface AgentChat {
+  /** Ключ чата: `agent:<слаг>`. */
+  key: string
+  slug: string
+  title: string
+  /** Область агента (где его вход). */
+  area: string
+  /** Рабочее место агента (его репозиторий). */
+  repo: string
+  started_at: number
+  /** Ожидающий вопрос агента (если есть). */
+  pending?: PendingAction | null
+  /** Сколько реплик в переписке. */
+  messages: number
+  /** Чат открыт в окне прямо сейчас. */
+  open: boolean
+}
+
 /** Подсказки наработок. */
 export interface GeneSuggestions {
   suggestions: GeneSuggestion[]
@@ -629,6 +654,13 @@ export interface Snapshot {
   daemons: DaemonStatus
   stats: Stats
   config_error: string
+  /**
+   * Агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11).
+   *
+   * ⚠️ Едут в снимке, а не отдельным запросом: мост обслуживает команды
+   * по очереди, и лишний запрос в очередь задерживал другие вкладки.
+   */
+  agent_chats?: AgentChat[]
   journal_path: string
   areas_root: string
   daemon_dir: string
