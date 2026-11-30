@@ -37,6 +37,9 @@ import minigen_agent_chats as agent_chats   # noqa: E402
 import minigen_chat_store as chat_store     # noqa: E402
 import minigen_code as code                  # noqa: E402
 import minigen_pending as pending_store      # noqa: E402
+import minigen_agent as agent_mod           # noqa: E402
+import minigen_bridge as bridge_mod         # noqa: E402
+import minigen_state as state                # noqa: E402
 
 
 class ChatStoresArePerChatTest(unittest.TestCase):
@@ -140,6 +143,98 @@ class AgentWorkspaceTest(unittest.TestCase):
         self.assertEqual(code._state_file_for(code.DEFAULT_REPO),
                          code.DEFAULT_STATE_FILE)
 
+
+
+class _FakeCore:
+    """Ядро-заглушка: мосту в этом тесте нужен только `refresh_env`."""
+
+    def refresh_env(self) -> None:
+        pass
+
+
+class AgentChatHistoryFormatTest(unittest.TestCase):
+    """История агентского чата уходит вендору **в формате модели** (живой случай 30.11).
+
+    Живой случай 30.11: чат агента «Идеи» отдавал вендору **видимую** историю
+    (`{role, text}`) вместо памяти модели (`{role, content}`). Вендор на реплику без
+    `content` отвечает 400 «no sources available, the input json is empty (2013)» — ход
+    умирал, и владелец видел только ошибку. Совет при этом отвечал: у него своя,
+    чистая история — поэтому «связь есть» выглядело правдой, а ход — нет.
+
+    Проверяем: в модель уходят реплики **с `content`**, роли только «user» и
+    «assistant», а служебные реплики («system») в модель **не** идут.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self._old_history = chat_store.HISTORY_FILE
+        self._old_pending = pending_store.PENDING_FILE
+        self._old_chats = agent_chats.CHATS_FILE
+        self._old_settings = state.read_settings
+        chat_store.HISTORY_FILE = root / "chat-history.json"
+        pending_store.PENDING_FILE = root / "chat-pending.json"
+        agent_chats.CHATS_FILE = root / "agent-chats.json"
+        # Совет выключен: проверка — про формат истории, а не про совет.
+        state.read_settings = lambda: {"councilEnabled": False,
+                                       "modelArea": "minigen"}
+
+        self.seen: list[list[dict]] = []
+
+        def fake_chat(messages, system, tool_payload, cfg, timeout=120):
+            self.seen.append(json.loads(json.dumps(messages)))
+            return {"content": [{"type": "text", "text": "ок"}]}
+
+        self._orig_chat = agent_mod.chat_completion
+        self._orig_prompt = agent_mod.system_prompt
+        self._orig_config = agent_mod.provider_config
+        agent_mod.chat_completion = fake_chat
+        agent_mod.system_prompt = lambda: "системный промпт"
+        agent_mod.provider_config = lambda area_slug: {
+            "base_url": "http://local", "model": "test", "token": "t",
+            "api_key": "", "headers": {},
+        }
+
+        agent_chats.add("ideas", title="Идеи", area="ideas", repo="")
+        self.bridge = bridge_mod.Bridge.__new__(bridge_mod.Bridge)
+        self.bridge.mods = {"core": _FakeCore()}
+        self.bridge.core = _FakeCore()
+        self.bridge.chat_history = []
+        self.bridge.chats = {}
+        self.bridge._points = {}
+        self.bridge._report_call = lambda cmd, result: None
+        self.bridge._unread_reports = lambda: ""
+        self.bridge._program_tasks = lambda: ""
+
+    def tearDown(self) -> None:
+        chat_store.HISTORY_FILE = self._old_history
+        pending_store.PENDING_FILE = self._old_pending
+        agent_chats.CHATS_FILE = self._old_chats
+        state.read_settings = self._old_settings
+        agent_mod.chat_completion = self._orig_chat
+        agent_mod.system_prompt = self._orig_prompt
+        agent_mod.provider_config = self._orig_config
+        self.tmp.cleanup()
+
+    def test_the_model_gets_content_and_not_the_visible_text(self) -> None:
+        """Видимая переписка — в модель **памятью модели** (content), без system."""
+        chat_store.append({"role": "user", "text": "первый вопрос"}, "agent:ideas")
+        chat_store.append({"role": "system", "text": "вендор ответил 401: ..."},
+                          "agent:ideas")
+        self.bridge.cmd_chat_send({"chat": "agent:ideas", "text": "второй вопрос"})
+        self.assertTrue(self.seen, "вендору не ушёл ни одного запроса")
+        messages = self.seen[-1]
+        for message in messages:
+            self.assertIn("content", message,
+                          "в модель ушла видимая реплика: %r" % (message,))
+            self.assertNotIn("text", message,
+                             "в модель ушёл видимый текст: %r" % (message,))
+            self.assertIn(message.get("role"), ("user", "assistant"),
+                          "в модель ушла реплика не той роли: %r" % (message,))
+        contents = [str(m.get("content")) for m in messages]
+        self.assertIn("первый вопрос", contents)
+        self.assertIn("второй вопрос", contents)
+        self.assertNotIn("вендор ответил 401: ...", contents)
 
 if __name__ == "__main__":
     unittest.main()

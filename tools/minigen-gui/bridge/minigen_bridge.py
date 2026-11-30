@@ -1667,7 +1667,13 @@ class Bridge:
                       system_provider=lambda: self._agent_system(
                           str((agent_chats.get(key) or {}).get("repo") or "")))
         return {"key": key, "agent": agent,
-                "history": chat_store.load(key),
+                # ⚠️ История агента — **память модели** (`{role, content}`), а не
+                # видимая переписка (`{role, text}`): вендор на реплику без
+                # `content` отвечает 400 «no sources available, the input json
+                # is empty (2013)» ⇒ ход умирал, а владелец видел только ошибку
+                # (живой случай 30.11, чат агента «Идеи»). Служебные реплики
+                # («system») в модель не идут — их видит владелец, не модель.
+                "history": chat_store.agent_history(chat_store.load(key)),
                 "area": area, "repo": repo,
                 "pending_from_disk": False}
 
