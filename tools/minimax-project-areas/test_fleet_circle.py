@@ -120,6 +120,22 @@ case("работа: несделанный промт — это работа",
 case("работа: сделанный промт в корзине работой не считается",
      [int(p["id"]) for p in fc.pending_work(b_work, "trener", done={205})], [])
 
+# ── регресс: обход воркеров не роняет проход, когда воркер умер (G781)
+def check_dead_worker():
+    """Мёртвый воркер убирается из состояния — и обход не падает."""
+    st = {"workers": {"trener": {"pid": 999999999}, "GONBA": {"pid": 999999998}}}
+    try:
+        fc.busy_sections(REGISTRY, st, {})
+    except Exception as exc:  # noqa: BLE001
+        print("FAIL обход воркеров падает: %r" % (exc,))
+        return False
+    left = sorted(st["workers"].keys())
+    ok = left == []
+    print("%s обход воркеров с мёртвым — ждали [], получили %s"
+          % ("OK " if ok else "FAIL", left))
+    return ok
+
+
 # ── §16.3: счёт мест — живые сессии + заявки, чья сессия ещё не появилась
 live = {"brain2": [1], "matricarmz": [1, 1]}          # 3 живые сессии
 claims = {"trener": {"area": "trener", "ts": 1},
@@ -154,6 +170,7 @@ case("бронь: чужой карусели бронь круга мешает
 
 def main() -> int:
     results = [check(title, got, want) for title, got, want in CASES]
+    results.append(check_dead_worker())
     passed = sum(1 for r in results if r)
     print("итог: %d/%d" % (passed, len(results)))
     return 0 if passed == len(results) else 1

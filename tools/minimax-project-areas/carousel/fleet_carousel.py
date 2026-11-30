@@ -283,7 +283,10 @@ def pending_work(basket: dict, section: str, done: set = None) -> list:
 def busy_sections(registry: dict, st: dict, live: dict) -> set:
     """Разделы, у которых агент уже есть: воркер жив ИЛИ в области есть сессия."""
     busy = set()
-    for section, rec in (st.get("workers") or {}).items():
+    # ⚠️ Обход по КОПИИ: мёртвый воркер убирается из словаря, а обход исходного
+    # словаря ронял проход на «dictionary changed size during iteration»
+    # (живой случай 30.11, грабли G781: управляющий падал в цикл).
+    for section, rec in list((st.get("workers") or {}).items()):
         pid = int(rec.get("pid") or 0)
         if pid_alive(pid):
             busy.add(section)
