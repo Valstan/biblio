@@ -238,9 +238,12 @@ def start_headless(core: Any, mods: dict[str, Any], slug: str,
     ⚠️ Известные грабли (их закрываем заранее, иначе агент молча не стартует):
     «Sign in to MiniMax» вместо сессии — значит у области нет входа; прокси
     из окружения — `mcode exec` наследует переменные окружения, поэтому перед
-    запуском они перечитываются из реестра (`core.refresh_env`).
+    запуском они перечитываются из реестра (`core.refresh_env`); **текст
+    запроса — через stdin** (`--input -`), а не позиционным аргументом:
+    `mcode.cmd` — .cmd-шим, и cmd.exe режет позиционный аргумент по первому
+    переводу строки (живой случай 30.11 — доехал только заголовок).
     """
-    area_dir = area_dir(core, slug)
+    data_dir = area_dir(core, slug)
     folder = area_folder(core, slug)
     if not folder:
         return {"ok": False, "error": "у области нет рабочей папки"}
@@ -248,20 +251,18 @@ def start_headless(core: Any, mods: dict[str, Any], slug: str,
         core.refresh_env()
     except Exception:  # noqa: BLE001 — окружение и так годится
         pass
-    env = core.area_env(area_dir)
     prompt = str(text or "").strip() or "Работай. Опиши, что ты делаешь и с чего начать."
-    cmd = [str(core.MCODE), "exec", "--cwd", folder, prompt]
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     logfile = RUNS_DIR / ("%s.log" % str(slug or "agent"))
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         handle = open(logfile, "a", encoding="utf-8")
     except OSError as exc:
         return {"ok": False, "error": "не открыть журнал: %s" % exc}
     try:
-        proc = subprocess.Popen(cmd, env=env, stdout=handle, stderr=handle,
-                                stdin=subprocess.DEVNULL, creationflags=flags)
-    except OSError as exc:
+        proc = core.mcode_run(["exec", "--cwd", folder], data_dir,
+                              background=True, logfile=handle,
+                              stdin_text=prompt)
+    except Exception as exc:  # noqa: BLE001 — рантайм не поднялся
         handle.close()
         return {"ok": False, "error": "не запустился: %s" % exc}
     time.sleep(min(START_TIMEOUT_S, 2.0))

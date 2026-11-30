@@ -60,13 +60,23 @@ READY_TIMEOUT_S = 20.0
 # ────────────────────────────────────────────────────────────── снимок памяти
 
 def _ps(command: str, timeout: int = 90) -> str:
-    """Выполнить команду PowerShell без окна (окна мигали бы — урок 23.11)."""
+    """Выполнить команду PowerShell без окна (окна мигали бы — урок 23.11).
+
+    ⚠️ Вывод читаем **как UTF-8**: локальная кодировка консоли (cp1251) на
+    русском тексте сыпет UnicodeDecodeError, а в командах процессов есть
+    кириллица (пути, заголовки окон).
+    """
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # ⚠️ PowerShell по умолчанию отдаёт вывод в кодировке консоли (cp1251), а
+    # читать надо UTF-8 ⇒ кодировку вывода задаём **явно**, иначе русский текст
+    # в командах процессов (пути, заголовки окон) едет криво.
+    prefix = "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
     try:
-        proc = subprocess.run(["powershell", "-NoProfile", "-Command", command],
-                              capture_output=True, text=True, timeout=timeout,
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command",
+                               prefix + command],
+                              capture_output=True, timeout=timeout,
                               stdin=subprocess.DEVNULL, creationflags=flags)
-        return proc.stdout or ""
+        return (proc.stdout or b"").decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 — нет PowerShell ⇒ пусто
         return ""
 
@@ -325,11 +335,18 @@ def headless_probe(count: int, keep: bool = False, wanted: list[str] | None = No
         env.pop("HTTP_PROXY", None)
         env.pop("HTTPS_PROXY", None)
         env.pop("ALL_PROXY", None)
-        cmd = [str(core.MCODE), "exec", "--cwd", str(area.get("folder") or ""), prompt]
+        cmd = [str(core.MCODE), "exec", "--cwd", str(area.get("folder") or ""),
+               "--input", "-"]
         try:
+            # ⚠️ Текст запроса — через **stdin**: `mcode.cmd` — .cmd-шим, а
+            # cmd.exe режет позиционный аргумент по первому переводу строки
+            # (живой случай 30.11).
             proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL,
-                                    stdin=subprocess.DEVNULL, creationflags=flags)
+                                    stdin=subprocess.PIPE, creationflags=flags)
+            if proc.stdin is not None:
+                proc.stdin.write(prompt.encode("utf-8"))
+                proc.stdin.close()
         except OSError as exc:
             return {"ok": False, "error": "не запустился: %s" % exc}
         started.append({"pid": proc.pid, "area": slug, "proc": proc})
