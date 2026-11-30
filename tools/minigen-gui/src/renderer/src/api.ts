@@ -34,6 +34,7 @@ import type {
   ProgramVersion,
   PromptsSnapshot,
   PromptsView,
+  ReviewQueue,
   Settings,
   Snapshot,
   Stats,
@@ -213,6 +214,14 @@ export const api = {
   //    запущены и работают?») ────────────────────────────────────────────
   /** Состояние флота: живые агенты, круг проектов и свободные места. */
   fleetStatus: () => call<FleetSnapshot>('fleet.status'),
+  // ── «На проверку» (очередь готовых PR круга, 30.11) ──────────────────────
+  /**
+   * Открытые PR проектов круга — **только чтение**.
+   *
+   * ⚠️ Мерж и выкладка — решение владельца: команда ничего не сливает и не
+   * закрывает.
+   */
+  reviewQueue: () => call<ReviewQueue>('review.queue'),
   // ── «Хранилище промтов» (вкладка «Промты», 25.11) ────────────────────────
   promptsList: (project?: string, view?: PromptsView) =>
     call<PromptsSnapshot>('prompts.list', {

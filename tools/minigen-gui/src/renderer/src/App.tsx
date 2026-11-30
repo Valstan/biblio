@@ -18,6 +18,7 @@ import GenesTab from './tabs/GenesTab'
 import CuttingsTab from './tabs/CuttingsTab'
 import AgentsTab from './tabs/AgentsTab'
 import FleetTab from './tabs/FleetTab'
+import ReviewTab from './tabs/ReviewTab'
 import PromptsTab from './tabs/PromptsTab'
 import SettingsTab from './tabs/SettingsTab'
 import UpdateTab from './tabs/UpdateTab'
@@ -424,6 +425,9 @@ export default function App() {
         {/* ⚠️ «Флот» (заказ владельца 30.11): сколько агентов живо на этой
             машине, какие и где свободные места. */}
         {tab === 'fleet' && <FleetTab />}
+        {/* ⚠️ «На проверку» (заказ владельца 30.11): очередь открытых PR
+            круга. ⚠️ Кнопок мержа нет — мерж и выкладка решает владелец. */}
+        {tab === 'review' && <ReviewTab />}
         {tab === 'stats' && <StatsTab run={run} busy={busy} />}
         {tab === 'network' && <NetworkTab snapshot={snapshot} run={run} busy={busy} />}
         {tab === 'chat' && <ChatTab />}

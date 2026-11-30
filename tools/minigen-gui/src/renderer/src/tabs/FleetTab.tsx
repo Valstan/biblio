@@ -132,6 +132,7 @@ export default function FleetTab() {
                     <th>Область</th>
                     <th>Приоритет</th>
                     <th>Состояние</th>
+                    <th>Сессия</th>
                     <th>Воркер</th>
                     <th>Промты</th>
                     <th>Репозиторий</th>
@@ -149,8 +150,19 @@ export default function FleetTab() {
                       <td>
                         <span className={`chip ${row.tone}`}>{row.state}</span>
                       </td>
+                      {/* ⚠️ Вердикт **сторожа** по последней сессии области
+                          (30.11): «готова», «управляющий», … Нет вердикта —
+                          «—»: классификация чужая, выдумывать её нельзя. */}
+                      <td className="muted">{row.session}</td>
                       <td className="muted">{row.worker}</td>
-                      <td className="muted">{row.prompts}</td>
+                      <td className="muted">
+                        {row.prompts}
+                        {row.promptTitles.length > 0 && (
+                          <div className="muted small">
+                            {row.promptTitles.join(' · ')}
+                          </div>
+                        )}
+                      </td>
                       <td className="muted small">{row.repo}</td>
                       <td className="muted small">{row.note}</td>
                     </tr>

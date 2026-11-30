@@ -40,6 +40,10 @@ export interface CircleRow {
   worker: string
   /** живые промты раздела («#205, #206» или «—») */
   prompts: string
+  /** заголовки живых промтов раздела (подсказка под номерами) */
+  promptTitles: string[]
+  /** вердикт сторожа по последней сессии области («готова» или «—») */
+  session: string
   note: string
 }
 
@@ -68,13 +72,22 @@ export interface WorkerRow {
  *
  * ⚠️ Потолок — **общий на машину** (D-266, D-267): это не «сколько агентов
  * у МиниГена», а сколько мест занято на всей машине.
+ *
+ * ⚠️ «готово к мержу» добавляется **только если** мост уже посчитал
+ * очередь PR: очередь — это восемь вызовов `gh`, а вкладка обновляется
+ * каждые десять секунд. Нет числа — нет и строки (лучше не показать, чем
+ * показать пустое).
  */
 export function fleetSummary(snapshot: FleetSnapshot | null): string {
   if (!snapshot) return 'флот не спросили'
   const cap = snapshot.cap ?? 0
   const live = snapshot.live ?? 0
   const free = snapshot.free ?? 0
-  return `Живых агентов: ${live} из ${cap} · свободно мест: ${free}`
+  let text = `Живых агентов: ${live} из ${cap} · свободно мест: ${free}`
+  if (typeof snapshot.ready_to_merge === 'number') {
+    text += ` · готово к мержу: ${snapshot.ready_to_merge}`
+  }
+  return text
 }
 
 /** Тон сводки: места кончились — предупреждение, перебор — тревога. */
@@ -102,13 +115,18 @@ export function processLabel(process: FleetProcess | null | undefined): string {
 /**
  * Тон состояния проекта круга.
  *
- * Значения приходят из моста словами и стабильны: «работает», «ждёт»,
- * «готов», «место забронировано», «начинает», «воркер упал».
+ * Значения приходят из моста словами и стабильны: «работает», «воркер жив,
+ * сессия закрыта», «ждёт», «готов», «место забронировано», «начинает»,
+ * «воркер упал».
  */
 export function stateTone(state: string): Tone {
   switch ((state || '').trim()) {
     case 'работает':
       return 'ok'
+    case 'воркер жив, сессия закрыта':
+      // ⚠️ Воркер на месте, а работы нет — это «предупреждение», а не норма:
+      // раньше здесь было «работает», и владелец видел неправду (30.11).
+      return 'warn'
     case 'ждёт':
       return 'warn'
     case 'место забронировано':
@@ -157,6 +175,8 @@ export function circleRows(snapshot: FleetSnapshot | null): CircleRow[] {
     branch: item.base_branch || DASH,
     worker: item.worker_pid ? `pid ${item.worker_pid}` : DASH,
     prompts: promptsLabel(item.prompts),
+    promptTitles: item.prompts_titles ?? [],
+    session: item.session_verdict || DASH,
     note: item.note || ''
   }))
 }
