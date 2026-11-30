@@ -940,6 +940,161 @@ def start_installed_manager() -> bool:
     return True
 
 
+# ────────────────────────────────────── сверка боевого места (`--check`)
+
+#: Признак того, что боевое место умеет доставлять **многострочный** текст
+#: запроса: ядро принимает `stdin_text`, а сторож передаёт его в `mcode_run`.
+DELIVERY_MARKER = "stdin_text"
+
+
+def live_delivery(bin_dir: Path | None = None) -> tuple[bool, str]:
+    """Умеет ли боевое место доставить многострочный текст запроса.
+
+    ⚠️ Живой случай 30.11 (три раза подряд: 10:16 → 15:01 → 15:23): `mcode.cmd`
+    — npm-шим, а cmd.exe режет **позиционный** аргумент по первому переводу
+    строки ⇒ текст запроса (паспорт нитки, команды сторожа) доезжает только
+    первой строкой: «ПАСПОРТ НИТКИ (перенос сессии):» — 31 знак, тела нет.
+    Лечение — текст в stdin (`stdin_text=`); оно живёт в репозитории (PR #302),
+    но **не на машине**, пока не раскатано.
+
+    Значит эта проверка — не праздное любопытство: она и есть признак
+    «фикс слит, а машина не раскатана» — той самой дыры, из-за которой
+    дефект повторился, а владелец узнавал о нём через сутки.
+    """
+    root = Path(bin_dir) if bin_dir else BIN
+    core_path = root / "minigen_core.py"
+    if not core_path.is_file():
+        return False, "на боевом месте нет ядра (%s)" % core_path
+    try:
+        core_src = core_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return False, "ядро не читается: %s" % exc
+    call = re.search(r"def\s+mcode_run\s*\((.*?)\)\s*:", core_src, re.S)
+    if not call:
+        return False, "в живом ядре нет функции mcode_run"
+    if DELIVERY_MARKER not in call.group(1):
+        return False, ("живое ядро не умеет отдавать текст запроса через stdin "
+                       "(в mcode_run нет параметра %s) ⇒ cmd.exe срежет текст по "
+                       "первому переводу строки" % DELIVERY_MARKER)
+    watch_path = root / "minimax-sessionwatch.py"
+    if not watch_path.is_file():
+        return False, "на боевом месте нет сторожа сессий"
+    try:
+        watch_src = watch_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return False, "сторож не читается: %s" % exc
+    calls = [watch_src[pos:pos + 400] for pos in
+             [m.start() for m in re.finditer(r"core\.mcode_run\(", watch_src)]]
+    if not calls:
+        return False, "сторож не зовёт core.mcode_run"
+    if not any(DELIVERY_MARKER in call for call in calls):
+        return False, ("сторож не передаёт текст запроса через %s ⇒ cmd.exe срежет "
+                       "его по первому переводу строки" % DELIVERY_MARKER)
+    return True, "доставка многострочного текста — через stdin"
+
+
+def live_drift(ref: str = "origin/master", bin_dir: Path | None = None,
+               reader=None) -> list[dict]:
+    """Расхождение боевого места с эталоном — **только чтение**."""
+    root = Path(bin_dir) if bin_dir else BIN
+    read = reader or master_file
+    out: list[dict] = []
+    for name in FILES:
+        try:
+            want = read(name, ref)
+        except SystemExit:
+            want = None
+        target = root / name
+        if want is None:
+            state = "эталона нет"
+        elif not target.is_file():
+            state = "нет"
+        else:
+            try:
+                same = target.read_bytes() == want
+            except OSError:
+                same = False
+            state = "такой же" if same else "отстаёт"
+        out.append({"name": name, "state": state})
+    return out
+
+
+def check_live(ref: str = "origin/master", bin_dir: Path | None = None) -> dict:
+    """Сверка: что на боевом месте против эталона и чем это грозит.
+
+    Ничего не пишет и ничего не перезапускает — только читает.
+    """
+    root = Path(bin_dir) if bin_dir else BIN
+    files = live_drift(ref, root)
+    delivery_ok, why = live_delivery(root)
+    drifted = [f["name"] for f in files if f["state"] in ("отстаёт", "нет")]
+    target = target_hash(ref)
+
+    # Версия установленной программы (пишет раскатка) — «что на месте».
+    installed = ""
+    version_path = PROGRAM_ROOT / "version.json"
+    if version_path.is_file():
+        try:
+            data = json.loads(version_path.read_text(encoding="utf-8")) or {}
+            installed = str(data.get("commit") or "").strip()
+        except (OSError, ValueError):
+            installed = ""
+
+    # Бандл окна в дереве репозитория — из него окно собирается.
+    bundle = built_commit()
+    bundle_full = resolve_hash(bundle)
+    target_full = resolve_hash(target)
+    if bundle_full and target_full:
+        if is_ancestor(target_full, bundle_full):
+            bundle_state = "свежий (из него можно собрать окно)"
+        else:
+            bundle_state = ("старше раскатываемого кода — окно придётся "
+                            "пересобрать (npm run build)")
+    else:
+        bundle_state = "неизвестен (нет метки сборки)"
+
+    return {"ref": ref, "target": target, "files": files, "drifted": drifted,
+            "delivery_ok": delivery_ok, "delivery_why": why,
+            "installed": installed, "bundle": bundle, "bundle_state": bundle_state,
+            "stale": bool(drifted) or not delivery_ok}
+
+
+def print_live_check(report: dict) -> None:
+    """Напечатать сверку боевого места по-человечески."""
+    print("=== сверка боевого места (%s %s) ===" % (REPO.name, report["ref"]))
+    print("   эталон: %s" % (report.get("target") or "не знаю"))
+    print("--- файлы демонов ---")
+    for item in report["files"]:
+        if item["state"] != "такой же":
+            print("   %-26s %s" % (item["name"], item["state"]))
+    same = sum(1 for i in report["files"] if i["state"] == "такой же")
+    print("   совпадают с эталоном: %d из %d" % (same, len(report["files"])))
+    print("--- доставка текста запроса ---")
+    if report["delivery_ok"]:
+        print("   ок — %s" % report["delivery_why"])
+    else:
+        print("   ⚠️ %s" % report["delivery_why"])
+    print("--- программа ---")
+    print("   установлена: %s" % (report.get("installed") or "версия неизвестна"))
+    print("   бандл окна в дереве: %s — %s" % (report.get("bundle") or "без метки",
+                                               report.get("bundle_state")))
+    if report["stale"]:
+        print("--- вывод ---")
+        print("   ⚠️ боевое место отстаёт от эталона: правка живёт в репозитории,")
+        print("      а машина её не получила ⇒ дефект повторится (живой случай 30.11).")
+        print("      Раскатка — по слову владельца (постулат 3):")
+        print("      python %s" % (Path(__file__).resolve()))
+    else:
+        print("   боевое место в порядке — совпадает с эталоном.")
+
+
+def check_main(ref: str) -> int:
+    """Режим `--check`: сверка боевого места с эталоном — **ничего не пишем**."""
+    report = check_live(ref)
+    print_live_check(report)
+    return 0 if not report["stale"] else 1
+
+
 def main() -> int:
     # Источник кода: **свой** для этой машины (программа — `origin/master`,
     # копия — `origin/base`). ⚠️ Живой случай 28.11: раскатка читала эталон
@@ -956,6 +1111,13 @@ def main() -> int:
         index = sys.argv.index("--ref")
         if index + 1 < len(sys.argv):
             ref = sys.argv[index + 1]
+    # ⚠️ `--check` — **сверка без записи**: что на боевом месте против
+    # эталона. Живой случай 30.11 (трижды подряд): правка доставки паспорта
+    # слита в master, а машина не раскатана ⇒ cmd.exe режет текст запроса, и
+    # новая сессия получает только заголовок. Дыра была между «PR слит» и
+    # «машина починена»; эта команда её показывает — читает и ничего не пишет.
+    if "--check" in sys.argv:
+        return check_main(ref)
     print("=== раскатка «МиниГена» из репозитория (%s %s) на боевое место ==="
           % (REPO.name, ref))
 
