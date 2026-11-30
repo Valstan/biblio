@@ -72,6 +72,7 @@ import minigen_errors as errors_mod     # noqa: E402 — свои критиче
 import minigen_fleet as fleet_mod       # noqa: E402 — флот: живые агенты и круг (30.11)
 import minigen_fleet_prompts as fleet_prompts_mod  # noqa: E402 — живые промты разделов (D-268)
 import minigen_review as review_mod     # noqa: E402 — очередь готовых PR круга (30.11)
+import minigen_machine as machine_mod   # noqa: E402 — нагрузка машины и стек Сарафана (30.11)
 from minigen_agent import Agent, ModelUnavailable  # noqa: E402
 import minigen_agent as agent_mod  # noqa: E402 — системный промпт по умолчанию
 
@@ -604,6 +605,10 @@ class Bridge:
             # очередь готовых PR круга (вкладка «На проверку»): **только
             # чтение** — `gh pr list`, без мержа и без закрытия
             "review.queue": self.cmd_review_queue,
+            # нагрузка машины, кто чем грузит, стек Сарафана и все живые
+            # агенты (заказ владельца 30.11: «в МиниГене бардак… где искать
+            # правду непонятно… кто чем грузит комп»)
+            "machine.status": self.cmd_machine_status,
         }
 
     # Команды, чей вызов **не** отчитывается в «ящик отчётов»: иначе
@@ -621,7 +626,7 @@ class Bridge:
     # очередь PR по таймеру.
     NO_REPORT_CMDS = ("chat.", "reports.", "update.status",
                      "agents.list", "karman.status", "prompts.list",
-                     "fleet.status", "review.queue")
+                     "fleet.status", "review.queue", "machine.status")
 
     def dispatch(self, cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         handler = self.handlers.get(cmd)
@@ -2482,6 +2487,24 @@ class Bridge:
         return status
 
     # ────────────────────────────────────────────────────────────────── флот
+    def cmd_machine_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Машина: нагрузка, кто чем грузит, стек Сарафана, все живые агенты.
+
+        Заказ владельца (30.11): «в МиниГене бардак… где искать правду
+        непонятно… нагрузку на комп бы где-то показывать, кто чем грузит комп,
+        какие агенты грузят и на сколько… сарафан можно показать насколько грузит
+        … реально крутятся и работают там у него агенты или так просто на бумажке
+        написано что есть».
+
+        ⚠️ **Только чтение**: ни один процесс не останавливается и не
+        запускается. Сбор идёт на штатных средствах Windows (psutil на машине
+        нет) — если сбор не отработал, в ответе будет `known: false`, а не нули.
+        """
+        try:
+            return machine_mod.snapshot(self.core)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": "машину не спросили: %s" % exc}
+
     def cmd_fleet_status(self, args: dict[str, Any]) -> dict[str, Any]:
         """Флот: сколько агентов живо, кто это и где свободные места.
 

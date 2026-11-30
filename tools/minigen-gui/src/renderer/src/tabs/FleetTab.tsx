@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { FleetSnapshot } from '@shared/types'
+import type { FleetSnapshot, MachineSnapshot } from '@shared/types'
 import { api } from '../api'
 import {
   circleRows,
@@ -11,39 +11,73 @@ import {
   turnLabel,
   workerRows
 } from './fleet-view'
+import {
+  agentRows,
+  agentsSummary,
+  areaRows,
+  loadSummary,
+  loadTone,
+  sarafanAgents,
+  sarafanRows,
+  topRows
+} from './machine-view'
 
 /**
- * Вкладка «Флот» — сколько агентов живо на этой машине, какие и где
- * свободные места (заказ владельца 30.11: «где мне смотреть сколько и
- * какие агенты запущены и работают? гдето бы в интерфейсе каком то,
- * например в МиниГене показывать»).
+ * Вкладка «Флот» — **правда о машине**: кто реально живёт, что он делает,
+ * кто чем грузит комп и что происходит с Сарафаном.
+ *
+ * Заказ владельца (30.11): «в МиниГене бардак, вкладка Агенты показывает одних
+ * агентов, а вкладка Флот показывает каких-то других, а где искать правду
+ * непонятно… нагрузку на комп бы где-то показывать, кто чем грузит комп, какие
+ * агенты грузят и на сколько… сарафан можно показать насколько грузит, у него
+ * куча дел должна быть работать, постоянные волны, обработки инфы, там в нём ещё
+ * должны агенты грузиться… узнать бы хоть, реально крутятся и работают там у
+ * него агенты или так просто на бумажке написано что есть».
  *
  * Что показывает:
  * - **сводку**: «Живых агентов: 7 из 6» и сколько мест свободно;
  * - **управляющего и смотрителя** флота: живы ли;
- * - **круг флота**: состав (из реестра владельца), состояние каждого
- *   проекта, приоритет, воркер и текущий ход;
- * - **живые сессии**: область, задача, id сессии, состояние и с какого
- *   времени.
+ * - **круг флота**: состав, состояние каждого проекта, приоритет, воркер, живые
+ *   промты раздела и текущий ход;
+ * - **всех живых агентов машины**: кто это (круг, смена, программа) и что он
+ *   делает — одна правда, а не две вкладки с разными списками;
+ * - **нагрузку**: процессор, память, кто чем грузит, кто сколько занимает;
+ * - **Сарафан**: стек (веб, beat, worker, волна, радар, вк-бот, redis, postgres)
+ *   и его агенты прямо сейчас.
  *
  * ⚠️ Данные спрашиваются у моста по таймеру: окно открывается раньше моста,
  * и разовый запрос в этот момент падает (мост ещё не поднялся). Поэтому
- * спрашиваем и при монтировании, и по таймеру.
+ * спрашиваем и при монтировании, и по таймеру. Сбор флота и сбор машины
+ * независимы: упал один — второй показывается как есть.
  */
 
-/** Как часто вкладка спрашивает состояние флота (секунд). */
+/** Как часто вкладка спрашивает состояние (секунд). */
 const FLEET_REFRESH_SECONDS = 10
 
 export default function FleetTab() {
   const [snapshot, setSnapshot] = useState<FleetSnapshot | null>(null)
+  const [machine, setMachine] = useState<MachineSnapshot | null>(null)
   const [note, setNote] = useState('')
+  const [machineNote, setMachineNote] = useState('')
 
   const load = useCallback(async () => {
-    try {
-      setSnapshot(await api.fleetStatus())
+    const [fleetResult, machineResult] = await Promise.allSettled([
+      api.fleetStatus(),
+      api.machineStatus()
+    ])
+    if (fleetResult.status === 'fulfilled') {
+      setSnapshot(fleetResult.value)
       setNote('')
-    } catch (err) {
-      setNote(`флот не спросили: ${String((err as Error).message || err)}`)
+    } else {
+      setNote(`флот не спросили: ${String((fleetResult.reason as Error)?.message || fleetResult.reason)}`)
+    }
+    if (machineResult.status === 'fulfilled') {
+      setMachine(machineResult.value)
+      setMachineNote('')
+    } else {
+      setMachineNote(
+        `машину не спросили: ${String((machineResult.reason as Error)?.message || machineResult.reason)}`
+      )
     }
   }, [])
 
@@ -59,6 +93,12 @@ export default function FleetTab() {
   const notes = notesOf(snapshot)
   const tone = fleetTone(snapshot)
 
+  const agents = agentRows(machine)
+  const top = topRows(machine)
+  const areas = areaRows(machine)
+  const sarafan = sarafanRows(machine)
+  const sarafanLive = sarafanAgents(machine)
+
   return (
     <section>
       <div className="row head">
@@ -72,6 +112,7 @@ export default function FleetTab() {
       </div>
 
       {note && <div className="banner bad">{note}</div>}
+      {machineNote && <div className="banner bad">{machineNote}</div>}
 
       {notes.map((text) => (
         <div className="banner warn" key={text}>
@@ -172,35 +213,158 @@ export default function FleetTab() {
             )}
           </div>
 
+          {/* ⚠️ Одна правда о живых: все агенты машины с указанием, кто их
+              ведёт (круг, смена, программа). Раньше вкладки «Агенты» и «Флот»
+              показывали разные списки, и правду найти было негде. */}
           <div className="card">
-            <h3>Живые агенты</h3>
-            {sessions.length === 0 ? (
-              <p className="muted small">Живых сессий на машине нет.</p>
+            <h3>Живые агенты машины</h3>
+            <p className="muted small">{agentsSummary(machine)}</p>
+            {agents.length === 0 ? (
+              <p className="muted small">
+                {machine
+                  ? 'Живых сессий на машине нет.'
+                  : 'Список живых агентов не прочитан.'}
+              </p>
             ) : (
               <table className="grid compact">
                 <thead>
                   <tr>
                     <th>Область</th>
-                    <th>Задача</th>
-                    <th>Сессия</th>
+                    <th>Кто ведёт</th>
+                    <th>Что делает</th>
                     <th>Состояние</th>
-                    <th>С какого времени</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {sessions.map((row) => (
-                    <tr key={`${row.area}:${row.sessionId}`}>
+                  {agents.map((row) => (
+                    <tr key={`${row.area}:${row.title}`}>
                       <td className="muted">{row.area}</td>
+                      <td className="muted">{row.owner}</td>
                       <td>
                         <span className="title">{row.title}</span>
                       </td>
-                      <td className="muted small">{row.sessionId}</td>
                       <td className="muted">{row.status}</td>
-                      <td className="muted small">{row.since}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+            )}
+            {sessions.length > 0 && (
+              <p className="muted small">
+                Сессий в базе машины: {sessions.length}. Подробности (id, время) —
+                в журнале сессий.
+              </p>
+            )}
+          </div>
+
+          {/* Нагрузка: кто чем грузит комп (заказ владельца 30.11). */}
+          <div className="card">
+            <h3>Нагрузка на компьютер</h3>
+            <div className="chips">
+              <span className={`chip ${loadTone(machine)}`}>{loadSummary(machine)}</span>
+            </div>
+            <p className="muted small">
+              Момент снятия — при обновлении вкладки. Пороги тревоги: загрузка
+              выше 85 % или свободно меньше 1 ГБ (D-266: на шести агентах машина
+              уходит в своп).
+            </p>
+            {top.length === 0 ? (
+              <p className="muted small">Сбор нагрузки не отработал.</p>
+            ) : (
+              <table className="grid compact">
+                <thead>
+                  <tr>
+                    <th>Процесс</th>
+                    <th>CPU</th>
+                    <th>RAM</th>
+                    <th>Команда</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {top.map((row) => (
+                    <tr key={`${row.name}:${row.pid}`}>
+                      <td>
+                        <span className="title">{row.name}</span>
+                      </td>
+                      <td className="muted">{row.cpu} %</td>
+                      <td className="muted">{row.ramMb} МБ</td>
+                      <td className="muted small">{row.cmd}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {areas.length > 0 && (
+              <>
+                <h3>Кто сколько занимает</h3>
+                <table className="grid compact">
+                  <thead>
+                    <tr>
+                      <th>Область</th>
+                      <th>Процессов</th>
+                      <th>RAM</th>
+                      <th>CPU</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {areas.map((row) => (
+                      <tr key={row.area}>
+                        <td className="muted">{row.area}</td>
+                        <td className="muted">{row.procs}</td>
+                        <td className="muted">{row.ramMb} МБ</td>
+                        <td className="muted">{row.cpu} %</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </>
+            )}
+          </div>
+
+          {/* Сарафан: реально ли его стек и агенты работают. */}
+          <div className="card">
+            <h3>Сарафан</h3>
+            {sarafan.length === 0 ? (
+              <p className="muted small">Стек Сарафана не прочитан.</p>
+            ) : (
+              <>
+                <table className="grid compact">
+                  <thead>
+                    <tr>
+                      <th>Юнит</th>
+                      <th>Жив</th>
+                      <th>Процесс</th>
+                      <th>CPU</th>
+                      <th>RAM</th>
+                      <th>Подробность</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sarafan.map((row) => (
+                      <tr key={row.name}>
+                        <td>
+                          <span className="title">{row.name}</span>
+                        </td>
+                        <td>
+                          <span className={`dot ${row.alive ? 'ok' : 'bad'}`} />
+                          {row.alive ? 'да' : 'нет'}
+                        </td>
+                        <td className="muted">{row.pid || '—'}</td>
+                        <td className="muted">{row.cpu} %</td>
+                        <td className="muted">{row.ramMb} МБ</td>
+                        <td className="muted small">{row.detail}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <p className="muted small">
+                  {sarafanLive.length === 0
+                    ? 'Агента Сарафана сейчас нет: его волны и обработки идут в Celery, а собственный агент ждёт свободного места на машине.'
+                    : `Агент Сарафана жив: ${sarafanLive
+                        .map((row) => row.title)
+                        .join(' · ')}`}
+                </p>
+              </>
             )}
           </div>
 

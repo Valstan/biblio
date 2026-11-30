@@ -1321,3 +1321,106 @@ export interface ReviewQueue {
   /** пояснения моста */
   notes?: string[]
 }
+
+/**
+ * Снимок машины (ответ моста `machine.status`).
+ *
+ * Заказ владельца (30.11): «нагрузку на комп бы где-то показывать, кто чем
+ * грузит комп, какие агенты грузят и на сколько… сарафан можно показать
+ * насколько грузит… реально крутятся и работают там у него агенты или так просто
+ * на бумажке написано что есть».
+ *
+ * ⚠️ Всё — только чтение: мост ничего не останавливает и не запускает.
+ */
+
+/** Процесс машины — строка «кто грузит». */
+export interface MachineProcess {
+  /** имя процесса */
+  name: string
+  /** pid */
+  pid: number
+  /** CPU, процентов (мгновенно) */
+  cpu: number
+  /** память, МБ */
+  ram_mb: number
+  /** командная строка (обрезанная) */
+  cmd: string
+}
+
+/** Область (десктоп агента) и её вклад в нагрузку. */
+export interface MachineAreaLoad {
+  /** область (`p-trener`) */
+  area: string
+  /** сколько процессов области */
+  procs: number
+  /** память области, МБ */
+  ram_mb: number
+  /** CPU области, процентов */
+  cpu: number
+}
+
+/** Нагрузка машины целиком. */
+export interface MachineLoad {
+  /** загрузка процессора, процентов */
+  cpu_percent: number
+  /** вся память, МБ */
+  ram_total_mb: number
+  /** свободная память, МБ */
+  ram_free_mb: number
+  /** процессы по убыванию нагрузки */
+  top: MachineProcess[]
+  /** области по убыванию памяти */
+  by_area: MachineAreaLoad[]
+  /**
+   * Сбор прошёл ли.
+   *
+   * ⚠️ `false` — данных нет (сбор не отработал): показывать нули молча нельзя,
+   * это выглядит как «машина не грузится».
+   */
+  known: boolean
+}
+
+/** Юнит стека Сарафана. */
+export interface MachineUnit {
+  /** имя юнита («celery worker») */
+  name: string
+  /** жив ли процесс */
+  alive: boolean
+  /** pid (0 — процесса нет) */
+  pid: number
+  /** CPU, процентов */
+  cpu: number
+  /** память, МБ */
+  ram_mb: number
+  /** подробность: командная строка или «слушает 8000» */
+  detail: string
+}
+
+/** Живой агент машины. */
+export interface MachineAgent {
+  /** область (`p-sarafan`) */
+  area: string
+  /** кто заведует областью («круг флота: trener», «смена Сарафана») */
+  owner: string
+  /** заголовок сессии — что агент делает */
+  title: string
+  /** состояние сессии */
+  status: string
+  /** проект из круга флота? */
+  circle: boolean
+}
+
+/** Снимок машины целиком. */
+export interface MachineSnapshot {
+  /** нагрузка: процессор, память, кто чем грузит */
+  load: MachineLoad
+  /** стек Сарафана: юниты и его агенты */
+  sarafan: {
+    units: MachineUnit[]
+    agents: MachineAgent[]
+  }
+  /** все живые агенты машины — одна правда */
+  agents: MachineAgent[]
+  /** область → проект круга */
+  circle_areas: Record<string, string>
+}

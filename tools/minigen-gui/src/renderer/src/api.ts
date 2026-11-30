@@ -29,6 +29,7 @@ import type {
   JournalLine,
   KarmanChannel,
   LineageInfo,
+  MachineSnapshot,
   ModelCatalog,
   NetworkState,
   ProgramVersion,
@@ -222,6 +223,9 @@ export const api = {
    * закрывает.
    */
   reviewQueue: () => call<ReviewQueue>('review.queue'),
+  // ── «Машина» (нагрузка, стек Сарафана, все живые агенты — 30.11) ────────
+  /** Нагрузка машины, кто чем грузит, стек Сарафана и все живые агенты. */
+  machineStatus: () => call<MachineSnapshot>('machine.status'),
   // ── «Хранилище промтов» (вкладка «Промты», 25.11) ────────────────────────
   promptsList: (project?: string, view?: PromptsView) =>
     call<PromptsSnapshot>('prompts.list', {
