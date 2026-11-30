@@ -5,11 +5,20 @@
 Минимакса запускать не надо; чат можно открыть и закрыть во время работы
 агента — на его работу это никак не влияет, а переписка сохраняется».
 
+Промт КАРМАНА #283 (полоса 1) добавил вторую половину: **режим запуска**
+агента (свой десктоп / вкладка внутри «МиниГена» / вовсе без окна) и
+правило «работает = идёт работа, а не «есть свой десктоп»».
+
 Что здесь и почему:
 
 - **реестр чатов** — файл `%LOCALAPPDATA%\\minigen-gui\\agent-chats.json`:
   кто запущен в «МиниГене», его область (где его вход), его репозиторий
-  (где он работает) и когда запущен;
+  (где он работает), **в каком режиме он запущен** и когда его в последний
+  раз видели;
+- **формат записи — одна на всех**: пишет этот модуль (программа), читает
+  его `minigen_core.agent_run_areas()` (демоны: сторож и лечащий). Поля
+  записи: `key`, `slug`, `title`, `area`, `repo`, `mode`, `session_id`,
+  `pid`, `started_at`, `seen_at`;
 - **один агент — одна сессия**: у агента один ключ чата (`agent:<слаг>`) ⇒
   одна переписка и одна сессия. Параллельная работа — **ещё один агент**
   (заказ владельца: «нельзя в одном агенте несколько сессий открывать»);
@@ -35,6 +44,38 @@ LOCAL = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui"
 CHATS_FILE = LOCAL / "agent-chats.json"
 #: Префикс ключа чата агента.
 PREFIX = "agent:"
+
+# ────────────────────────────────────────────── режимы запуска агента (#283)
+#
+#: Свой десктоп MiniMax Code (как у внешних областей).
+MODE_DESKTOP = "desktop"
+#: Сессия-вкладка внутри окна «МиниГена» — без десктопа Минимакса.
+MODE_TAB = "tab"
+#: Вовсе без окна: `mcode exec` из командной строки.
+MODE_HEADLESS = "headless"
+#: Все режимы — ровно три (заказ владельца 30.11).
+MODES = (MODE_DESKTOP, MODE_TAB, MODE_HEADLESS)
+#: Режим по умолчанию, если область не объявила свой.
+DEFAULT_MODE = MODE_DESKTOP
+#: Человеческие имена режимов — **одни и те же** в окне, в журнале и в отчёте.
+MODE_TITLES = {
+    MODE_DESKTOP: "свой десктоп",
+    MODE_TAB: "вкладка в «МиниГене»",
+    MODE_HEADLESS: "без окна",
+}
+
+
+def normalize_mode(mode: Any) -> str:
+    """Имя режима по-канону (пустое и «auto» ⇒ режим по умолчанию)."""
+    text = str(mode or "").strip().lower()
+    if text in ("", "auto", "default"):
+        return DEFAULT_MODE
+    return text if text in MODES else DEFAULT_MODE
+
+
+def mode_title(mode: Any) -> str:
+    """Человеческое имя режима."""
+    return MODE_TITLES.get(normalize_mode(mode), MODE_TITLES[DEFAULT_MODE])
 
 
 def key_of(slug: str) -> str:
@@ -101,7 +142,8 @@ def get(key: str) -> dict[str, Any] | None:
     return None
 
 
-def add(slug: str, title: str = "", area: str = "", repo: str = "") -> dict[str, Any]:
+def add(slug: str, title: str = "", area: str = "", repo: str = "",
+        mode: str = "") -> dict[str, Any]:
     """Завести (или обновить) чат агента.
 
     ⚠️ **Один агент — одна сессия**: повторный запуск того же агента не
@@ -121,6 +163,11 @@ def add(slug: str, title: str = "", area: str = "", repo: str = "") -> dict[str,
         entry["area"] = str(area)
     if repo:
         entry["repo"] = str(repo)
+    if mode:
+        entry["mode"] = normalize_mode(mode)
+    elif not entry.get("mode"):
+        # записи, сделанные до переключателя (#283), — это вкладки в «МиниГене»
+        entry["mode"] = MODE_TAB
     entry["seen_at"] = int(time.time() * 1000)
     save(items)
     return entry
@@ -133,3 +180,61 @@ def remove(key: str) -> bool:
     if len(rest) == len(items):
         return False
     return save(rest)
+
+
+def mode_of(item: dict[str, Any] | None) -> str:
+    """Режим записи реестра.
+
+    ⚠️ Записи, сделанные **до** переключателя (#283), режима не имели — это
+    вкладки в «МиниГене» ⇒ пустое значение читается как «вкладка».
+    """
+    if not isinstance(item, dict):
+        return MODE_TAB
+    raw = str(item.get("mode") or "").strip().lower()
+    if not raw:
+        return MODE_TAB
+    return raw if raw in MODES else MODE_TAB
+
+
+def set_runtime(slug: str, session_id: str = "", pid: int = 0) -> dict[str, Any]:
+    """Записать рантайм запуска: сессию (если есть) и процесс.
+
+    ⚠️ Сессия нужна, чтобы **остановленный и открытый заново** агент
+    продолжил с того же места: у него та же нитка, а не новая.
+    """
+    key = key_of(slug)
+    items = load()
+    entry = next((item for item in items
+                  if str(item.get("key") or "") == key), None)
+    if entry is None:
+        return {}
+    if session_id:
+        entry["session_id"] = str(session_id)
+    if pid:
+        entry["pid"] = int(pid)
+    entry["seen_at"] = int(time.time() * 1000)
+    save(items)
+    return entry
+
+
+def touch(min_gap_ms: int = 30_000) -> bool:
+    """Обновить «свежесть» записей — пульс программы.
+
+    ⚠️ Пока программа жива, запись считается **работающей**: демоны видят
+    агента без своего десктопа и лечат его вход. Без пульса запись протухает
+    и область выпадает из-под лечащего (живой случай 29.11: токен протух ⇒
+    «вендор ответил 401»).
+    """
+    items = load()
+    if not items:
+        return False
+    now = int(time.time() * 1000)
+    changed = False
+    for item in items:
+        seen = int(item.get("seen_at") or 0)
+        if now - seen >= min_gap_ms:
+            item["seen_at"] = now
+            changed = True
+    if not changed:
+        return False
+    return save(items)

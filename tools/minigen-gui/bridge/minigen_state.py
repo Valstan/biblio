@@ -99,6 +99,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "promptAutoDispatch": False,
     # совет специалистов: обсуждать ли новое задание перед работой
     "councilEnabled": True,
+    # ⚠️ Режим запуска агента **по умолчанию** (промт КАРМАНА #283): "desktop"
+    # (свой десктоп) / "tab" (вкладка внутри «МиниГена») / "headless" (вовсе
+    # без окна). Это **машинная настройка**: на другой машине у владельца
+    # должны быть свои локальные области и свой режим по умолчанию (канон
+    # владельца 27.11) ⇒ в публичный репозиторий она не едет.
+    "agentLaunchMode": "desktop",
     # сколько ролей совета реально отвечают на задачу (совет дорог)
     "councilMaxRoles": 3,
     # сколько раундов задачи может занять совет специалистов (дефолт — из
@@ -828,6 +834,25 @@ def _journal_area_slug(text: str, by_title: dict[str, str],
     return ""
 
 
+def launch_mode_of(area: dict[str, Any], mods: dict[str, Any] | None = None) -> str:
+    """Действующий режим запуска агента области (промт КАРМАНА #283).
+
+    ⚠️ Режим области важнее общего: если область объявила свой — он и
+    действует; иначе берётся режим по умолчанию (машинная настройка).
+    """
+    import minigen_launch as launch_mod
+    own = str((area or {}).get("launch") or "").strip().lower()
+    if own and own in launch_mod.MODES:
+        return own
+    return launch_mod.default_mode()
+
+
+def launch_title_of(area: dict[str, Any], mods: dict[str, Any] | None = None) -> str:
+    """Человеческое имя режима запуска области."""
+    import minigen_launch as launch_mod
+    return launch_mod.mode_title(launch_mode_of(area, mods))
+
+
 def areas_state(mods: dict[str, Any], include_sessions: bool = True,
                 only_running: bool = False) -> list[dict[str, Any]]:
     """Список областей с их живым состоянием."""
@@ -864,6 +889,12 @@ def areas_state(mods: dict[str, Any], include_sessions: bool = True,
             # водитель сессий проекта (промт КАРМАНА #174)
             "driver": str(area.get("driver") or ""),
             "driverNow": driver_of_area(mods, area),
+            # ⚠️ Режим запуска агента (промт КАРМАНА #283): "" ⇒ режим по
+            # умолчанию (настройка машины). Разрешённый режим отдаём вместе
+            # с названием, чтобы окно не знало словарь режимов само.
+            "launch": str(area.get("launch") or ""),
+            "launchEffective": launch_mode_of(area, mods),
+            "launchTitle": launch_title_of(area, mods),
         }
         if include_sessions and is_running and area["dir"].is_dir():
             item["sessions"] = session_verdicts(mods, area)

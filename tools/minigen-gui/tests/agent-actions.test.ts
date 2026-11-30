@@ -138,7 +138,23 @@ describe('кнопки строки агента', () => {
 })
 
 describe('кнопки агента, запущенного внутри «МиниГена»', () => {
-  it('открыть чат, закрыть чат, остановить — в этом порядке', () => {
-    expect(keys(chatActions())).toEqual(['open-chat', 'close-chat', 'stop-agent'])
+  it('круговорот сессий в одном окне: открыть, закрыть, перезапустить, остановить, архивировать', () => {
+    // ⚠️ Промт КАРМАНА #283: владельцу нужен **перезапуск** (агент, остановленный
+    // и открытый заново, продолжает с того же места) и **архивация** сессии.
+    // Старые три кнопки остались, порядок прежний.
+    expect(keys(chatActions())).toEqual([
+      'open-chat',
+      'close-chat',
+      'restart-agent',
+      'stop-agent',
+      'archive-agent'
+    ])
+  })
+
+  it('перезапуск и архивация объясняют, что переписка не теряется', () => {
+    const restart = chatActions().find((action) => action.key === 'restart-agent')
+    const archive = chatActions().find((action) => action.key === 'archive-agent')
+    expect(restart?.hint).toContain('с того же места')
+    expect(archive?.hint).toContain('переписка')
   })
 })
