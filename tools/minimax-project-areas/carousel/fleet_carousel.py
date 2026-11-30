@@ -51,6 +51,8 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 FLEET_HOME = Path(os.environ.get("FLEET_HOME", r"C:\Users\valstan\bin\fleet"))
+#: Каталог рантайма — там состояние воркера каждого проекта (его файл).
+LOCAL = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\valstan\AppData\Local")) / "mcode-web"
 STATE_FILE = FLEET_HOME / "fleet-state.json"
 LOG_FILE = FLEET_HOME / "fleet-carousel.log"
 PROJECTS_DIR = FLEET_HOME / "projects"
@@ -184,8 +186,8 @@ def fill_maintenance(registry: dict, basket: dict, st: dict, now: float) -> int:
     """
     published = 0
     for section in registry_mod.sections(registry):
-        if registry_mod.pending(basket, section):
-            continue                      # у проекта есть живые заявки
+        if pending_work(basket, section):
+            continue                      # у проекта есть незакрытая работа
         rec = (st.get("maintenance") or {}).get(section) or {}
         last = float(rec.get("published_at") or 0)
         if last and (now - last) < MAINTENANCE_COOLDOWN_SEC:
@@ -208,6 +210,40 @@ def fill_maintenance(registry: dict, basket: dict, st: dict, now: float) -> int:
 
 
 # ────────────────────────────────────────────────────────── воркеры
+
+def worker_state(section: str) -> dict:
+    """Состояние воркера проекта (его файл состояния)."""
+    path = LOCAL / ("fleet-carousel-%s-state.json" % section)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def worker_done(section: str, state: dict = None) -> set:
+    """Промты, которые воркер этого проекта уже сделал."""
+    st = worker_state(section) if state is None else state
+    done = set()
+    for lane in (st.get("lanes") or {}).values():
+        if isinstance(lane, dict):
+            done |= set(int(x) for x in (lane.get("done") or []))
+    done |= set(int(x) for x in (st.get("done_all") or []))
+    return done
+
+
+def pending_work(basket: dict, section: str, done: set = None) -> list:
+    """Живые промты раздела, которых ещё не сделал воркер этого проекта.
+
+    ⚠️ Архивировать промт нельзя: токена раздела нет (канал архива — только
+    у трёх проектов), поэтому сделанный промт остаётся в корзине владельца
+    видимым. Брать его второй раз нельзя — иначе одно и то же задание
+    выполнялось бы по кругу. «Работа» — это то, что ещё не закрыто.
+    """
+    done = worker_done(section) if done is None else set(int(x) for x in done)
+    return [p for p in registry_mod.pending(basket, section)
+            if int(p.get("id") or 0) not in done]
+
 
 def busy_sections(registry: dict, st: dict, live: dict) -> set:
     """Разделы, у которых агент уже есть: воркер жив ИЛИ в области есть сессия."""
@@ -275,8 +311,15 @@ def run_once(registry: dict, st: dict) -> dict:
 
     fill_maintenance(registry, basket, st, now)
 
+    # План — по НЕЗАКРЫТОЙ работе: сделанный промт в корзине остаётся (архива
+    # нет — токена раздела нет), но повторно его брать нельзя.
+    work = {}
+    for section in registry_mod.sections(registry):
+        items = pending_work(basket, section)
+        if items:
+            work[section] = {"prompts": items}
     busy = busy_sections(registry, st, live)
-    plan = registry_mod.plan(registry, basket, busy, live_total, cap)
+    plan = registry_mod.plan(registry, work, busy, live_total, cap)
     started = []
     for section in plan:
         if start_worker(registry, section, st):
@@ -301,10 +344,18 @@ def status(registry: dict, st: dict) -> None:
     print("=" * 78)
     print("Живых сессий на машине: %d · потолок %d · свободно мест: %d"
           % (live_total, cap, max(0, cap - live_total)))
+    print("Управляющий флотом: %s"
+          % ("работает" if supervisor_alive() else "НЕ РАБОТАЕТ — подними смотрителя"))
+    workers = [(sec, rec) for sec, rec in (st.get("workers") or {}).items()
+               if pid_alive(int(rec.get("pid") or 0))]
+    print("Воркеров в работе: %d%s"
+          % (len(workers),
+             (" (" + ", ".join("%s pid %s" % (sec, rec.get("pid"))
+                               for sec, rec in workers) + ")") if workers else ""))
     print("-" * 78)
     for section in registry_mod.circle_order(registry, basket):
         proj = registry_mod.project(registry, section)
-        items = registry_mod.pending(basket, section)
+        items = pending_work(basket, section)
         ids = [int(p.get("id") or 0) for p in items]
         state = "РАБОТАЕТ" if section in busy else ("ждёт" if ids else "—")
         print("  %-18s %-9s промты: %-14s область %-11s %s"

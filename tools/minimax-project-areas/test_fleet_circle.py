@@ -26,6 +26,7 @@ def load(name, path):
 
 reg = load("fleet_registry", CAROUSEL / "fleet_registry.py")
 slots = load("fleet_slots", CAROUSEL / "fleet_slots.py")
+fc = load("fleet_carousel", CAROUSEL / "fleet_carousel.py")
 
 REGISTRY = {
     "cap": 6,
@@ -110,6 +111,14 @@ case("обслуживание: у кого есть заявки — тому �
 case("обслуживание: занятый проект пропускаем",
      reg.maintenance_targets(REGISTRY, empty, {"trener"}, live_total=0, cap=6),
      ["GONBA", "vMalmyzhe", "memory"])
+
+# ── незакрытая работа: сделанный промт без архива работой не считается
+#    (архивировать нельзя — токена раздела нет, промт остаётся в корзине)
+b_work = basket(trener=[(205, "2026-11-28T14:42:05Z")])
+case("работа: несделанный промт — это работа",
+     [int(p["id"]) for p in fc.pending_work(b_work, "trener", done=set())], [205])
+case("работа: сделанный промт в корзине работой не считается",
+     [int(p["id"]) for p in fc.pending_work(b_work, "trener", done={205})], [])
 
 # ── §16.3: счёт мест — живые сессии + заявки, чья сессия ещё не появилась
 live = {"brain2": [1], "matricarmz": [1, 1]}          # 3 живые сессии
