@@ -69,6 +69,7 @@
 | Разовая помощь | `tools/minimax-project-areas/safe_heal.py` | лечение области по команде |
 | Ночные карусели | `tools/minimax-project-areas/carousel/` | ночные проходы по сессиям проектов |
 | Раскатка | `tools/minimax-project-areas/minigen_rollout.py` | доставка программы на боевую машину (**только по слову владельца**) |
+| Замер памяти | `tools/minimax-project-areas/minigen_memprobe.py` | сколько мегабайт стоит агент в каждом режиме запуска и сколько агентов держится одновременно (промт #283) |
 
 ### Слой 2 — мост (Python, `tools/minigen-gui/bridge/`)
 
@@ -80,6 +81,8 @@
 | Хранилище | `tools/minigen-gui/bridge/minigen_db.py` | локальная база «МиниГена»: универсальный контейнер записей, выгрузка/импорт |
 | Агент | `tools/minigen-gui/bridge/minigen_agent.py` | клиент модели (Anthropic-протокол), агент-цикл, подтверждения |
 | Реестр агентов | `tools/minigen-gui/bridge/minigen_agents.py` | агенты проекта: репозиторий, область, заявки |
+| Реестр запусков | `tools/minigen-gui/bridge/minigen_agent_chats.py` | кто запущен внутри «МиниГена»: область, репозиторий, **режим запуска**, пульс программы (промт #283) |
+| Переключатель запуска | `tools/minigen-gui/bridge/minigen_launch.py` | режимы запуска агента (свой десктоп / вкладка в «МиниГене» / без окна), порядок смены режима, замер и правило «работает = идёт работа» (промт #283) |
 | **Совет в программе** | `tools/minigen-gui/bridge/minigen_council.py` | совет специалистов: секретарь → специалисты → судья → исполнители |
 | Роли совета | `tools/minigen-gui/bridge/council/registry.json` | реестр ролей программы + брифы в `tools/minigen-gui/bridge/council/roles/` |
 | Инструменты | `tools/minigen-gui/bridge/minigen_tools.py` | каталог инструментов встроенной нейросети |
@@ -116,6 +119,7 @@
 | Оболочка | `tools/minigen-gui/src/renderer/src/App.tsx` | вкладки, опрос состояния, обработка ошибок |
 | Вкладки | `tools/minigen-gui/src/renderer/src/tabs/` | Области · Статистика · Сеть · Чат · Журнал · Гены · Агенты · Промты · Обновление · Настройки |
 | Ряд действий агента | `tools/minigen-gui/src/renderer/src/tabs/ActionRow.tsx`, `tools/minigen-gui/src/renderer/src/tabs/agent-actions.ts` | кнопки управления агентом — **в одну строку**; не помещаются ⇒ значки, подпись **над** кнопкой при наведении |
+| Переключатель запуска | `tools/minigen-gui/src/renderer/src/tabs/launch-view.ts` | логика режима запуска агента: три режима, режим области важнее общего, подтверждение смены (промт #283) |
 | Контракт | `tools/minigen-gui/src/shared/types.ts` | общий контракт данных окна и моста |
 
 ### Слой 4 — встроенная нейросеть

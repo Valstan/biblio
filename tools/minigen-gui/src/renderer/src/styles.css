@@ -463,6 +463,28 @@ table.grid td.act-cell {
   max-width: 360px;
 }
 
+/* ⚠️ Переключатель режима запуска агента (промт КАРМАНА #283): он в ячейке
+   агента, а не отдельной колонкой — строка и так узкая (заказ 29.11). */
+.launch-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted, #8b93a1);
+  white-space: nowrap;
+}
+
+.launch-select {
+  max-width: 190px;
+  font-size: 11px;
+  padding: 1px 2px;
+  background: var(--bg-input, #1d2128);
+  color: inherit;
+  border: 1px solid var(--border, #2c313a);
+  border-radius: 4px;
+}
+
 /* Предупреждение в строке — заметно, но не ломает компактность. */
 .warn-line {
   color: var(--warn);

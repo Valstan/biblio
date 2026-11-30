@@ -155,7 +155,34 @@ export const api = {
             repo?: string; why?: string }>('agents.chat.open', { slug }),
   /** Остановить агента внутри «МиниГена» (переписка остаётся). */
   agentsChatStop: (slug: string) =>
-    call<{ ok?: boolean; removed?: boolean; error?: string }>('agents.chat.stop', { slug }),
+    call<{ ok?: boolean; removed?: boolean; error?: string; mode?: string }>('agents.chat.stop', { slug }),
+  // ── режим запуска агента (промт КАРМАНА #283) ────────────────────────────
+  /** Режимы запуска: список, режим по умолчанию, режим области. */
+  agentsLaunchModes: (slug: string) =>
+    call<{ modes: { value: string; title: string }[]; default: string;
+            default_title: string; area: string; area_title: string;
+            effective: string }>('agents.launch.modes', { slug }),
+  /** Записать режим запуска области (машинный конфиг областей). */
+  agentsLaunchSetMode: (slug: string, mode: string) =>
+    call<{ ok?: boolean; error?: string; launch?: string; title?: string }>(
+      'agents.launch.set_mode', { slug, mode }),
+  /** Записать режим запуска по умолчанию (машинная настройка). */
+  agentsLaunchSetDefault: (mode: string) =>
+    call<{ ok?: boolean; error?: string; mode?: string; title?: string }>(
+      'agents.launch.set_default', { mode }),
+  /** Перевести агента в другой режим и запустить в нём. */
+  agentsLaunchApply: (slug: string, mode: string, text?: string) =>
+    call<{ ok?: boolean; error?: string; mode?: string; title?: string;
+            previous?: string; previous_title?: string; key?: string }>(
+      'agents.launch.apply', { slug, mode, text: text ?? '' }),
+  /** Перезапустить сессию агента — работа продолжится с того же места. */
+  agentsChatRestart: (slug: string) =>
+    call<{ ok?: boolean; error?: string; key?: string; slug?: string;
+            mode?: string; messages?: number }>('agents.chat.restart', { slug }),
+  /** Архивировать сессию рантайма агента (переписка остаётся). */
+  agentsChatArchive: (slug: string, sessionId?: string) =>
+    call<{ ok?: boolean; error?: string; slug?: string; session_id?: string;
+            why?: string }>('agents.chat.archive', { slug, session_id: sessionId ?? '' }),
   agentsApply: async (slug: string) => {
     const result = await call<{ ok: boolean; error?: string; area?: string; skills_installed?: string[] }>(
       'agents.apply',

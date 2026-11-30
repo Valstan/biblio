@@ -61,6 +61,7 @@ import minigen_lineage as lineage      # noqa: E402
 import minigen_provider as provider_mod  # noqa: E402
 import minigen_agents as agents_mod    # noqa: E402
 import minigen_agent_chats as agent_chats  # noqa: E402 — агенты, запущенные внутри «МиниГена»
+import minigen_launch as launch_mod       # noqa: E402 — режим запуска агента (#283)
 import minigen_ingest as ingest        # noqa: E402
 import minigen_karman as karman_mod    # noqa: E402
 import minigen_prompts as prompts_mod  # noqa: E402
@@ -550,6 +551,14 @@ class Bridge:
             "agents.chats": self.cmd_agents_chats,
             "agents.chat.open": self.cmd_agents_chat_open,
             "agents.chat.stop": self.cmd_agents_chat_stop,
+            # ⚠️ Промт КАРМАНА #283: режим запуска агента (свой десктоп /
+            # вкладка в «МиниГене» / вовсе без окна) и круговорот сессий.
+            "agents.launch.modes": self.cmd_agents_launch_modes,
+            "agents.launch.set_mode": self.cmd_agents_launch_set_mode,
+            "agents.launch.set_default": self.cmd_agents_launch_set_default,
+            "agents.launch.apply": self.cmd_agents_launch_apply,
+            "agents.chat.restart": self.cmd_agents_chat_restart,
+            "agents.chat.archive": self.cmd_agents_chat_archive,
             "agents.create": self.cmd_agents_create,
             "agents.apply": self.cmd_agents_apply,
             "agents.registry_restore": self.cmd_agents_registry_restore,
@@ -2110,17 +2119,32 @@ class Bridge:
         """
         chats = getattr(self, "chats", None) or {}
         out: list[dict[str, Any]] = []
+        # ⚠️ Промт КАРМАНА #283: пульс программы. Пока программа жива, запись
+        # реестра считается **работающей** — демоны (сторож и лечащий) видят
+        # агента без своего десктопа и обновляют его вход. Без пульса область
+        # выпадает из-под лечащего ⇒ токен протухает ⇒ «вендор ответил 401».
+        try:
+            agent_chats.touch()
+        except Exception:  # noqa: BLE001 — пульс не главное
+            pass
         for item in agent_chats.load():
             key = str(item.get("key") or "")
             chat = chats.get(key)
             pending = chat["agent"].pending_view() if chat else None
             slug = str(item.get("slug") or agent_chats.slug_of(key))
+            mode = agent_chats.mode_of(item)
             out.append({
                 "key": key,
                 "slug": slug,
                 "title": str(item.get("title") or slug),
                 "area": str(item.get("area") or ""),
                 "repo": str(item.get("repo") or ""),
+                # ⚠️ Режим запуска агента (#283): свой десктоп / вкладка в
+                # «МиниГене» / вовсе без окна.
+                "mode": mode,
+                "mode_title": agent_chats.mode_title(mode),
+                "session_id": str(item.get("session_id") or ""),
+                "pid": int(item.get("pid") or 0),
                 "started_at": int(item.get("started_at") or 0),
                 "pending": state.jsonable(pending) if pending else None,
                 "messages": len(chat_store.load(key)),
@@ -2155,24 +2179,168 @@ class Bridge:
         if repo_slug:
             repo = str(agents_mod.work_repo_path(repo_slug))
         entry = agent_chats.add(slug, title=str(manifest.get("title") or slug),
-                                area=area, repo=repo)
+                                area=area, repo=repo, mode=agent_chats.MODE_TAB)
         chat = self._chat_state(entry["key"])
         return {"ok": True, "key": entry["key"], "slug": slug,
                 "title": entry.get("title") or slug,
                 "area": str(chat.get("area") or area),
                 "repo": repo,
+                "mode": agent_chats.MODE_TAB,
+                "mode_title": agent_chats.mode_title(agent_chats.MODE_TAB),
                 "why": "агент запущен внутри «МиниГена»: чат с ним — в своей "
                        "вкладке, десктоп Минимакса не нужен"}
 
     def cmd_agents_chat_stop(self, args: dict[str, Any]) -> dict[str, Any]:
-        """Остановить агента внутри «МиниГена» (переписка остаётся на диске)."""
+        """Остановить агента (переписка остаётся на диске).
+
+        ⚠️ Промт КАРМАНА #283: остановка **по режиму** — вкладка закрывается,
+        процесс без окна убивается, десктоп останавливается скриптом. Иначе
+        прежний десктоп остался бы жить в фоне и есть память.
+        """
         key = str(args.get("key") or "") or agent_chats.key_of(
             str(args.get("slug") or ""))
         if not key:
             return {"error": "нужен ключ чата"}
+        entry = agent_chats.get(key) or {}
+        mode = agent_chats.mode_of(entry)
+        slug = str(entry.get("slug") or agent_chats.slug_of(key))
         self.chats.pop(key, None)
+        if mode == agent_chats.MODE_HEADLESS:
+            stopped = launch_mod.stop_headless(self.core, self.mods, slug)
+            return {"ok": True, "removed": True, "key": key, "mode": mode,
+                    "stopped": stopped}
+        if mode == agent_chats.MODE_DESKTOP:
+            stopped = launch_mod.stop_desktop(self.core, self.mods, slug)
+            agent_chats.remove(key)
+            return {"ok": True, "removed": True, "key": key, "mode": mode,
+                    "stopped": stopped}
         removed = agent_chats.remove(key)
-        return {"ok": True, "removed": bool(removed), "key": key}
+        return {"ok": True, "removed": bool(removed), "key": key, "mode": mode}
+
+    # ──────────────────────────────────────── режим запуска агента (#283)
+    #
+    # ⚠️ Переключатель — **на область и общий режим по умолчанию**. Оба
+    # живут на машине (конфиг областей и настройки программы), в публичный
+    # репозиторий едет только код и правила (канон владельца 27.11).
+
+    def cmd_agents_launch_modes(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Режимы запуска: список, режим по умолчанию, режим области."""
+        slug = str(args.get("slug") or "").strip()
+        return launch_mod.modes_view(slug)
+
+    def cmd_agents_launch_set_mode(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Записать режим запуска **области** (в машинный конфиг областей)."""
+        slug = str(args.get("slug") or "").strip()
+        mode = str(args.get("mode") or "").strip().lower()
+        if not slug:
+            return {"error": "нужна область"}
+        if mode and mode not in agent_chats.MODES:
+            return {"error": "неизвестный режим: %s" % mode}
+        result = launch_mod.set_area_mode(slug, mode)
+        if result.get("error"):
+            return result
+        try:
+            self.core.log("Панель «МиниГен»: %s — режим запуска: %s"
+                          % (slug, agent_chats.mode_title(mode)
+                             if mode else "по умолчанию"))
+        except Exception:  # noqa: BLE001 — журнал не главное
+            pass
+        return result
+
+    def cmd_agents_launch_set_default(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Записать режим запуска **по умолчанию** (машинная настройка)."""
+        mode = str(args.get("mode") or "").strip().lower()
+        if mode and mode not in agent_chats.MODES:
+            return {"error": "неизвестный режим: %s" % mode}
+        return launch_mod.set_default_mode(mode)
+
+    def cmd_agents_launch_apply(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Перевести агента в другой режим и **запустить** в нём.
+
+        ⚠️ Порядок один и тот же (промт КАРМАНА #283): остановить прежнее →
+        поднять новое → переписка и ожидание остаются. Поэтому прежний
+        десктоп останавливается, а лишних процессов не остаётся.
+        """
+        slug = str(args.get("slug") or "").strip().lower()
+        mode = str(args.get("mode") or "").strip().lower()
+        if not slug:
+            return {"error": "нужен слаг агента"}
+        if mode not in agent_chats.MODES:
+            return {"error": "неизвестный режим: %s" % mode}
+        title = str(args.get("title") or "")
+        repo = str(args.get("repo") or "")
+        area = str(args.get("area") or "")
+        text = str(args.get("text") or "")
+        if not title or not repo or not area:
+            for item in agents_mod.list_agents():
+                if str(item.get("slug") or "") == slug:
+                    title = title or str(item.get("title") or slug)
+                    repo_slug = str(item.get("repo") or "")
+                    if repo_slug:
+                        repo = repo or str(agents_mod.work_repo_path(repo_slug))
+                    area = area or (agents_mod.area_slug(item) or slug)
+                    break
+        result = launch_mod.apply_mode(self.core, self.mods, slug, mode,
+                                       text=text, title=title, repo=repo,
+                                       area=area)
+        if result.get("ok") and mode == agent_chats.MODE_TAB:
+            key = agent_chats.key_of(slug)
+            self._chat_state(key)
+            result["key"] = key
+        return result
+
+    # ───────────────────────────────────── круговорот сессий в одном окне
+    def cmd_agents_chat_restart(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Перезапустить сессию агента — **с того же места**.
+
+        ⚠️ Переписка (`chat-history-agent-<слаг>.json`) и ожидающее
+        подтверждение (`chat-pending-agent-<слаг>.json`) **не теряются**: агент,
+        остановленный и открытый заново, продолжает с того же места.
+        """
+        slug = str(args.get("slug") or "").strip().lower()
+        key = str(args.get("key") or "") or agent_chats.key_of(slug)
+        if not key:
+            return {"error": "нужен ключ чата"}
+        entry = agent_chats.get(key) or {}
+        mode = agent_chats.mode_of(entry)
+        if not entry:
+            entry = {"slug": slug or agent_chats.slug_of(key)}
+        slug = str(entry.get("slug") or agent_chats.slug_of(key))
+        # 1) останавливаем прежнее (по режиму), 2) поднимаем заново.
+        stopped = self.cmd_agents_chat_stop({"key": key, "slug": slug})
+        started: dict[str, Any] = {}
+        if mode == agent_chats.MODE_TAB:
+            started = self.cmd_agents_chat_open({"slug": slug})
+        elif mode == agent_chats.MODE_HEADLESS:
+            started = launch_mod.start_headless(self.core, self.mods, slug,
+                                                 text=str(args.get("text") or ""))
+        elif mode == agent_chats.MODE_DESKTOP:
+            started = launch_mod.start_desktop(self.core, self.mods, slug)
+        return {"ok": bool(started.get("ok", True)), "key": key, "slug": slug,
+                "mode": mode, "stopped": stopped, "started": started,
+                "messages": len(chat_store.load(key))}
+
+    def cmd_agents_chat_archive(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Архивировать сессию агента (сворачивает контекст, запись остаётся).
+
+        ⚠️ Архивирует **сессию рантайма** области, а не переписку: переписка
+        и ожидающее подтверждение остаются на диске — их терять нельзя.
+        """
+        slug = str(args.get("slug") or "").strip().lower()
+        key = str(args.get("key") or "") or agent_chats.key_of(slug)
+        entry = agent_chats.get(key) or {}
+        slug = str(entry.get("slug") or agent_chats.slug_of(key))
+        session_id = str(args.get("session_id") or entry.get("session_id") or "")
+        if not session_id:
+            return {"error": "у сессии нет id — нечего архивировать"}
+        watcher = self.mods.get("sessionwatch")
+        if watcher is None:
+            return {"error": "нет сторожа сессий — нечем архивировать"}
+        area_dir = launch_mod.area_dir(self.core, slug)
+        result = watcher.archive_session(area_dir, session_id)
+        return {"ok": bool(result.get("ok")), "slug": slug,
+                "session_id": session_id, "why": result.get("why") or "",
+                "detail": state.jsonable(result)}
 
     def cmd_agents_create(self, args: dict[str, Any]) -> dict[str, Any]:
         """Создать агента: репозиторий, конституция, скиллы, область.

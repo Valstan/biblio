@@ -295,24 +295,97 @@ def write_state(path: Path, data: dict) -> None:
 #: не попадала в «запущенные» ⇒ лечащий её не смотрел ⇒ токен протух (8 ч) ⇒
 #: чат отдавал «вендор ответил 401: invalid access token». Агент внутри
 #: «МиниГена» — тоже работающая область, её вход нужен каждый день.
+#:
+#: ⚠️ Промт КАРМАНА #283: реестр стал **общим** — в нём ещё и **режим
+#: запуска** (свой десктоп / вкладка внутри «МиниГена» / вовсе без окна) и
+#: пульс программы (`seen_at`). Формат записи пишет программа
+#: (`minigen_agent_chats.py`), читаем мы — **одна правда на всех**.
 AGENT_CHATS_FILE = (Path(os.environ.get("LOCALAPPDATA", "")) / "minigen-gui"
                     / "agent-chats.json")
 
+#: Сколько секунд запись реестра считается живой, если её не обновляют
+#: (программа обновляет пульс каждые несколько секунд).
+AGENT_RUN_TTL_S = 180
 
-def agent_chat_areas() -> set:
-    """Области агентов, запущенных внутри «МиниГена» (пусто — никого нет).
 
-    ⚠️ Читаем **тот же** файл, что и программа (одна правда ✓): реестр чатов
-    ведёт мост, а лечащий (ядро) берёт из него список областей под присмотр.
+def pid_alive(pid: int) -> bool:
+    """Жив ли процесс (без PowerShell — иначе окна мигали бы, урок 23.11).
+
+    ⚠️ `os.kill(pid, 0)` на Windows не работает, а `tasklist` порождает
+    процесс. Поэтому — прямой вызов ядра через ctypes.
     """
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle,
+                                                             ctypes.byref(code)):
+                return False
+            return code.value == 259        # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 — не Windows или нет прав: «не знаю»
+        return False
+
+
+def agent_runs() -> list:
+    """Записи реестра запусков агентов (пусто — никого нет)."""
     try:
         data = json.loads(AGENT_CHATS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
-        return set()
+        return []
     items = data.get("chats") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)]
+
+
+def agent_run_live(item: dict, now: float = 0.0) -> bool:
+    """Живой ли запуск агента (правило одно — здесь).
+
+    ⚠️ **«Работает» = «идёт работа», а не «есть свой десктоп»** (промт
+    КАРМАНА #283):
+
+    - **вкладка в «МиниГене»** — агент живёт в памяти программы, поэтому
+      запись жива, пока программа обновляет пульс (`seen_at`);
+    - **без окна** (`mcode exec`) — процесс живёт сам по себе ⇒ запись жива,
+      пока жив **процесс** (`pid`), даже если программа закрыта;
+    - **свой десктоп** — его видит перечисление процессов (`running_areas`),
+      поэтому в этот список он не входит: иначе одна и та же область
+      считалась бы дважды, а умерший десктоп — вечно.
+    """
+    mode = str(item.get("mode") or "tab").strip().lower()
+    if mode == "desktop":
+        return False
+    now = now or time.time()
+    seen = float(item.get("seen_at") or 0) / 1000.0
+    if seen and (now - seen) <= AGENT_RUN_TTL_S:
+        return True
+    if mode == "headless" and pid_alive(item.get("pid") or 0):
+        return True
+    return False
+
+
+def agent_run_areas() -> set:
+    """Области агентов, которые **реально работают** (без своего десктопа).
+
+    ⚠️ Живой случай 29.11: у агента «Идеи» не было своего десктопа ⇒ его
+    область не считалась «запущенной» ⇒ лечащий её не смотрел ⇒ токен
+    протух за 8 часов ⇒ чат отдавал «вендор ответил 401: invalid access
+    token».
+    """
     out: set = set()
-    for item in (items or []):
-        if not isinstance(item, dict):
+    for item in agent_runs():
+        if not agent_run_live(item):
             continue
         area = str(item.get("area") or "").strip()
         if area:
@@ -478,6 +551,10 @@ def areas() -> list:
             "autoheal": AUTOHEAL_ALWAYS,
             # водитель сессий проекта (промт КАРМАНА #174): "" ⇒ по правилу
             "driver": str(p.get("driver") or "").strip().lower(),
+            # ⚠️ Режим запуска агента (промт КАРМАНА #283): "" ⇒ режим по
+            # умолчанию (настройка машины). Поле — **машинное**: конфиг областей
+            # живёт только на этой машине (канон владельца 27.11).
+            "launch": str(p.get("launch") or "").strip().lower(),
             "dir": AREAS_ROOT / ("p-" + slug),
         })
     return out
@@ -663,10 +740,18 @@ RUNNING_TTL = 20.0          # сек: столько живёт ответ «к�
 
 
 def running_areas() -> set:
-    """Какие области сейчас запущены (живой список из minimax-switch.py).
+    """Какие области сейчас **работают** (живой список).
 
-    Механика одна — `minimax-switch.py`; дублировать её нельзя (17.11:
-    две реализации разъехались и лечащий «чинил» несуществующие области).
+    Механика одна — `minimax-switch.py` **плюс** реестр запусков агентов;
+    дублировать её нельзя (17.11: две реализации разъехались и лечащий
+    «чинил» несуществующие области).
+
+    ⚠️ Промт КАРМАНА #283: «работает» — это **«идёт работа»**, а не «есть
+    свой десктоп». Агент, работающий **вкладкой внутри «МиниГена»** или
+    **вовсе без окна**, — тоже работающая область: её вход надо обновлять,
+    иначе токен протухнет и чат отдаст «вендор ответил 401» (живой случай
+    29.11). Поэтому список — это объединение: десктопы (по процессам) ∪
+    агенты без своего десктопа (по реестру запусков).
 
     ⚠️ Кэш и модуль держим **здесь**, а не внутри `minimax-switch.py`: модуль
     каждый раз грузится заново (`spec_from_file_location` + `exec_module`),
@@ -678,6 +763,7 @@ def running_areas() -> set:
     now = time.time()
     if now - _RUNNING_CACHE["ts"] < RUNNING_TTL:
         return set(_RUNNING_CACHE["set"])
+    result: set = set()
     try:
         mod = _RUNNING_CACHE["mod"]
         if mod is None:
@@ -686,12 +772,17 @@ def running_areas() -> set:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _RUNNING_CACHE["mod"] = mod
-        result = mod.running_areas() or set()
-        _RUNNING_CACHE["ts"] = now
-        _RUNNING_CACHE["set"] = set(result)
-        return set(result)
-    except Exception:  # noqa: BLE001
-        return set()
+        result = set(mod.running_areas() or set())
+    except Exception:  # noqa: BLE001 — перечисление процессов не вышло
+        result = set()
+    # ⚠️ Агенты, у которых нет своего десктопа (вкладка в «МиниГене» или
+    # вовсе без окна), — тоже работающие области. Этот список **не зависит**
+    # от перечисления процессов: он должен работать и там, где его нет.
+    for slug in agent_run_areas():
+        result.add("p-" + slug)
+    _RUNNING_CACHE["ts"] = now
+    _RUNNING_CACHE["set"] = set(result)
+    return set(result)
 
 
 # ────────────────────────────────────────────────────────── база рантайма
