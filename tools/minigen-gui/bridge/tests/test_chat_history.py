@@ -194,6 +194,14 @@ class BridgeChatTest(_StoreTestCase):
         self.assertEqual(items[1]["text"], "ответ модели")
         self.assertEqual(items[1]["calls"][0]["tool"], "code.read")
 
+    def test_the_model_sees_its_own_turns_within_the_session(self) -> None:
+        """«Управляющий» помнит свои ходы: память модели растёт по ходу сессии."""
+        self.bridge.cmd_chat_send({"text": "первый вопрос"})
+        self.bridge.cmd_chat_send({"text": "второй вопрос"})
+        seen = [str(m.get("content")) for m in self.bridge.agent.history]
+        self.assertIn("первый вопрос", seen,
+                      "модель не видит свой прошлый ход: %r" % (seen,))
+        self.assertIn("второй вопрос", seen)
     def test_reports_are_a_hint_not_a_reply(self) -> None:
         """Отчёты сторожей — подсказка хода, а не реплика в истории."""
         self.bridge.cmd_chat_send({"text": "что нового?"})

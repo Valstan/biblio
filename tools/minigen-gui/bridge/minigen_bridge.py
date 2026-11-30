@@ -1785,6 +1785,13 @@ class Bridge:
                     "text": "", "calls": []}
         if result.get("status") == "done":
             chat["history"] = self._trim_history(result.get("history") or [])
+            if not key:
+                # ⚠️ Память «Управляющего» — **та же история**:
+                # `_chat_state("")` отдаёт временный словарь, поэтому без этой
+                # строки модель в своей сессии не видела собственных прежних
+                # ходов (видимая переписка при этом полная — найдено при разборе
+                # чата агента, живой случай 30.11).
+                self.chat_history = chat["history"]
         self._save_pending(key)
         return state.jsonable(self._remember_reply(result, key))
 
@@ -1974,6 +1981,13 @@ class Bridge:
         result = chat["agent"].confirm(approved, chat["history"], area_slug, model)
         if result.get("status") == "done":
             chat["history"] = self._trim_history(result.get("history") or [])
+            if not key:
+                # ⚠️ Память «Управляющего» — **та же история**:
+                # `_chat_state("")` отдаёт временный словарь, поэтому без этой
+                # строки модель в своей сессии не видела собственных прежних
+                # ходов (видимая переписка при этом полная — найдено при разборе
+                # чата агента, живой случай 30.11).
+                self.chat_history = chat["history"]
         self._save_pending(key)
         return state.jsonable(self._remember_reply(result, key))
 
