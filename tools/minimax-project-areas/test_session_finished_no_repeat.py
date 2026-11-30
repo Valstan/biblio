@@ -232,8 +232,10 @@ class Recorder:
         rec = self
 
         def fake_run(args, area_dir, timeout=300, background=False, logfile=None,
-                     model="", effort=""):
-            rec.sent.append((args[2] if len(args) > 2 else "", args[-1]))
+                     model="", effort="", stdin_text=""):
+            # Текст запроса уходит через stdin (живой случай 30.11) — берём
+            # его оттуда, а из argv (там его больше нет).
+            rec.sent.append((args[2] if len(args) > 2 else "", stdin_text or args[-1]))
             return FakeProc()
 
         def fake_archive(area_dir, session_id):

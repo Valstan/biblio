@@ -94,3 +94,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_session_auth_switch.py
       - name: Приёмка «область агента внутри «МиниГена» — под присмотром лечащего» (29.11)
         run: python3 tools/minimax-project-areas/test_agent_chat_areas.py
+      - name: Приёмка доставки паспорта нитки (живой случай 30.11 — тело паспорта обрезалось)
+        run: python3 tools/minimax-project-areas/test_thread_prompt_delivery.py

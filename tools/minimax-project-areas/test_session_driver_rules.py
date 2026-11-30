@@ -270,7 +270,7 @@ def main() -> int:
                 return None
 
         def fake_mcode_run(args, area_dir, timeout=300, background=False,
-                           logfile=None, model="", effort=""):
+                           logfile=None, model="", effort="", stdin_text=""):
             launched.append(list(args))
             return FakeProc()
 
