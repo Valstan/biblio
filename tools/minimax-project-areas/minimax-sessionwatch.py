@@ -1325,7 +1325,12 @@ def continuation_brief(area: dict, sess: dict) -> str:
     и в какой ветке работать, — и нитка терялась по-настоящему.
     """
     passport = thread_passport(area, sess)
-    parts = [thread.passport_text(passport), ""]
+    # ⚠️ Живой случай 30.11: тело паспорта едет через командную строку, а
+    # cmd.exe режет её по первому переводу строки ⇒ тело пишем ещё и файлом,
+    # а первая строка брифа — адрес файла (одна строка обрезке не вредит).
+    body_path = thread.write_passport_file(passport)
+    pointer = thread.passport_pointer(passport, body_path)
+    parts = [thread.passport_text(passport, pointer=pointer), ""]
     if passport.get("area_brief"):
         parts += ["Бриф области:", str(passport.get("area_brief")), ""]
     parts += ["Продолжи нитку разработки в новой сессии.",
@@ -1555,7 +1560,16 @@ def apply_decision(area: dict, sess: dict, verdict: dict, decision: dict,
         if not arc.get("ok"):
             report["why"] = "не архивировалась: %s" % arc.get("why")
             return report
-        text = thread.passport_text(passport, instruction)
+        # ⚠️ Живой случай 30.11 (четвёртый раз подряд за сутки): текст запроса
+        # доезжает до новой сессии **через командную строку**, а cmd.exe режет
+        # позиционный аргумент по первому переводу строки ⇒ паспорт приходил
+        # заголовком (31 знак), тело — нет. Поэтому тело паспорта пишем
+        # **файлом** (на диске машины, вне репозитория — D-038), а первая
+        # строка промта — **адрес** файла: одна строка обрезке не вредит, и
+        # перенос перестаёт зависеть от того, раскатан ли текст через stdin.
+        body_path = thread.write_passport_file(passport)
+        pointer = thread.passport_pointer(passport, body_path)
+        text = thread.passport_text(passport, instruction, pointer=pointer)
         text += ("\n\nПродолжи нитку разработки в новой сессии: начни с того, что "
                  "осталось (см. паспорт выше), и не начинай новую тему.")
         # ⚠️ Новая сессия открывается в **рабочей папке нитки** (свой

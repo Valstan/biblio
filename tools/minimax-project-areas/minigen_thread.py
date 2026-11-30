@@ -45,6 +45,16 @@ LOCAL = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui"
 #: Файл паспортов ниток (вне репозитория — D-038).
 PASSPORT_FILE = Path(os.environ.get("MINIGEN_PASSPORTS_FILE")
                      or (LOCAL / "thread-passports.json"))
+#: Каталог файлов **тела** паспорта (по нитке) — тоже вне репозитория (D-038).
+#::
+#: ⚠️ Живой случай 30.11 (повторялось четырежды за сутки): текст запроса
+#: доезжает до новой сессии **через командную строку**, а cmd.exe режет
+#: позиционный аргумент по первому переводу строки ⇒ паспорт приходит
+#: заголовком («ПАСПОРТ НИТКИ (перенос сессии):» — 31 знак), а тело — нет.
+#: Поэтому тело паспорта лежит ещё и **файлом**, а первая строка промта —
+#: **адрес** этого файла: одна строка обрезке не вредит.
+PASSPORT_DIR = Path(os.environ.get("MINIGEN_PASSPORT_DIR")
+                    or (LOCAL / "passports"))
 #: Токен локального API программы (тот же, что у сетевого сторожа).
 BRIDGE_TOKEN_FILE = Path(os.environ.get("MINIGEN_BRIDGE_TOKEN_FILE")
                           or (LOCAL / "bridge-token.txt"))
@@ -120,6 +130,62 @@ def _now() -> int:
 def passport_path() -> Path:
     """Где лежат паспорта ниток (путь наружу можно: секретов в файле нет)."""
     return PASSPORT_FILE
+
+
+def passport_file(thread_id: str) -> Path:
+    """Файл **тела** паспорта нитки (имя безопасно для Windows)."""
+    raw = str(thread_id or "").strip() or "thread"
+    safe = re.sub(r"[^0-9A-Za-z._-]+", "_", raw).strip("._-") or "thread"
+    return PASSPORT_DIR / ("%s.md" % safe)
+
+
+def write_passport_file(passport: dict[str, Any]) -> str:
+    """Записать тело паспорта файлом; вернуть путь ("" — запись не вышла).
+
+    ⚠️ Зачем: тело паспорта едет до новой сессии через командную строку, а
+    cmd.exe режет позиционный аргумент по первому переводу строки ⇒ паспорт
+    доезжает заголовком (живой случай 30.11, повторялся четырежды за сутки).
+    Файл на диске — это «тело» паспорта, доступное новой сессии **всегда**,
+    независимо от того, как именно доставлен текст запроса.
+    """
+    if not isinstance(passport, dict):
+        return ""
+    thread_id = str(passport.get("thread_id") or "")
+    if not thread_id:
+        return ""
+    path = passport_file(thread_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(passport_text(passport), encoding="utf-8")
+    except OSError:
+        return ""
+    return str(path)
+
+
+def passport_pointer(passport: dict[str, Any], path: str = "") -> str:
+    """Первая строка переноса — **адрес** тела паспорта (ровно одна строка).
+
+    Ровно одна строка — потому что cmd.exe режет позиционный аргумент по
+    первому переводу строки: то, что доедет при обрезке, должно быть само
+    по себе достаточным, чтобы нитка не потерялась (имя нитки, где тело,
+    где работать, что делать).
+    """
+    thread_id = str(passport.get("thread_id") or "") or "нитка"
+    work = str(passport.get("worktree") or "")
+    branch = str(passport.get("branch") or "")
+    parts = ["ПАСПОРТ НИТКИ (перенос сессии): нитка %s" % thread_id]
+    if path:
+        parts.append("— тело паспорта в файле: %s" % path)
+    else:
+        parts.append("— тело паспорта в живой базе: %s" % passport_path())
+        parts.append("(восстанови: python tools/minimax-project-areas/"
+                     "thread_passport.py %s)" % thread_id)
+    if work:
+        parts.append("— продолжай нитку в %s" % work)
+        if branch:
+            parts.append("(ветка %s)" % branch)
+    parts.append("— прочитай тело и продолжи нитку, не начинай новую тему")
+    return " ".join(parts)
 
 
 def load_passports() -> dict[str, Any]:
@@ -505,9 +571,14 @@ def enrich_with_prs(passport: dict[str, Any]) -> dict[str, Any]:
     return passport
 
 
-def passport_text(passport: dict[str, Any], instruction: str = "") -> str:
-    """Паспорт нитки — текстом (его получает новая сессия)."""
-    parts = ["ПАСПОРТ НИТКИ (перенос сессии):", ""]
+def passport_text(passport: dict[str, Any], instruction: str = "",
+                  pointer: str = "") -> str:
+    """Паспорт нитки — текстом (его получает новая сессия).
+
+    `pointer` — первая строка: адрес тела паспорта (одна строка ⇒ переживает
+    обрезку cmd.exe). Если её не дали — начинаем со старого заголовка.
+    """
+    parts = [pointer or "ПАСПОРТ НИТКИ (перенос сессии):", ""]
     parts += ["Репозиторий: %s" % (passport.get("repo") or "—"),
               "Ветка: %s" % (passport.get("branch") or "—"),
               "Worktree: %s" % (passport.get("worktree") or "—")]

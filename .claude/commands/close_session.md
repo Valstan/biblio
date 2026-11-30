@@ -33,6 +33,25 @@ git branch --show-current; git status --short; git log --oneline -10; gh pr list
 
 Абсолютные даты: **Статус**, **Сделано**, **Следующий шаг**, **Открытые вопросы владельцу**.
 
+Запись — **стикером** (мало, по делу): хроника уходит в `git log`, в письмо Мозгу и в
+`docs/PENDING_FOLLOWUPS.md` / `docs/GOTCHAS.md`, а здесь остаётся «что сделано, что
+дальше, что нужно от владельца» (мандат Мозга от 30.11, D-265).
+
+## Шаг 4а. Перенос пришёл только заголовком
+
+Если в новую сессию доехал только заголовок «ПАСПОРТ НИТКИ (перенос сессии):» —
+**тело паспорта не потеряно, потерялась доставка** (живой случай 30.11: cmd.exe
+режет позиционный аргумент по первому переводу строки). Восстанови паспорт и
+продолжи нитку:
+
+```bash
+python tools/minimax-project-areas/thread_passport.py --list      # нитки на диске
+python tools/minimax-project-areas/thread_passport.py --latest    # последняя
+python tools/minimax-project-areas/thread_passport.py biblio::fix/thread-passport-delivery
+```
+
+Инструмент лежит **в дереве репозитория** ⇒ работает без раскатки.
+
 ## Шаг 5. Закоммитить handoff через docs-PR
 
 ```bash

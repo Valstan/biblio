@@ -64,7 +64,8 @@
 | Вход и очки | `tools/minimax-project-areas/minimax-switch.py` | вход области, очки, список областей, «новый вход (токен)» |
 | Очки и пороги | `tools/minimax-project-areas/minimax-points.py` | остаток очков с сайта, учёт расхода, пороги, проба аккаунта |
 | Сторож «осиротевших» | `tools/minimax-project-areas/minimax-orphans.py` | сессии без хозяина |
-| Лечение ниток | `tools/minimax-project-areas/minigen_thread.py` | разбор и лечение ниток обрыва |
+| Лечение ниток | `tools/minimax-project-areas/minigen_thread.py` | разбор и лечение ниток обрыва; паспорт нитки: тело — **файлом** на диске машины, первая строка переноса — **адрес** тела (перенос переживает обрезку cmd.exe) |
+| Паспорт нитки (инструмент) | `tools/minimax-project-areas/thread_passport.py` | восстановление тела паспорта из живой базы, когда перенос пришёл только заголовком; лежит в дереве ⇒ работает без раскатки |
 | Время | `tools/minimax-project-areas/minigen_time.py` | московское время (UTC+3) |
 | Разовая помощь | `tools/minimax-project-areas/safe_heal.py` | лечение области по команде |
 | Ночные карусели | `tools/minimax-project-areas/carousel/` | ночные проходы по сессиям проектов |

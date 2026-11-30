@@ -63,7 +63,7 @@ def main() -> int:
     # ── 1) сверка вообще есть ──────────────────────────────────────────────
     print("1) сверка боевого места есть и ничего не пишет")
     missing = [fname for fname in ("check_live", "live_drift", "live_delivery",
-                                   "print_live_check")
+                                   "live_transfer", "print_live_check")
                if not hasattr(rollout, fname)]
     for fname in missing:
         check(False, "в minigen_rollout.py нет функции %s" % fname)
@@ -74,12 +74,15 @@ def main() -> int:
         print("❌ приёмка сверки боевого места: FAIL (%d)" % len(failures))
         return 1
 
-    # Эталон для сверки: настоящие ядро и сторож + заглушка на остальное.
+    # Эталон для сверки: настоящие ядро, сторож и модуль паспорта + заглушки
+    # на остальное.
     repo_core = (HERE / "minigen_core.py").read_bytes()
     repo_watch = (HERE / "minimax-sessionwatch.py").read_bytes()
+    repo_thread = (HERE / "minigen_thread.py").read_bytes()
     master: dict = {name: "эталон\n".encode("utf-8") for name in rollout.FILES}
     master["minigen_core.py"] = repo_core
     master["minimax-sessionwatch.py"] = repo_watch
+    master["minigen_thread.py"] = repo_thread
 
     # ── 2) доставка: свежее место — ок, отставшее — сломано и с причиной ──
     print("2) сверка честно видит сломанную доставку текста запроса")
@@ -111,8 +114,38 @@ def main() -> int:
         check("stdin_text" in why3,
               "сверка не сказала, чего не хватает (stdin_text): %s" % why3)
 
-    # ── 3) расхождение с эталоном ловится ─────────────────────────────────
-    print("3) расхождение боевого места с эталоном ловится")
+    # ── 3) перенос нитки: устойчив к обрезке ───────────────────────────────
+    print("3) сверка видит, переживает ли перенос нитки обрезку текста")
+    with tempfile.TemporaryDirectory() as tmp:
+        live = pathlib.Path(tmp) / "bin"
+        for name, blob in master.items():
+            path = live / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+
+        ok, why = rollout.live_transfer(live)
+        check(ok is True,
+              "свежее боевое место названо неустойчивым к обрезке: %s" % why)
+
+        # Модуль паспорта старый: адрес тела не собирается.
+        (live / "minigen_thread.py").write_bytes(
+            repo_thread.replace(b"passport_pointer", b"old_pointer"))
+        ok2, why2 = rollout.live_transfer(live)
+        check(ok2 is False, "отставший модуль паспорта назван устойчивым: %s" % why2)
+        check("passport_pointer" in why2,
+              "сверка не сказала, чего не хватает (passport_pointer): %s" % why2)
+
+        # Сторож старый: тело паспорта файлом не пишется.
+        (live / "minigen_thread.py").write_bytes(repo_thread)
+        (live / "minimax-sessionwatch.py").write_bytes(
+            repo_watch.replace(b"write_passport_file", b"write_old_file"))
+        ok3, why3 = rollout.live_transfer(live)
+        check(ok3 is False, "отставший сторож назван устойчивым: %s" % why3)
+        check("write_passport_file" in why3,
+              "сверка не сказала, чего не хватает (write_passport_file): %s" % why3)
+
+    # ── 4) расхождение с эталоном ловится ─────────────────────────────────
+    print("4) расхождение боевого места с эталоном ловится")
     with tempfile.TemporaryDirectory() as tmp:
         live = pathlib.Path(tmp) / "bin"
         for name, blob in master.items():
@@ -139,8 +172,8 @@ def main() -> int:
               "совпадающий файл назван отставшим: %s"
               % states.get("minigen_thread.py"))
 
-    # ── 4) `--check` ничего не пишет и честно отвечает кодом ──────────────
-    print("4) `--check` ничего не пишет и отвечает кодом")
+    # ── 5) `--check` ничего не пишет и честно отвечает кодом ──────────────
+    print("5) `--check` ничего не пишет и отвечает кодом")
     with tempfile.TemporaryDirectory() as tmp:
         live = pathlib.Path(tmp) / "bin"
         program = pathlib.Path(tmp) / "program"
