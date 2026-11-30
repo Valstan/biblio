@@ -68,12 +68,8 @@
 | Время | `tools/minimax-project-areas/minigen_time.py` | московское время (UTC+3) |
 | Разовая помощь | `tools/minimax-project-areas/safe_heal.py` | лечение области по команде |
 | Ночные карусели | `tools/minimax-project-areas/carousel/` | ночные проходы по сессиям проектов |
-<<<<<<< HEAD
 | Раскатка | `tools/minimax-project-areas/minigen_rollout.py` | доставка программы на боевое место (**только по слову владельца**); `--check` — сверка места с эталоном, только чтение |
-=======
-| Раскатка | `tools/minimax-project-areas/minigen_rollout.py` | доставка программы на боевую машину (**только по слову владельца**) |
 | Замер памяти | `tools/minimax-project-areas/minigen_memprobe.py` | сколько мегабайт стоит агент в каждом режиме запуска и сколько агентов держится одновременно (промт #283) |
->>>>>>> origin/master
 
 ### Слой 2 — мост (Python, `tools/minigen-gui/bridge/`)
 
