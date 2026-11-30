@@ -71,6 +71,13 @@ case("круг: первым идёт проект, у которого пром
 case("круг: раздел без промтов идёт последним",
      reg.circle_order(REGISTRY, b)[-1], "memory")
 
+# приоритет владельца идёт раньше правила «кто дольше ждёт»
+REG_PRIORITY = dict(REGISTRY)
+REG_PRIORITY["projects"] = [dict(p) for p in REGISTRY["projects"]]
+REG_PRIORITY["projects"][0]["priority"] = 1        # trener — №1 по приоритету владельца
+case("круг: приоритет владельца идёт раньше времени ожидания",
+     reg.circle_order(REG_PRIORITY, b)[0], "trener")
+
 # внутри проекта — тоже по времени ожидания
 b2 = basket(trener=[(205, "2026-11-28T14:42:05Z"), (301, "2026-11-27T09:00:00Z")])
 case("проект: первым берётся самый давний промт",

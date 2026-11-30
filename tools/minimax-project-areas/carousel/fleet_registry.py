@@ -69,17 +69,34 @@ def oldest_wait(basket: dict, section: str) -> str:
     return created_at(items[0]) if items else ""
 
 
-def circle_order(registry: dict, basket: dict) -> list:
-    """Порядок круга: проекты с промтами — по времени ожидания, без промтов — в конец.
+def priority(registry: dict, section: str) -> int:
+    """Приоритет проекта (его задаёт владелец в реестре). 0 — приоритета нет."""
+    try:
+        return int((project(registry, section).get("priority") or 0))
+    except (TypeError, ValueError):
+        return 0
 
-    §16.2: «первым идёт проект, у которого промты ждут дольше». Разделы без
-    живых промтов идут после (их место — обслуживание, §16.5) и сохраняют
-    порядок реестра: реестр — это список владельца, его не переставляем.
+
+def circle_order(registry: dict, basket: dict) -> list:
+    """Порядок круга.
+
+    §16.2: «первым идёт проект, у которого промты ждут дольше». Владелец может
+    назначить проекту приоритет (`priority` в реестре) — тогда он идёт раньше
+    этого правила, а остальные крутятся по времени ожидания: очередь не должна
+    копиться у одного проекта, пока другие ждут.
+
+    Разделы без живых промтов идут после (их место — обслуживание, §16.5) и
+    сохраняют порядок реестра: реестр — это список владельца, его не переставляем.
     """
     order = sections(registry)
+
+    def key(section: str):
+        pr = priority(registry, section)
+        return (0 if pr else 1, pr, oldest_wait(basket, section), order.index(section))
+
     with_prompts = [s for s in order if pending(basket, s)]
     without = [s for s in order if not pending(basket, s)]
-    with_prompts.sort(key=lambda s: (oldest_wait(basket, s), order.index(s)))
+    with_prompts.sort(key=key)
     return with_prompts + without
 
 
