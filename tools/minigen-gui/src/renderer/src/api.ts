@@ -20,6 +20,7 @@ import type {
   DbImportPlan,
   DbImportReport,
   DbStatus,
+  FleetSnapshot,
   GeneActionResult,
   GeneMap,
   GeneRecord,
@@ -208,6 +209,10 @@ export const api = {
     return result
   },
   karmanStatus: () => call<KarmanChannel>('karman.status'),
+  // ── «Флот» (заказ владельца 30.11: «где мне смотреть, какие агенты
+  //    запущены и работают?») ────────────────────────────────────────────
+  /** Состояние флота: живые агенты, круг проектов и свободные места. */
+  fleetStatus: () => call<FleetSnapshot>('fleet.status'),
   // ── «Хранилище промтов» (вкладка «Промты», 25.11) ────────────────────────
   promptsList: (project?: string, view?: PromptsView) =>
     call<PromptsSnapshot>('prompts.list', {

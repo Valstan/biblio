@@ -69,6 +69,7 @@ import minigen_council as council_mod  # noqa: E402
 import minigen_install as install_mod  # noqa: E402
 import minigen_repos as repos_mod      # noqa: E402
 import minigen_errors as errors_mod     # noqa: E402 — свои критические ошибки (#185)
+import minigen_fleet as fleet_mod       # noqa: E402 — флот: живые агенты и круг (30.11)
 from minigen_agent import Agent, ModelUnavailable  # noqa: E402
 import minigen_agent as agent_mod  # noqa: E402 — системный промпт по умолчанию
 
@@ -586,6 +587,10 @@ class Bridge:
             # свои критические ошибки: что ушло Управляющему и когда окно
             # откроется снова (промт КАРМАНА #185)
             "errors.list": self.cmd_errors_list,
+            # флот: сколько агентов живо, круг проектов и свободные места
+            # (заказ владельца 30.11: «где мне смотреть, какие агенты
+            # запущены и работают?»)
+            "fleet.status": self.cmd_fleet_status,
         }
 
     # Команды, чей вызов **не** отчитывается в «ящик отчётов»: иначе
@@ -596,8 +601,12 @@ class Bridge:
     # ⚠️ `agents.list` и `karman.status`: их тоже спрашивает окно (вкладка
     # «Агенты» обновляется сама) — это чтение, а не действие.
     # ⚠️ `prompts.list` — то же самое (вкладка «Промты» обновляется сама).
+    # ⚠️ `fleet.status` — вкладка «Флот» спрашивает состояние флота по
+    # таймеру (заказ владельца 30.11): это чтение, а отчёт о нём в «ящике
+    # отчётов» только забил бы его шумом.
     NO_REPORT_CMDS = ("chat.", "reports.", "update.status",
-                     "agents.list", "karman.status", "prompts.list")
+                     "agents.list", "karman.status", "prompts.list",
+                     "fleet.status")
 
     def dispatch(self, cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         handler = self.handlers.get(cmd)
@@ -2456,6 +2465,22 @@ class Bridge:
         status.pop("secret", None)
         status.pop("value", None)
         return status
+
+    # ────────────────────────────────────────────────────────────────── флот
+    def cmd_fleet_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Флот: сколько агентов живо, кто это и где свободные места.
+
+        Заказ владельца (30.11): «где мне смотреть сколько и какие агенты
+        запущены и работают? гдето бы в интерфейсе каком то, например в
+        МиниГене показывать».
+
+        ⚠️ Это **чтение**: мост ничего не пишет на диск и ничего не
+        запускает. Файл рантайма флота или реестр круга могут быть
+        отсутствующими или битыми — тогда команда отдаёт значения по
+        умолчанию, а в `notes` — человеческое пояснение (вкладка «Флот»
+        показывает эти пояснения, а не молчит).
+        """
+        return fleet_mod.snapshot(self.core)
 
     # ────────────────────────────────────────────── «Хранилище промтов»
     def _prompt_store(self) -> Any:
