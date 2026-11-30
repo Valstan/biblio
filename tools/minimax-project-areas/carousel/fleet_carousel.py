@@ -357,31 +357,42 @@ def run_once(registry: dict, st: dict) -> dict:
     order = registry_mod.circle_order(registry, work)
     waiting = [s for s in order
                if s not in busy and registry_mod.pending(work, s)]
-    free = max(0, cap - live_total)
-    # Кому место сейчас, а чьё место дальше: круг резервирует один ход вперёд,
-    # иначе место освобождения забирает карусель со своей очередью, а проекты
-    # круга (ждущие с 28.11) не дождались бы очереди никогда.
+
     # Заявка оператора — вне очереди (§12.2): пока она ждёт, круг не берёт
     # место и не поднимает воркера.
     operator_wait = slots_mod.operator_request_pending()
-    plan = waiting[:max(1, free)] if not operator_wait else []
-    turn = waiting[len(plan):len(plan) + 1]
 
+    # Сколько воркеров круг держит: столько, сколько машина может дать, и не
+    # меньше одного (это и есть «ход» круга). Из «ждущих» берём столько,
+    # сколько ещё не занято воркерами круга — иначе круг поднимал бы по
+    # воркеру каждый проход (живой случай 30.11: восемь процессов на восемь
+    # проектов, а место не досталось никому).
+    circle_running = sum(1 for rec in (st.get("workers") or {}).values()
+                         if pid_alive(int(rec.get("pid") or 0)))
+    allowed = max(1, cap - live_total + circle_running)
+    take = max(0, allowed - circle_running) if not operator_wait else 0
+    plan = waiting[:take]
+    turn = waiting[:1]
+
+    # Бронь места за следующим проектом круга: иначе место освобождения забирает
+    # карусель со своей очередью, а проекты круга (ждущие с 28.11) не дождались
+    # бы очереди никогда. Бронь не поднимает сессию и не считается живым
+    # агентом; пока ждёт заявка оператора, круг место уступает.
     reserved = set()
-    if turn and not operator_wait:
+    for section in (st.get("reserved") or {}):
+        if registry_mod.pending(work, section) and not operator_wait:
+            reserved.add(section)
+    if not reserved and not operator_wait and waiting:
+        turn = waiting[:1]
         proj = registry_mod.project(registry, turn[0])
         if slots_mod.reserve(turn[0], area=proj.get("area") or ""):
             reserved.add(turn[0])
             log("ФЛОТ: место в очереди за проектом %s" % turn[0])
-    # Резерв, который больше не нужен (работа закрыта или воркер умер), снимаем.
+    # Бронь, которая больше не нужна (работа закрыта), снимаем.
     for section in list((st.get("reserved") or {}).keys()):
         if section in reserved:
             continue
-        rec = (st.get("workers") or {}).get(section) or {}
-        if rec.get("pid") and pid_alive(int(rec.get("pid") or 0)):
-            continue
         slots_mod.release(section)
-        st["reserved"].pop(section, None)
         log("ФЛОТ: бронь места %s снята" % section)
     st["reserved"] = {s: {"since": now} for s in reserved}
 
