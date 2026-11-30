@@ -140,6 +140,16 @@ case("бронь: чужая бронь место занимает",
      slots._effective_count({"matricarmz": [1]},
                             {"trener": {"area": "trener", "ts": 1}},
                             exclude="GONBA"), 2)
+case("бронь: своему кругу бронь круга не мешает",
+     slots._effective_count({"matricarmz": [1]},
+                            {"trener": {"area": "trener", "ts": 1,
+                                        "reserved": True}},
+                            exclude="GONBA", skip_reserved=True), 1)
+case("бронь: чужой карусели бронь круга мешает",
+     slots._effective_count({"matricarmz": [1]},
+                            {"trener": {"area": "trener", "ts": 1,
+                                        "reserved": True}},
+                            exclude="GONBA"), 2)
 
 
 def main() -> int:
