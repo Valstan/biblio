@@ -231,8 +231,11 @@ class AuthSwitchRouteTest(unittest.TestCase):
         watcher = self.watcher
 
         def fake_run(args, area_dir, timeout=300, background=False, logfile=None,
-                     **kwargs):
-            self.sent.append(" ".join(str(a) for a in args))
+                     stdin_text="", **kwargs):
+            # Текст запроса уходит через stdin (живой случай 30.11): в argv
+            # его больше нет — собираем строку из обоих источников.
+            self.sent.append(" ".join([str(a) for a in args]
+                                      + ([stdin_text] if stdin_text else [])))
             return FakeProc()
 
         watcher.core.mcode_run = fake_run

@@ -57,7 +57,7 @@
 
 | модуль | путь | что даёт |
 |---|---|---|
-| Ядро | `tools/minimax-project-areas/minigen_core.py` | журнал, состояние на диске, конфиг областей, чтение базы рантайма, запуск `mcode` |
+| Ядро | `tools/minimax-project-areas/minigen_core.py` | журнал, состояние на диске, конфиг областей, чтение базы рантайма, запуск `mcode` (**текст запроса — через stdin**: под Windows это npm-шим, а cmd.exe режет позиционный аргумент по переводу строки) |
 | Лечащий | `tools/minimax-project-areas/minimax-autheal.py` | отказы аккаунтов (вердикты T1–T4), переустановка входа, перезапуск области |
 | Сторож сессий | `tools/minimax-project-areas/minimax-sessionwatch.py` | классификация сессий, «Продолжай», ротация, закрытие |
 | Сторож сети | `tools/minimax-project-areas/minimax-netwatch.py` | проба путей и вендора, каскад восстановления сети |

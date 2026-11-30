@@ -957,8 +957,9 @@ def send_to_session(area: dict, sess: dict, text: str, background: bool = True,
         logs.parent.mkdir(parents=True, exist_ok=True)
         logfile = open(logs, "a", encoding="utf-8")
     try:
-        proc = core.mcode_run(["exec", "--session", sess["session_id"], "--cwd", folder, text],
-                               area["dir"], background=background, logfile=logfile)
+        proc = core.mcode_run(["exec", "--session", sess["session_id"], "--cwd", folder],
+                               area["dir"], background=background, logfile=logfile,
+                               stdin_text=text)
     finally:
         if logfile is not None:
             logfile.close()
@@ -1018,8 +1019,8 @@ def new_session(area: dict, prompt: str, force: bool = False,
     logs = core.LOCAL / "sessionwatch-sends.log"
     logs.parent.mkdir(parents=True, exist_ok=True)
     with open(logs, "a", encoding="utf-8") as logfile:
-        proc = core.mcode_run(["exec", "--cwd", folder, prompt], area["dir"],
-                              background=True, logfile=logfile)
+        proc = core.mcode_run(["exec", "--cwd", folder], area["dir"],
+                              background=True, logfile=logfile, stdin_text=prompt)
     time.sleep(3)
     if proc.poll() is None:
         return {"ok": True, "why": "новая сессия пошла (pid %s)" % proc.pid}

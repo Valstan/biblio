@@ -833,27 +833,67 @@ def set_compaction_trigger(area_dir: Path, fraction: float) -> dict:
 
 def mcode_run(args: list, area_dir: Path, timeout: int = 300,
               background: bool = False, logfile=None, model: str = "",
-              effort: str = ""):
+              effort: str = "", stdin_text: str = ""):
     """Запустить `mcode` в контексте области.
 
     `background=True` — ход уходит в фоне (как «Продолжай»): ждать его в
     цикле нельзя, цикл должен обходить области по очереди.
 
-    Флаги модели/эффорта вставляются **перед** текстом запроса: текст —
-    позиционный аргумент, и флаг после него рантайм может принять за часть
-    запроса.
+    ⚠️ ТЕКСТ ЗАПРОСА — ЧЕРЕЗ **stdin** (`--input -`), а не позиционным
+    аргументом. Живой случай 30.11.2026: паспорт нитки (перенос сессии)
+    доехал до новой сессии **только заголовком** «ПАСПОРТ НИТКИ (перенос
+    сессии):» — тело (репозиторий, ветка, что сделано, что осталось,
+    критерии приёмки) пропало, и перенос нитки стал пустым.
+
+    Почему так: `mcode.cmd` — это .cmd-шим (npm), а cmd.exe обрезает
+    позиционный аргумент по первому переводу строки. Многострочный текст
+    в argv доезжает одной строкой; остальные строки теряются. Через stdin
+    (`--input -`) текст доезжает целиком — так уже работает карусель
+    (`carousel/matrica-night-carousel.py`).
+
+    `stdin_text` — текст запроса; он уходит в stdin, а в `args` его быть
+    **не должно**. Флаги модели/эффорта ставятся перед `--input -`.
     """
     env = area_env(area_dir)
     cmd = [str(MCODE)] + list(args)
     model_flags_list = model_flags(area_dir, model, effort)
-    if model_flags_list and len(cmd) > 1:
+    if stdin_text:
+        # Текст — в stdin. Позиционного аргумента нет ⇒ флаги модели
+        # вставляем перед `--input -` (иначе рантайм может принять флаг
+        # за часть запроса).
+        if model_flags_list:
+            cmd = cmd + model_flags_list
+        cmd = cmd + ["--input", "-"]
+    elif model_flags_list and len(cmd) > 1:
         cmd = cmd[:1] + cmd[1:-1] + model_flags_list + cmd[-1:]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    payload = stdin_text.encode("utf-8") if stdin_text else b""
     if background:
         out = logfile if logfile is not None else subprocess.DEVNULL
-        return subprocess.Popen(cmd, env=env, stdout=out, stderr=out,
-                                stdin=subprocess.DEVNULL, creationflags=flags)
+        proc = subprocess.Popen(cmd, env=env, stdout=out, stderr=out,
+                                stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
+                                creationflags=flags)
+        if payload and proc.stdin:
+            try:
+                proc.stdin.write(payload)
+                proc.stdin.close()
+            except OSError:
+                pass
+        return proc
     try:
+        if payload:
+            # stdin отдаём байтами (UTF-8) — локальная кодировка консоли
+            # (cp1251/cp866) исказила бы русский текст. Вывод потом
+            # разворачиваем в строки сам, чтобы вызывающий код получал
+            # тот же тип, что и раньше (text=True).
+            proc = subprocess.run(cmd, env=env, capture_output=True,
+                                  timeout=timeout, input=payload,
+                                  creationflags=flags)
+            for attr in ("stdout", "stderr"):
+                val = getattr(proc, attr, None)
+                if isinstance(val, (bytes, bytearray)):
+                    setattr(proc, attr, bytes(val).decode("utf-8", "replace"))
+            return proc
         return subprocess.run(cmd, env=env, capture_output=True, text=True,
                               timeout=timeout, stdin=subprocess.DEVNULL,
                               creationflags=flags)

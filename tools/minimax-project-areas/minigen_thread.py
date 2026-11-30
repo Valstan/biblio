@@ -251,6 +251,28 @@ def worktree_list(folder: str) -> list[dict[str, str]]:
     return out
 
 
+def _git_rc(folder: str, *args: str, timeout: int = 20) -> int:
+    """Код возврата `git` (-1 — git не ответил).
+
+    ⚠️ Нужен там, где признак — **код возврата**, а не вывод: `git
+    merge-base --is-ancestor` печатает пусто и при успехе, и при отказе
+    (различается только rc). Раньше детект «ветка слита» смотрел на вывод
+    и потому всегда говорил «не слита» — живой случай 30.11.2026: ветка
+    нитки была слита в `origin/master`, а паспорт об этом молчал и
+    предлагал продолжать в ней.
+    """
+    if not folder:
+        return -1
+    try:
+        proc = subprocess.run(["git", "-C", str(folder)] + list(args),
+                              capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return -1
+    return proc.returncode
+
+
 def git_state(folder: str) -> dict[str, Any]:
     """Состояние нитки по git: репозиторий, ветка, worktree, файлы, слияние."""
     out: dict[str, Any] = {"repo": "", "branch": "", "worktree": "",
@@ -291,8 +313,8 @@ def git_state(folder: str) -> dict[str, Any]:
                           "origin/master..HEAD").splitlines()[:20]
     # Ветка слита в origin/master? (тогда продолжать её нельзя — паспорт это
     # должен сказать, и агент начнёт новую ветку от свежего origin.)
-    merged = _git(folder, "merge-base", "--is-ancestor", "HEAD", "origin/master")
-    out["merged"] = bool(merged) and _git(folder, "rev-parse", "HEAD") != ""
+    merged = _git_rc(folder, "merge-base", "--is-ancestor", "HEAD", "origin/master")
+    out["merged"] = merged == 0 and _git(folder, "rev-parse", "HEAD") != ""
     exists = _git(folder, "rev-parse", "--verify", "--quiet",
                   "refs/heads/%s" % branch)
     out["branch_exists"] = bool(exists)
