@@ -246,6 +246,28 @@ def fill_maintenance(registry: dict, basket: dict, st: dict, now: float) -> int:
 
 # ────────────────────────────────────────────────────────── воркеры
 
+#: Состояние смены Мозга — там видно, ждёт ли заявка оператора.
+SHIFT_STATE = Path.home() / ".minimax-areas" / "p-brain2" / "night-mode.json"
+
+
+def operator_request_pending() -> bool:
+    """Ждёт ли заявка оператора (§12.2: заявка оператора — вне очереди).
+
+    Пока заявка ждёт, круг уступает освободившееся место: заявка оператора
+    приоритетнее круга.
+    """
+    try:
+        st = json.loads(SHIFT_STATE.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    for project in (st.get("projects") or {}).values():
+        if not isinstance(project, dict):
+            continue
+        if (project.get("operator") or {}).get("state") == "pending":
+            return True
+    return False
+
+
 def worker_state(section: str) -> dict:
     """Состояние воркера проекта (его файл состояния)."""
     path = LOCAL / ("fleet-carousel-%s-state.json" % section)
@@ -354,7 +376,34 @@ def run_once(registry: dict, st: dict) -> dict:
         if items:
             work[section] = {"prompts": items}
     busy = busy_sections(registry, st, live)
-    plan = registry_mod.plan(registry, work, busy, live_total, cap)
+    order = registry_mod.circle_order(registry, work)
+    waiting = [s for s in order
+               if s not in busy and registry_mod.pending(work, s)]
+    free = max(0, cap - live_total)
+    # Кому место сейчас, а чьё место дальше: круг резервирует один ход вперёд,
+    # иначе место освобождения забирает карусель со своей очередью, а проекты
+    # круга (ждущие с 28.11) не дождались бы очереди никогда.
+    plan = waiting[:max(1, free)]
+    turn = waiting[len(plan):len(plan) + 1]
+
+    reserved = set()
+    if turn and not operator_request_pending():
+        proj = registry_mod.project(registry, turn[0])
+        if slots_mod.reserve(turn[0], area=proj.get("area") or ""):
+            reserved.add(turn[0])
+            log("ФЛОТ: место в очереди за проектом %s" % turn[0])
+    # Резерв, который больше не нужен (работа закрыта или воркер умер), снимаем.
+    for section in list((st.get("reserved") or {}).keys()):
+        if section in reserved:
+            continue
+        rec = (st.get("workers") or {}).get(section) or {}
+        if rec.get("pid") and pid_alive(int(rec.get("pid") or 0)):
+            continue
+        slots_mod.release(section)
+        st["reserved"].pop(section, None)
+        log("ФЛОТ: бронь места %s снята" % section)
+    st["reserved"] = {s: {"since": now} for s in reserved}
+
     started = []
     for section in plan:
         if start_worker(registry, section, st):
@@ -365,7 +414,8 @@ def run_once(registry: dict, st: dict) -> dict:
     elif plan:
         log("ФЛОТ: место есть, но поднять не удалось: %s" % ", ".join(plan))
     return {"basket": basket, "live": live, "live_total": live_total, "cap": cap,
-            "busy": busy, "plan": plan, "started": started}
+            "busy": busy, "plan": plan, "started": started, "turn": turn,
+            "reserved": sorted(reserved)}
 
 
 def status(registry: dict, st: dict) -> None:

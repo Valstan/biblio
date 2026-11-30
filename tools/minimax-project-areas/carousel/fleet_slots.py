@@ -179,10 +179,17 @@ def claims() -> dict:
     return out
 
 
-def _effective_count(live: dict, cl: dict) -> int:
-    """Живые сессии + заявки, чья сессия ещё не появилась."""
+def _effective_count(live: dict, cl: dict, exclude: str = "") -> int:
+    """Живые сессии + заявки, чья сессия ещё не появилась.
+
+    `exclude` — раздел, чью собственную заявку не считаем: зарезервированный
+    проект берёт место сам, как только машина освободится, иначе бронь
+    заблокировала бы и его самого.
+    """
     total = sum(len(v) for v in live.values())
     for section, rec in cl.items():
+        if exclude and section == exclude:
+            continue
         area = rec.get("area") or ""
         if not live.get(area):
             total += 1
@@ -201,11 +208,37 @@ def claim(section: str, area: str = "") -> bool:
         data = _read_json(SLOTS_FILE, {})
         cl = claims()
         limit = cap()
-        if _effective_count(live, cl) >= limit:
+        if _effective_count(live, cl, exclude=section) >= limit:
             return False
-        cl[section] = {"ts": time.time(), "area": area, "pid": os.getpid()}
+        cl[section] = {"ts": time.time(), "area": area, "pid": os.getpid(),
+                       "reserved": False}
         data["claims"] = cl
         data["cap"] = limit
+        data["updated"] = time.time()
+        _write_json(SLOTS_FILE, data)
+        return True
+    finally:
+        _lock_release()
+
+
+def reserve(section: str, area: str = "") -> bool:
+    """Забронировать место за проектом (очередь круга).
+
+    Резерв НЕ поднимает сессию и не считается живым агентом: он лишь не даёт
+    другим забрать это место, пока круг не дойдёт до проекта. Срок жизни
+    резерва — CLAIM_TTL: место в очереди не держится вечно.
+    """
+    if not _lock_acquire():
+        time.sleep(1.5)
+        if not _lock_acquire():
+            return False
+    try:
+        data = _read_json(SLOTS_FILE, {})
+        cl = claims()
+        cl[section] = {"ts": time.time(), "area": area, "pid": os.getpid(),
+                       "reserved": True}
+        data["claims"] = cl
+        data["cap"] = cap()
         data["updated"] = time.time()
         _write_json(SLOTS_FILE, data)
         return True
