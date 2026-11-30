@@ -68,7 +68,7 @@ jobs:
         run: python3 tools/minimax-project-areas/test_autheal_accounts_only.py
       - name: Приёмка водителя сессий (промт #174)
         run: python3 tools/minimax-project-areas/test_session_driver_rules.py
-      - name: Приёмка свободной полосы карусели (D-264: заявка оператора идёт параллельно)
+      - name: Приёмка свободной полосы карусели (D-264 — заявка оператора идёт параллельно)
         run: python3 tools/minimax-project-areas/test_carousel_free_lane.py
       - name: Приёмка переключателей в списке областей (промт #177)
         run: python3 tools/minimax-project-areas/test_driver_switch_177.py
