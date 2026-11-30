@@ -168,9 +168,32 @@ case("бронь: чужой карусели бронь круга мешает
                             exclude="GONBA"), 2)
 
 
+def check_maintenance_prompt():
+    """Текст задания по обслуживанию собирается — без остатка плейсхолдеров.
+
+    ⚠️ Живой случай 30.11: в шаблоне было 8 плейсхолдеров, а значений 9 ⇒
+    TypeError («not all arguments converted during string formatting») ⇒
+    управляющий падал на **каждом** проходе, когда у проекта заканчивались
+    промты (круг публикует задание по обслуживанию, §16.5).
+    """
+    try:
+        title, body = fc.karman_mod.maintenance_prompt(
+            "trener", "Безопасное обслуживание: trener", "Valstan/trener",
+            "D:\\valstan\\REPO\\trener", "origin/main")
+    except Exception as exc:  # noqa: BLE001
+        print("FAIL обслуживание: текст задания не собрался — %r" % (exc,))
+        return False
+    leftovers = body.count("%s")
+    ok = leftovers == 0 and "Valstan/trener" in body and "origin/main" in body
+    print("%s обслуживание: текст задания собран (осталось плейсхолдеров: %d)"
+          % ("OK " if ok else "FAIL", leftovers))
+    return ok
+
+
 def main() -> int:
     results = [check(title, got, want) for title, got, want in CASES]
     results.append(check_dead_worker())
+    results.append(check_maintenance_prompt())
     passed = sum(1 for r in results if r)
     print("итог: %d/%d" % (passed, len(results)))
     return 0 if passed == len(results) else 1

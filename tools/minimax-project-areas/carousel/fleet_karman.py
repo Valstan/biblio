@@ -156,5 +156,5 @@ def maintenance_prompt(section: str, title: str, repo: str, clone: str,
 - Проверка функций не убыла — приложи в тело PR, что именно проверил и чем.
 - Все финальные сообщения и сводки — на русском.
 """ % (section, section, repo, clone, base_branch, base_branch, base_branch,
-       base_branch, base_branch)
+       base_branch)
     return title, body
