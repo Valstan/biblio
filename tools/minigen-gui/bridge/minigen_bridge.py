@@ -91,9 +91,13 @@ PROMPT_DISPATCH_EVERY = 60
 #: бы одной и той же строкой. Первое появление причины пишется сразу.
 PROMPT_NOTE_EVERY = 6 * 3600
 
-#: Сколько живёт кэш очереди PR в памяти моста (секунды). Одна очередь —
-#: восемь вызовов `gh`, а вкладка спрашивает её по таймеру.
-REVIEW_CACHE_TTL = 60
+#: Сколько живёт снимок очереди PR в памяти моста (секунды). Снимок — это
+#: два вызова `gh` на проект круга, а вкладка спрашивает очередь по таймеру.
+#:
+#: ⚠️ Держать минуту — значит показывать владельцу устаревшую очередь
+#: (промт КАРМАНА #392: слитый PR ещё висел «сливается»). Двадцать секунд —
+#: компромисс между свежестью и нагрузкой на сеть.
+REVIEW_CACHE_TTL = 20
 
 # ──────────────────────────────────── водитель сессий проекта (промт #174, #177)
 #: Значения переключателя «водитель проекта» — **как в ядре**
@@ -276,10 +280,12 @@ class Bridge:
         self._points: dict[str, dict[str, Any]] = {}
         self._points_at: dict[str, int] = {}
         self._points_lock = threading.Lock()
-        # ⚠️ Очередь PR круга — **с кэшем на минуту**: одна проверка — это
-        # восемь вызовов `gh` (по проекту), а вкладка «На проверку» спрашивает
-        # очередь по таймеру. Кэш в памяти: на диск мост ничего не пишет.
+        # ⚠️ Очередь PR круга — **снимок в памяти**: одна проверка — это
+        # два вызова `gh` на проект круга, а вкладка «На проверку» спрашивает
+        # очередь по таймеру. Снимок в памяти: на диск мост ничего не пишет.
+        # Обновление снимка идёт **в фоне** (мост не должен висеть на сети).
         self._review_cache: dict[str, Any] = {"at": 0.0, "data": {}}
+        self._review_refreshing = False
         self._daemon_stop = threading.Event()
         self._daemon_thread: threading.Thread | None = None
         self._prompt_stop = threading.Event()
@@ -2604,32 +2610,74 @@ class Bridge:
 
     # ──────────────────────────────────────── очередь готовых PR круга
     def _review_queue(self, force: bool = False) -> dict[str, Any]:
-        """Очередь открытых PR круга — с кэшем на минуту.
+        """Очередь PR круга — снимок в памяти, обновление **в фоне**.
 
-        ⚠️ Кэш нужен потому, что одна очередь — это **восемь** вызовов `gh`
-        (по проекту круга), а вкладка «На проверку» спрашивает её по
-        таймеру. Кэш в памяти процесса: на диск мост ничего не пишет.
+        ⚠️ **Мост не должен висеть на сети** (промт КАРМАНА #392): очередь —
+        это десятки вызовов `gh` (по два на проект круга), а мост обслуживает
+        окно построчно: зависший `gh` заморозил бы всё окно. Поэтому окно
+        получает **последний снимок сразу**, а обновление идёт в фоне.
+
+        ⚠️ Снимок протухает за `REVIEW_CACHE_TTL` секунд; окно показывает его
+        возраст («обновлено N с назад»), чтобы владелец видел свежесть данных.
         """
         now = time.time()
         cached = self._review_cache or {}
         data = cached.get("data") or {}
-        fresh = now - float(cached.get("at") or 0) < REVIEW_CACHE_TTL
-        if data and fresh and not force:
-            return data
-        registry = fleet_mod.read_json(fleet_mod.registry_path(), None,
-                                       "Реестр круга")
-        data = review_mod.queue(registry)
-        self._review_cache = {"at": now, "data": data}
-        return data
+        at = float(cached.get("at") or 0.0)
+        fresh = bool(data) and (now - at) < REVIEW_CACHE_TTL
+        if not data:
+            # Первый снимок: считаем на месте — окно ждёт первую картинку, а
+            # пустая очередь выглядела бы как «у круга нет PR».
+            self._refresh_review_queue()
+            cached = self._review_cache or {}
+            data = cached.get("data") or {}
+            at = float(cached.get("at") or 0.0)
+        elif (force or not fresh) and not self._review_refreshing:
+            self._review_refreshing = True
+            threading.Thread(target=self._refresh_review_queue, daemon=True).start()
+        out = dict(data)
+        out["at"] = at
+        out["age"] = max(0, int(now - at))
+        out["refreshing"] = bool(self._review_refreshing)
+        return out
+
+    def _refresh_review_queue(self) -> None:
+        """Пересчитать очередь PR круга (в фоне) и положить в кэш."""
+        try:
+            registry = fleet_mod.read_json(fleet_mod.registry_path(), None,
+                                           "Реестр круга")
+            data = review_mod.queue(registry)
+            self._review_cache = {"at": time.time(), "data": data}
+        except Exception as exc:  # noqa: BLE001 — сеть отвалилась — снимок прежний
+            # ⚠️ Пустая очередь без причины — это ложь («у круга нет PR»).
+            # Поэтому при сбое снимок помечается словами.
+            self._review_cache = {"at": time.time(), "data": {
+                "items": [], "merged": [], "unreadable": [],
+                "total": 0, "ready": 0,
+                "notes": ["очередь PR круга не посчитана: %s" % (exc or "причина неизвестна")],
+            }}
+        finally:
+            self._review_refreshing = False
+
+    def _invalidate_review_queue(self) -> None:
+        """Сбросить снимок очереди — следующий вопрос посчитает заново.
+
+        ⚠️ После мержа старый снимок врал: слитый PR ещё минуту висел в
+        очереди как «сливается» (промт КАРМАНА #392).
+        """
+        self._review_cache = {"at": 0.0, "data": {}}
 
     def cmd_review_queue(self, args: dict[str, Any]) -> dict[str, Any]:
-        """Очередь открытых PR круга — **только чтение**.
+        """Очередь PR круга — **только чтение**.
 
         Заказ владельца (30.11): вкладка «На проверку» — «сколько готовых PR
         ждут решения». ⚠️ **Мерж и выкладка — решение владельца**: команда
         ничего не сливает и не закрывает, она только читает.
+
+        ⚠️ `{"force": true}` — пересчитать снимок сейчас (кнопка «Обновить»).
         """
-        return self._review_queue()
+        force = bool(args.get("force"))
+        return self._review_queue(force=force)
 
     def cmd_review_merge(self, args: dict[str, Any]) -> dict[str, Any]:
         """Слить PR круга — **по кнопке владельца** (вкладка «На проверку»).
@@ -2640,6 +2688,10 @@ class Bridge:
 
         ⚠️ Мерж — **только squash**, без `--admin` и без `--delete-branch`:
         ветку сносит человек руками (канон проекта).
+
+        ⚠️ После мержа снимок очереди **сбрасывается**: старый снимок врал —
+        слитый PR ещё минуту висел в очереди как «сливается» (промт КАРМАНА
+        #392).
         """
         repo = str(args.get("repo") or "")
         try:
@@ -2648,7 +2700,10 @@ class Bridge:
             number = 0
         registry = fleet_mod.read_json(fleet_mod.registry_path(), None,
                                        "Реестр круга")
-        return review_mod.merge(repo, number, registry)
+        out = review_mod.merge(repo, number, registry)
+        if out.get("merged"):
+            self._invalidate_review_queue()
+        return out
 
     # ──────────────────────────────────────────────────── вопросы владельца
     def cmd_questions_list(self, args: dict[str, Any]) -> dict[str, Any]:

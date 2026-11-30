@@ -9,6 +9,8 @@ import {
   mergeIdle,
   mergeKey,
   mergeResult,
+  mergedRows,
+  queueFreshness,
   reviewNotes,
   reviewRows,
   reviewSummary,
@@ -20,17 +22,25 @@ import {
  * Вкладка «На проверку» — очередь открытых PR круга флота.
  *
  * Что показывает:
- * - **сводку**: «готово к мержу: N» и «всего открытых PR: M»;
- * - **очередь**: проект, номер PR, тема, состояние проверок, пометка
- *   промта КАРМАНА в теле PR и готовность к мержу;
+ * - **сводку**: «готово к мержу: N» и «всего открытых PR: M» + свежесть
+ *   данных («обновлено N с назад») — панель единственное место, где владелец
+ *   видит очередь мёржей, значит он должен видеть и age этих данных;
+ * - **очередь**: проект, номер PR, тема, состояние проверок, состояние PR и
+ *   состояние слияния, пометка промта КАРМАНА в теле PR и готовность к
+ *   мёржу;
+ * - **причину у конфликтного PR** («конфликт с `main`») и, если мост смог
+ *   посчитать, список конфликтующих файлов;
  * - **непрочитанные проекты**: репозиторий недоступен или `gh` сорвался —
- *   сказано словами, список при этом не теряется.
+ *   сказано словами, список при этом не теряется;
+ * - **блок «Слито»**: недавно слитые PR — слитый PR уходит из очереди, но
+ *   владелец видит, что он слит, а не исчез (промт КАРМАНА #392).
  *
  * ⚠️ **Кнопка «Слить» — решение владельца.** Мерж и выкладка остаются за
- * человеком: кнопка активна только у PR круга с зелёным CI, нажимается в
- * два шага (сначала «Слить», потом «Точно?»), и мёржит только владелец —
- * автоматического мержа нет. Кнопки «закрыть» нет: закрывать PR программа
- * не умеет.
+ * человеком: кнопка активна только у PR круга, который действительно готов
+ * (зелёный CI **по выводу проверок** и состояние слияния без препятствий),
+ * нажимается в два шага (сначала «Слить», потом «Точно?»), и мёржит только
+ * владелец — автоматического мержа нет. Кнопки «закрыть» нет: закрывать PR
+ * программа не умеет.
  *
  * ⚠️ Данные спрашиваются у моста по таймеру: окно открывается раньше моста,
  * и разовый запрос в этот момент падает (мост ещё не поднялся).
@@ -45,9 +55,9 @@ export default function ReviewTab() {
   /** Состояние кнопки «Слить» по каждому PR (ключ — репозиторий и номер). */
   const [merges, setMerges] = useState<Record<string, MergeState>>({})
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = false) => {
     try {
-      setQueue(await api.reviewQueue())
+      setQueue(await api.reviewQueue(force))
       setNote('')
     } catch (err) {
       setNote(`очередь не принесли: ${String((err as Error).message || err)}`)
@@ -67,8 +77,8 @@ export default function ReviewTab() {
    * Слить PR — **по кнопке владельца** (шаг 2, после «Слить»).
    *
    * ⚠️ Мерж делает мост и только по решению человека: проверки (PR из круга,
-   * PR открыт, CI зелёный) — у моста, а программа показывает причину
-   * отказа словами.
+   * PR открыт, CI зелёный, слиянию ничего не мешает) — у моста, а программа
+   * показывает причину отказа словами.
    */
   const doMerge = async (item: ReviewItem) => {
     const key = mergeKey(item)
@@ -95,14 +105,17 @@ export default function ReviewTab() {
   const items = queue?.items ?? []
   const notes = reviewNotes(queue)
   const tone = reviewTone(queue)
+  const freshness = queueFreshness(queue)
+  const merged = mergedRows(queue)
 
   return (
     <section>
       <div className="row head">
         <h2>На проверку</h2>
         <div className="row">
+          {freshness && <span className="muted small">{freshness}</span>}
           <span className="muted small">открытые PR проектов круга</span>
-          <button className="ghost" onClick={() => void load()}>
+          <button className="ghost" onClick={() => void load(true)}>
             Обновить
           </button>
         </div>
@@ -150,6 +163,8 @@ export default function ReviewTab() {
                     <th>Тема</th>
                     <th>CI</th>
                     <th>Промт</th>
+                    <th>Состояние</th>
+                    <th>Слияние</th>
                     <th>Готов к мержу</th>
                     <th>Слить</th>
                   </tr>
@@ -171,9 +186,7 @@ export default function ReviewTab() {
                         <td className="muted">{row.pr}</td>
                         <td>
                           <span className="title">{row.title}</span>
-                          <div className="muted small">
-                            {row.mergeable} · {row.created}
-                          </div>
+                          <div className="muted small">{row.created}</div>
                         </td>
                         <td>
                           <span className={`chip ${row.ciTone}`}>{row.ci}</span>
@@ -181,11 +194,25 @@ export default function ReviewTab() {
                         </td>
                         <td className="muted">{row.prompt}</td>
                         <td>
+                          <span className={`chip ${row.stateTone}`}>{row.state}</span>
+                        </td>
+                        {/* ⚠️ Состояние слияния — **не** «сливается»: это
+                            «можно слить» / «конфликт» / «заблокировано». */}
+                        <td>
+                          <span className={`chip ${row.mergeTone}`}>{row.merge}</span>
+                          {row.conflict && (
+                            <div className="muted small">{row.conflict}</div>
+                          )}
+                          {!row.conflict && row.mergeReason && (
+                            <div className="muted small">{row.mergeReason}</div>
+                          )}
+                        </td>
+                        <td>
                           <span className={`chip ${row.readyTone}`}>{row.ready}</span>
                         </td>
                         {/* ⚠️ Кнопка «Слить» — решение владельца: активна
-                            только у PR круга с зелёным CI, нажимается в два
-                            шага, мёржит только человек. */}
+                            только у PR круга, который действительно готов, и
+                            нажимается в два шага. */}
                         <td>
                           {state.status === 'done' ? (
                             <button
@@ -223,6 +250,9 @@ export default function ReviewTab() {
                           {state.status === 'failed' && (
                             <div className="chip bad">{state.text}</div>
                           )}
+                          {state.status === 'failed' && state.detail && (
+                            <div className="muted small">{state.detail}</div>
+                          )}
                           {state.status === 'confirm' && (
                             <div className="muted small">{state.text}</div>
                           )}
@@ -240,10 +270,50 @@ export default function ReviewTab() {
             )}
             <p className="muted small">
               ⚠️ Мерж и выкладка — решение владельца: кнопка «Слить» есть, но
-              нажимаете её вы (и только для PR круга с зелёным CI). Мерж —
+              нажимаете её вы (и только для PR круга, который готов). Мерж —
               squash, ветку сносит человек руками. Кнопки «закрыть» нет.
             </p>
           </div>
+
+          {merged.length > 0 && (
+            <div className="card">
+              <h3>Слито недавно</h3>
+              <table className="grid compact">
+                <thead>
+                  <tr>
+                    <th>Проект</th>
+                    <th>PR</th>
+                    <th>Тема</th>
+                    <th>Слито</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {merged.map((item) => (
+                    <tr key={`${item.project}:${item.number}`}>
+                      <td>
+                        <span className="title">{item.project}</span>
+                        <div className="muted small">{item.repo}</div>
+                      </td>
+                      <td className="muted">#{item.number}</td>
+                      <td>
+                        <span className="title">{item.title}</span>
+                      </td>
+                      <td>
+                        <span className="chip ok">слито</span>
+                        <div className="muted small">
+                          {(item.merged_at || '').slice(0, 10)}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="muted small">
+                Слитый PR уходит из очереди (там он ждёт решения) — но он не
+                исчезает молча: здесь видно, что он слит.
+              </p>
+            </div>
+          )}
         </>
       )}
     </section>
