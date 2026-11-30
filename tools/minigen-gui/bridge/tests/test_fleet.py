@@ -39,6 +39,7 @@ if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
 import minigen_fleet as fleet  # noqa: E402
+import minigen_fleet_prompts as fp  # noqa: E402 — живые промты разделов (D-268)
 
 #: Pid, которого на машине нет (заведомо мёртвый).
 DEAD_PID = 0x7FFFFFFF
@@ -245,9 +246,156 @@ def test_project_states():
             snap = fleet.snapshot(FakeCore())
 
     states = {item["section"]: item["state"] for item in snap["circle"]}
-    assert states["a"] == "работает", "воркер жив и держит заявку на слот"
+    assert states["a"] == "воркер жив, сессия закрыта", \
+        "воркер без живой сессии — не «работает» (30.11: так было враньё)"
     assert states["b"] == "ждёт", "воркер жив, а места на слот нет"
     assert states["c"] == "готов", "активного воркера нет"
+
+
+def test_worker_alive_without_live_session_is_not_working():
+    """Живая сессия — единственный признак «работает».
+
+    ⚠️ Живой случай 30.11: воркер жив, а его сессия давно закрыта и
+    архивирована — таблица писала «работает», и владелец видел неправду.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fleet_dir = root / "fleet"
+        _write(fleet_dir / "slots.json", {
+            "claims": {"trener": {"ts": time.time(), "area": "trener",
+                                  "pid": os.getpid(), "reserved": False}},
+            "cap": 6,
+        })
+        _write(fleet_dir / "fleet-state.json", {
+            "workers": {"trener": {"pid": os.getpid(), "since": 1.0}},
+        })
+        registry = root / "fleet.json"
+        _write(registry, {"projects": [
+            {"section": "trener", "area": "trener"},
+        ]})
+
+        core = FakeCore(areas=[{"slug": "trener"}], sessions={})
+        with _machine(fleet_dir, registry):
+            snap = fleet.snapshot(core)
+
+        item = snap["circle"][0]
+        assert item["state"] == "воркер жив, сессия закрыта"
+        assert snap["turn"] == "", "хода круга нет: работа не идёт"
+
+        # Та же область, но сессия живая — тогда «работает».
+        core = FakeCore(areas=[{"slug": "trener"}],
+                        sessions={"trener": [_session()]})
+        with _machine(fleet_dir, registry):
+            snap = fleet.snapshot(core)
+
+        assert snap["circle"][0]["state"] == "работает"
+        assert snap["turn"] == "trener"
+
+
+def test_last_session_verdict_from_the_watcher():
+    """Вердикт последней сессии области — словами сторожа."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fleet_dir = root / "fleet"
+        fleet_dir.mkdir()
+        registry = root / "fleet.json"
+        _write(registry, {"projects": [{"section": "trener", "area": "trener"}]})
+
+        verdicts = {"trener": "готова"}
+        with _machine(fleet_dir, registry):
+            snap = fleet.snapshot(FakeCore(), None, verdicts)
+
+    assert snap["circle"][0]["session_verdict"] == "готова"
+
+    # Без вердикта — пусто: выдумывать классификацию нельзя.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fleet_dir = root / "fleet"
+        fleet_dir.mkdir()
+        registry = root / "fleet.json"
+        _write(registry, {"projects": [{"section": "trener", "area": "trener"}]})
+        with _machine(fleet_dir, registry):
+            snap = fleet.snapshot(FakeCore())
+    assert snap["circle"][0]["session_verdict"] == ""
+
+
+def test_section_prompts_without_token():
+    """Нет токена раздела — пустой список промтов и человеческое пояснение."""
+    with patch.object(fp, "read_secrets", return_value={}):
+        prompts, error = fp.read_section("trener")
+    assert prompts == [], "без токена промтов не бывает"
+    assert "PROMPTS_TOKEN_TRENER" in error, "причина названа словом"
+    assert "нет" in error
+
+
+def test_section_prompts_are_parsed():
+    """Подставленный ответ канала — номера и заголовки разобраны."""
+    secrets = {"PROMPTS_URL": "https://example.invalid",
+               "PROMPTS_TOKEN_TRENER": "секрет-раздела"}
+    answer = (200, {"project": "trener", "prompts": [
+        {"id": 205, "title": "Система мозга проекта"},
+        {"id": 206, "title": "Обслуживание проекта"},
+    ]})
+    with patch.object(fp, "read_secrets", return_value=secrets), \
+            patch.object(fp, "http_get_json", return_value=answer) as http:
+        prompts, error = fp.read_section("trener")
+
+    assert error == ""
+    assert [item["id"] for item in prompts] == [205, 206]
+    assert prompts[0]["title"] == "Система мозга проекта"
+    # Значение токена наружу не уходит.
+    assert "секрет-раздела" not in json.dumps(prompts, ensure_ascii=False)
+    assert "секрет-раздела" not in error
+    # Запрос ушёл по адресу канала раздела.
+    url = http.call_args[0][0]
+    assert "/api/prompts/section?project=trener" in url
+
+
+def test_fleet_snapshot_carries_prompts_and_notes():
+    """Промты раздела — в круге; ошибка канала — в `notes`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fleet_dir = root / "fleet"
+        fleet_dir.mkdir()
+        registry = root / "fleet.json"
+        _write(registry, {"projects": [{"section": "trener", "area": "trener"}]})
+
+        basket = {"trener": {"prompts": [{"id": 205, "title": "Задача"}],
+                             "error": ""}}
+        with _machine(fleet_dir, registry):
+            snap = fleet.snapshot(FakeCore(), basket)
+
+        item = snap["circle"][0]
+        assert item["prompts"] == [205]
+        assert item["prompts_titles"] == ["Задача"]
+        assert not any("Раздел" in note for note in snap["notes"])
+
+        basket = {"trener": {"prompts": [], "error": "токена раздела нет"}}
+        with _machine(fleet_dir, registry):
+            snap = fleet.snapshot(FakeCore(), basket)
+
+        assert snap["circle"][0]["prompts"] == [], "промтов нет — список пустой"
+        assert any("токена раздела нет" in note for note in snap["notes"]), \
+            "о непрочитанном разделе сказано словами"
+
+
+def test_ready_to_merge_is_only_shown_when_known():
+    """Число «готово к мержу» — только если очередь уже посчитана."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fleet_dir = root / "fleet"
+        fleet_dir.mkdir()
+        registry = root / "fleet.json"
+        _write(registry, {"projects": [{"section": "trener", "area": "trener"}]})
+
+        with _machine(fleet_dir, registry):
+            snap = fleet.snapshot(FakeCore())
+        assert "ready_to_merge" not in snap, "очереди не считали — числа нет"
+
+        with _machine(fleet_dir, registry):
+            snap = fleet.snapshot(FakeCore(), None, None, None, 2)
+        assert snap["ready_to_merge"] == 2
+
 
 
 def test_live_session_means_the_project_works():

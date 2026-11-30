@@ -67,6 +67,10 @@ CLAIM_TTL_SEC = 900
 
 #: Воркер жив и держит заявку на слот — проект работает.
 STATE_WORKING = "работает"
+#: ⚠️ Воркер на месте, но **живой сессии в области нет**: сессия закрыта (и
+#: обычно уже архивирована). Писать тут «работает» нельзя — так владелец и
+#: увидел враньё (30.11): воркер жив, а работа давно кончилась.
+STATE_IDLE_WORKER = "воркер жив, сессия закрыта"
 #: Воркер жив, но места на машине нет — проект ждёт.
 STATE_WAITING = "ждёт"
 #: Активного воркера нет — проект готов взять работу, когда дойдёт черёд.
@@ -296,18 +300,21 @@ def project_state(section: str, area: str, worker: dict | None, claim: dict | No
 
     Значения стабильны — их читает окно:
 
-    - «работает» — в области проекта идёт ход **или** проект держит заявку
-      на слот (воркер жив);
-    - «ждёт» — воркер жив, а места (или заявки) на слот нет;
+    - «работает» — **в области идёт живая сессия** (живой ход);
+    - «воркер жив, сессия закрыта» — воркер на месте и держит заявку на
+      слот, но живой сессии в области нет: работа кончилась (сессия
+      закрыта и архивирована);
+    - «ждёт» — воркер жив, а заявки на слот нет;
     - «место забронировано» — бронь круга в очереди;
     - «начинает» — место взято, а воркер ещё не поднялся;
     - «воркер упал» — воркер был, но процесса нет;
     - «готов» — активного воркера нет: проект ждёт своей очереди.
 
-    ⚠️ Живая сессия в области — тоже признак работы: заявка на слот могла
-    уже сгореть (слот вернулся), а агент при этом работает. Это то же
-    правило, что у круга (`fleet_carousel.busy_sections`): проект занят,
-    если жив его воркер **или** в его области есть живая сессия.
+    ⚠️ **Живой случай 30.11: состояние было неправдивым.** Прежде «работает»
+    значило «воркер жив **или** есть живая сессия»: воркер жив, а его сессия
+    давно закрыта и архивирована — таблица писала «работает», и владелец
+    видел неправду. Теперь «работает» — это **только** живая сессия в
+    области; воркер без живой сессии говорит «воркер жив, сессия закрыта».
     """
     alive = bool(worker and worker.get("alive"))
     pid = int((worker or {}).get("pid") or 0)
@@ -317,7 +324,7 @@ def project_state(section: str, area: str, worker: dict | None, claim: dict | No
         if claim is not None:
             if claim.get("reserved"):
                 return STATE_RESERVED, pid
-            return STATE_WORKING, pid
+            return STATE_IDLE_WORKER, pid
         return STATE_WAITING, pid
     if claim is not None and not claim.get("reserved"):
         return STATE_STARTING, pid      # место взято, воркер ещё не поднялся
@@ -327,13 +334,17 @@ def project_state(section: str, area: str, worker: dict | None, claim: dict | No
 
 
 def circle(registry: dict, worker_list: list[dict], claim_map: dict,
-           live_areas: set[str], basket: dict | None = None) -> list[dict]:
+           live_areas: set[str], basket: dict | None = None,
+           verdicts: dict | None = None) -> list[dict]:
     """Круг флота: состав (из реестра) и состояние каждого проекта.
 
     Порядок — по приоритету владельца: проекты с приоритетом идут первыми
     (меньший приоритет — раньше), остальные — в порядке реестра. Это тот же
     порядок, что у круга (`fleet_registry.circle_order`), только без корзины
     КАРМАНА: она читается по сети, а окно сеть не дёргает.
+
+    `basket` — живые промты разделов (`{раздел: {prompts, error}}`), `verdicts`
+    — вердикт сторожа по последней сессии области (`{область: вердикт}`).
     """
     workers_by_section = {item["section"]: item for item in worker_list}
     projects = [p for p in (registry.get("projects") or []) if isinstance(p, dict)]
@@ -358,10 +369,15 @@ def circle(registry: dict, worker_list: list[dict], claim_map: dict,
             "state": state,
             "worker_pid": pid,
             "note": str(project.get("note") or ""),
+            # Вердикт сторожа по последней сессии области — **словами
+            # сторожа** («готова», «управляющий», …). Нет вердикта — пусто:
+            # выдумывать классификацию нельзя (окно покажет «—»).
+            "session_verdict": str((verdicts or {}).get(area) or ""),
         }
-        prompts = _prompts_of(basket, section)
+        prompts, titles = _prompts_of(basket, section)
         if prompts is not None:
             item["prompts"] = prompts
+            item["prompts_titles"] = titles
         out.append(item)
     return out
 
@@ -379,27 +395,33 @@ def _priority(project: dict) -> int:
         return 0
 
 
-def _prompts_of(basket: dict | None, section: str) -> list[int] | None:
-    """Номера живых промтов раздела из корзины КАРМАНА.
+def _prompts_of(basket: dict | None, section: str) -> tuple[list[int] | None,
+                                                             list[str] | None]:
+    """Номера и заголовки живых промтов раздела из корзины КАРМАНА.
 
-    Корзина читается **по сети**, поэтому без неё поля `prompts` у проекта
+    Корзина читается **по сети**, поэтому без неё полей `prompts` у проекта
     просто нет: выдумывать номера промтов нельзя.
     """
     if basket is None:
-        return None
+        return None, None
     data = basket.get(section) or {}
     prompts = data.get("prompts") if isinstance(data, dict) else None
     if not isinstance(prompts, list):
-        return []
-    out: list[int] = []
+        return [], []
+    ids: list[int] = []
+    titles: list[str] = []
     for prompt in prompts:
         if not isinstance(prompt, dict):
             continue
         try:
-            out.append(int(prompt.get("id") or 0))
+            pid = int(prompt.get("id") or 0)
         except (TypeError, ValueError):
             continue
-    return [pid for pid in out if pid]
+        if not pid:
+            continue
+        ids.append(pid)
+        titles.append(str(prompt.get("title") or ""))
+    return ids, titles
 
 
 def current_turn(circle_items: list[dict]) -> str:
@@ -432,17 +454,48 @@ def process_view(path: Path) -> dict:
     return {"pid": pid, "alive": pid_alive(pid)}
 
 
-def snapshot(core: Any = None, basket: dict | None = None) -> dict:
+def sections_of(registry: dict) -> list[str]:
+    """Разделы круга из реестра (без повторов)."""
+    out: list[str] = []
+    for project in (registry.get("projects") or []):
+        if not isinstance(project, dict):
+            continue
+        section = str(project.get("section") or "").strip()
+        if section and section not in out:
+            out.append(section)
+    return out
+
+
+def areas_of(registry: dict) -> list[str]:
+    """Области круга из реестра (без повторов)."""
+    out: list[str] = []
+    for project in (registry.get("projects") or []):
+        if not isinstance(project, dict):
+            continue
+        area = str(project.get("area") or project.get("section") or "").strip()
+        if area and area not in out:
+            out.append(area)
+    return out
+
+
+def snapshot(core: Any = None, basket: dict | None = None,
+             verdicts: dict | None = None, registry: dict | None = None,
+             ready: int | None = None) -> dict:
     """Снимок флота для окна «МиниГен».
 
     Все значения JSON-совместимы: ни `Path`, ни `datetime`. Отсутствующий или
     битый файл не роняет команду — в `notes` объясняется, что не прочиталось.
+
+    `basket` — живые промты разделов (корзина КАРМАНА), `verdicts` — вердикты
+    сторожа по последним сессиям областей, `ready` — сколько PR круга готовы
+    к мержу (None ⇒ очередь ещё не считали — и в сводке её не будет).
     """
     notes: list[str] = []
     home = fleet_dir()
     slots = read_json(home / "slots.json", notes, "Слоты флота")
     state = read_json(home / "fleet-state.json", notes, "Состояние флота")
-    registry = read_json(registry_path(), notes, "Реестр круга")
+    if registry is None:
+        registry = read_json(registry_path(), notes, "Реестр круга")
 
     live = live_sessions(core)
     live_areas = {item["area"] for item in live}
@@ -458,6 +511,10 @@ def snapshot(core: Any = None, basket: dict | None = None) -> dict:
               % (len(live), limit))
     if not live:
         _note(notes, "Живых сессий на машине нет")
+    for section, data in (basket or {}).items():
+        error = str((data or {}).get("error") or "") if isinstance(data, dict) else ""
+        if error:
+            _note(notes, "Раздел %s: %s" % (section, error))
 
     manager = process_view(home / "manager.pid")
     watcher = process_view(home / "watcher.pid")
@@ -466,8 +523,9 @@ def snapshot(core: Any = None, basket: dict | None = None) -> dict:
     if not watcher["alive"]:
         _note(notes, "Смотритель флота не жив")
 
-    circle_items = circle(registry, worker_list, claim_map, live_areas, basket)
-    return {
+    circle_items = circle(registry, worker_list, claim_map, live_areas, basket,
+                          verdicts)
+    out = {
         "cap": limit,
         "live": len(live),
         "free": free,
@@ -479,3 +537,6 @@ def snapshot(core: Any = None, basket: dict | None = None) -> dict:
         "notes": notes,
         "turn": current_turn(circle_items),
     }
+    if ready is not None:
+        out["ready_to_merge"] = int(ready)
+    return out

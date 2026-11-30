@@ -70,6 +70,7 @@ import minigen_install as install_mod  # noqa: E402
 import minigen_repos as repos_mod      # noqa: E402
 import minigen_errors as errors_mod     # noqa: E402 — свои критические ошибки (#185)
 import minigen_fleet as fleet_mod       # noqa: E402 — флот: живые агенты и круг (30.11)
+import minigen_fleet_prompts as fleet_prompts_mod  # noqa: E402 — живые промты разделов (D-268)
 import minigen_review as review_mod     # noqa: E402 — очередь готовых PR круга (30.11)
 from minigen_agent import Agent, ModelUnavailable  # noqa: E402
 import minigen_agent as agent_mod  # noqa: E402 — системный промпт по умолчанию
@@ -2493,8 +2494,77 @@ class Bridge:
         отсутствующими или битыми — тогда команда отдаёт значения по
         умолчанию, а в `notes` — человеческое пояснение (вкладка «Флот»
         показывает эти пояснения, а не молчит).
+
+        ⚠️ Живые промты разделов читаются **по токену раздела** (D-268):
+        колонка «Промты» была пустой, потому что корзину никто не приносил.
+        Значения токенов наружу не уходят — только номера промтов.
         """
-        return fleet_mod.snapshot(self.core)
+        registry = fleet_mod.read_json(fleet_mod.registry_path(), None,
+                                       "Реестр круга")
+        basket = self._fleet_basket(registry)
+        verdicts = self._fleet_verdicts(registry)
+        return fleet_mod.snapshot(self.core, basket, verdicts, registry,
+                                  self._review_ready())
+
+    def _fleet_basket(self, registry: dict[str, Any]) -> dict[str, Any]:
+        """Живые промты разделов круга — по токену раздела (D-268).
+
+        ⚠️ Канал может не ответить (нет токена, сеть, сервис) — тогда у
+        раздела пустой список промтов и человеческое пояснение в `notes`.
+        """
+        sections = fleet_mod.sections_of(registry)
+        if not sections:
+            return {}
+        try:
+            return fleet_prompts_mod.read_basket(sections)
+        except Exception as exc:  # noqa: BLE001 — канал не ответил
+            return {section: {"prompts": [],
+                              "error": "канал промтов не ответил (%s)" % exc}
+                    for section in sections}
+
+    def _fleet_verdicts(self, registry: dict[str, Any]) -> dict[str, str]:
+        """Вердикт сторожа по последней сессии каждой области круга.
+
+        ⚠️ Классификация **готовая** — сторожа (`minimax-sessionwatch.py`),
+        а не придуманная здесь: слов «работает»/«готова»/«управляющий» в
+        программе уже есть, и второй словарь разошёлся бы с ним.
+        """
+        out: dict[str, str] = {}
+        try:
+            known = {str(area.get("slug") or ""): area
+                     for area in (self.core.areas() or [])}
+        except Exception:  # noqa: BLE001 — области не прочитались
+            return out
+        for area in fleet_mod.areas_of(registry):
+            item = known.get(area)
+            if not item:
+                continue
+            verdicts = state.session_verdicts(self.mods, item)
+            if not verdicts:
+                continue
+            last = max(verdicts,
+                       key=lambda v: int(v.get("updated_at_ms") or 0))
+            out[area] = str(last.get("verdict") or "")
+        return out
+
+    def _review_ready(self) -> int | None:
+        """Сколько PR круга готовы к мержу — **если очередь уже посчитана**.
+
+        ⚠️ Очередь PR — это восемь вызовов `gh`, а вкладка «Флот» обновляется
+        каждые десять секунд: считать её там было бы дорого. Поэтому число
+        берётся из уже посчитанной очереди, а если её ещё нет — поля в
+        сводке не будет вовсе (лучше не показать, чем показать пустое).
+        """
+        cached = self._review_cache or {}
+        data = cached.get("data") or {}
+        if not data:
+            return None
+        if time.time() - float(cached.get("at") or 0) >= REVIEW_CACHE_TTL:
+            return None
+        try:
+            return int(data.get("ready") or 0)
+        except (TypeError, ValueError):
+            return None
 
     # ──────────────────────────────────────── очередь готовых PR круга
     def _review_queue(self, force: bool = False) -> dict[str, Any]:
