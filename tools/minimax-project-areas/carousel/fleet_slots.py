@@ -48,6 +48,27 @@ CLAIM_TTL_SEC = 900
 #: Зависшая блокировка (процесс убили) — забираем через столько.
 LOCK_STALE_SEC = 60
 
+#: Состояние смены Мозга — там видно, ждёт ли заявка оператора.
+SHIFT_STATE = Path.home() / ".minimax-areas" / "p-brain2" / "night-mode.json"
+
+
+def operator_request_pending() -> bool:
+    """Ждёт ли заявка оператора (§12.2: заявка оператора — вне очереди).
+
+    Пока заявка ждёт, место освобождения достаётся ей: круг уступает, и его
+    воркер тоже не берёт слот.
+    """
+    try:
+        st = json.loads(SHIFT_STATE.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    for project in (st.get("projects") or {}).values():
+        if not isinstance(project, dict):
+            continue
+        if (project.get("operator") or {}).get("state") == "pending":
+            return True
+    return False
+
 
 # ────────────────────────────────────────────────────────── хранилище
 

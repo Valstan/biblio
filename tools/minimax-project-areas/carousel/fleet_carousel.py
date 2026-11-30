@@ -246,28 +246,6 @@ def fill_maintenance(registry: dict, basket: dict, st: dict, now: float) -> int:
 
 # ────────────────────────────────────────────────────────── воркеры
 
-#: Состояние смены Мозга — там видно, ждёт ли заявка оператора.
-SHIFT_STATE = Path.home() / ".minimax-areas" / "p-brain2" / "night-mode.json"
-
-
-def operator_request_pending() -> bool:
-    """Ждёт ли заявка оператора (§12.2: заявка оператора — вне очереди).
-
-    Пока заявка ждёт, круг уступает освободившееся место: заявка оператора
-    приоритетнее круга.
-    """
-    try:
-        st = json.loads(SHIFT_STATE.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return False
-    for project in (st.get("projects") or {}).values():
-        if not isinstance(project, dict):
-            continue
-        if (project.get("operator") or {}).get("state") == "pending":
-            return True
-    return False
-
-
 def worker_state(section: str) -> dict:
     """Состояние воркера проекта (его файл состояния)."""
     path = LOCAL / ("fleet-carousel-%s-state.json" % section)
@@ -383,11 +361,14 @@ def run_once(registry: dict, st: dict) -> dict:
     # Кому место сейчас, а чьё место дальше: круг резервирует один ход вперёд,
     # иначе место освобождения забирает карусель со своей очередью, а проекты
     # круга (ждущие с 28.11) не дождались бы очереди никогда.
-    plan = waiting[:max(1, free)]
+    # Заявка оператора — вне очереди (§12.2): пока она ждёт, круг не берёт
+    # место и не поднимает воркера.
+    operator_wait = slots_mod.operator_request_pending()
+    plan = waiting[:max(1, free)] if not operator_wait else []
     turn = waiting[len(plan):len(plan) + 1]
 
     reserved = set()
-    if turn and not operator_request_pending():
+    if turn and not operator_wait:
         proj = registry_mod.project(registry, turn[0])
         if slots_mod.reserve(turn[0], area=proj.get("area") or ""):
             reserved.add(turn[0])
