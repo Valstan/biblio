@@ -1001,6 +1001,49 @@ def live_delivery(bin_dir: Path | None = None) -> tuple[bool, str]:
     return True, "доставка многострочного текста — через stdin"
 
 
+#: Признак того, что перенос нитки **переживает обрезку** текста запроса:
+#: тело паспорта пишется файлом, а первая строка промта — адрес этого файла.
+TRANSFER_MARKER = "write_passport_file"
+TRANSFER_POINTER = "passport_pointer"
+
+
+def live_transfer(bin_dir: Path | None = None) -> tuple[bool, str]:
+    """Переживает ли перенос нитки обрезку текста запроса.
+
+    ⚠️ Живой случай 30.11 (повторялось **четырежды за сутки**): перенос
+    доставляет текст запроса через командную строку, а cmd.exe режет
+    позиционный аргумент по первому переводу строки ⇒ новая сессия получает
+    только заголовок паспорта (31 знак), тело — нет. Починка через stdin
+    (`stdin_text`) живёт в репозитории, но **не на машине**.
+
+    Устойчивая форма: тело паспорта лежит **файлом**, а первая строка промта —
+    **адрес** файла (одна строка ⇒ обрезка ей не вредит). Работает и на старом
+    ядре ⇒ перенос перестаёт зависеть от раскатки.
+    """
+    root = Path(bin_dir) if bin_dir else BIN
+    thread_path = root / "minigen_thread.py"
+    watch_path = root / "minimax-sessionwatch.py"
+    if not thread_path.is_file():
+        return False, "на боевом месте нет модуля паспорта (%s)" % thread_path
+    if not watch_path.is_file():
+        return False, "на боевом месте нет сторожа сессий"
+    try:
+        thread_src = thread_path.read_text(encoding="utf-8", errors="replace")
+        watch_src = watch_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return False, "файлы не читаются: %s" % exc
+    if TRANSFER_POINTER not in thread_src:
+        return False, ("живой модуль паспорта не умеет собирать адрес тела "
+                       "(%s) ⇒ перенос нитки теряется при обрезке текста запроса"
+                       % TRANSFER_POINTER)
+    if TRANSFER_MARKER not in watch_src:
+        return False, ("живой сторож не пишет тело паспорта файлом (%s) ⇒ "
+                       "перенос нитки теряется при обрезке текста запроса"
+                       % TRANSFER_MARKER)
+    return True, ("перенос переживает обрезку: тело паспорта — файлом, "
+                  "первая строка — адрес")
+
+
 def live_drift(ref: str = "origin/master", bin_dir: Path | None = None,
                reader=None) -> list[dict]:
     """Расхождение боевого места с эталоном — **только чтение**."""
@@ -1035,6 +1078,7 @@ def check_live(ref: str = "origin/master", bin_dir: Path | None = None) -> dict:
     root = Path(bin_dir) if bin_dir else BIN
     files = live_drift(ref, root)
     delivery_ok, why = live_delivery(root)
+    transfer_ok, transfer_why = live_transfer(root)
     drifted = [f["name"] for f in files if f["state"] in ("отстаёт", "нет")]
     target = target_hash(ref)
 
@@ -1063,8 +1107,9 @@ def check_live(ref: str = "origin/master", bin_dir: Path | None = None) -> dict:
 
     return {"ref": ref, "target": target, "files": files, "drifted": drifted,
             "delivery_ok": delivery_ok, "delivery_why": why,
+            "transfer_ok": transfer_ok, "transfer_why": transfer_why,
             "installed": installed, "bundle": bundle, "bundle_state": bundle_state,
-            "stale": bool(drifted) or not delivery_ok}
+            "stale": bool(drifted) or not delivery_ok or not transfer_ok}
 
 
 def print_live_check(report: dict) -> None:
@@ -1082,6 +1127,11 @@ def print_live_check(report: dict) -> None:
         print("   ок — %s" % report["delivery_why"])
     else:
         print("   ⚠️ %s" % report["delivery_why"])
+    print("--- перенос нитки (паспорт) ---")
+    if report.get("transfer_ok"):
+        print("   ок — %s" % report["transfer_why"])
+    else:
+        print("   ⚠️ %s" % report.get("transfer_why"))
     print("--- программа ---")
     print("   установлена: %s" % (report.get("installed") or "версия неизвестна"))
     print("   бандл окна в дереве: %s — %s" % (report.get("bundle") or "без метки",
