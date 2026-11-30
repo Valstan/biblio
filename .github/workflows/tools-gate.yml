@@ -98,6 +98,8 @@ jobs:
         run: python3 tools/minimax-project-areas/test_agent_chat_areas.py
       - name: Приёмка доставки паспорта нитки (живой случай 30.11 — тело паспорта обрезалось)
         run: python3 tools/minimax-project-areas/test_thread_prompt_delivery.py
+      - name: Приёмка «перенос нитки переживает обрезку» (живой случай 30.11 — четвёртый раз подряд)
+        run: python3 tools/minimax-project-areas/test_passport_delivery_robust.py
       - name: Приёмка сверки боевого места (живой случай 30.11 — правка слита, а машина не раскатана)
         run: python3 tools/minimax-project-areas/test_rollout_check.py
       - name: Приёмка «переключатель режима запуска агента» (промт #283)
