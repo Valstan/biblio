@@ -56,6 +56,10 @@ LOCAL = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\valstan\AppData\Local")) 
 STATE_FILE = FLEET_HOME / "fleet-state.json"
 LOG_FILE = FLEET_HOME / "fleet-carousel.log"
 PROJECTS_DIR = FLEET_HOME / "projects"
+#: Файл с pid управляющего: строка запуска у запускалки и у самого управляющего
+#: разная (`fleet-carousel.py` против `fleet_carousel.py`), и по ней одного
+#: процесса не отличить от воркера проекта.
+MANAGER_PID_FILE = FLEET_HOME / "manager.pid"
 WORKER = HERE / "project_carousel.py"
 
 #: Как часто смотрим на корзину и место (сек).
@@ -144,9 +148,23 @@ def pid_alive(pid: int) -> bool:
 
 
 def supervisor_alive() -> bool:
-    """Есть ли уже работающий Управляющий флотом (дубль не поднимаем)."""
+    """Есть ли уже работающий Управляющий флотом (дубль не поднимаем).
+
+    ⚠️ Строка запуска у двух файлов разная: запускалка — `fleet-carousel.py`,
+    сам управляющий — `fleet_carousel.py`. Поиск только по одному имени видел
+    «нет управляющего» ⇒ смотритель поднимал нового каждые 90 секунд
+    (живой случай 30.11). Поэтому сперва — файл с pid, и только потом строка
+    запуска, где отсекаются воркеры проектов и сам смотритель.
+    """
+    try:
+        pid = int(MANAGER_PID_FILE.read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        pid = 0
+    if pid and pid != os.getpid() and pid_alive(pid):
+        return True
     ps = ("(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-          "Where-Object { $_.CommandLine -like '*fleet-carousel.py*' -and "
+          "Where-Object { $_.CommandLine -like '*fleet*carousel*.py*' -and "
+          "$_.CommandLine -notlike '*project_carousel*' -and "
           "$_.CommandLine -notlike '*--watch*' -and "
           "$_.ProcessId -ne %d } | Measure-Object).Count" % os.getpid())
     try:
@@ -400,6 +418,11 @@ def main() -> int:
         log("управляющий флотом уже работает — второй не запускаю")
         return 0
 
+    try:
+        FLEET_HOME.mkdir(parents=True, exist_ok=True)
+        MANAGER_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
     log("=== управляющий флотом запущен (круг: %s) ==="
         % ", ".join(registry_mod.sections(registry)))
     while True:
