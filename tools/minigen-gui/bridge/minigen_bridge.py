@@ -72,6 +72,7 @@ import minigen_errors as errors_mod     # noqa: E402 — свои критиче
 import minigen_fleet as fleet_mod       # noqa: E402 — флот: живые агенты и круг (30.11)
 import minigen_fleet_prompts as fleet_prompts_mod  # noqa: E402 — живые промты разделов (D-268)
 import minigen_review as review_mod     # noqa: E402 — очередь готовых PR круга (30.11)
+import minigen_questions as questions_mod  # noqa: E402 — вопросы владельца (30.11)
 import minigen_machine as machine_mod   # noqa: E402 — нагрузка машины и стек Сарафана (30.11)
 from minigen_agent import Agent, ModelUnavailable  # noqa: E402
 import minigen_agent as agent_mod  # noqa: E402 — системный промпт по умолчанию
@@ -602,9 +603,15 @@ class Bridge:
             # (заказ владельца 30.11: «где мне смотреть, какие агенты
             # запущены и работают?»)
             "fleet.status": self.cmd_fleet_status,
-            # очередь готовых PR круга (вкладка «На проверку»): **только
-            # чтение** — `gh pr list`, без мержа и без закрытия
+            # очередь готовых PR круга (вкладка «На проверку»): `gh pr list`,
+            # без мержа и без закрытия
             "review.queue": self.cmd_review_queue,
+            # слияние PR круга — **по кнопке владельца** (вкладка «На
+            # проверку»): squash, без `--admin` и без `--delete-branch`
+            "review.merge": self.cmd_review_merge,
+            # вопросы владельца (вкладка «Вопросы»): список и ответ кнопкой
+            "questions.list": self.cmd_questions_list,
+            "questions.answer": self.cmd_questions_answer,
             # нагрузка машины, кто чем грузит, стек Сарафана и все живые
             # агенты (заказ владельца 30.11: «в МиниГене бардак… где искать
             # правду непонятно… кто чем грузит комп»)
@@ -624,9 +631,15 @@ class Bridge:
     # отчётов» только забил бы его шумом.
     # ⚠️ `review.queue` — то же самое: вкладка «На проверку» спрашивает
     # очередь PR по таймеру.
+    # ⚠️ `questions.list` и `questions.answer` — вкладка «Вопросы» спрашивает
+    # вопросы по таймеру, а ответ — кнопкой: в «ящике отчётов» они были бы
+    # шумом (то же, что у `fleet.status`).
+    # ⚠️ `review.merge` в список **не** входит: мёрж — действие, и его надо
+    # видеть в отчётах.
     NO_REPORT_CMDS = ("chat.", "reports.", "update.status",
                      "agents.list", "karman.status", "prompts.list",
-                     "fleet.status", "review.queue", "machine.status")
+                     "fleet.status", "review.queue", "machine.status",
+                     "questions.list", "questions.answer")
 
     def dispatch(self, cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         handler = self.handlers.get(cmd)
@@ -2617,6 +2630,50 @@ class Bridge:
         ничего не сливает и не закрывает, она только читает.
         """
         return self._review_queue()
+
+    def cmd_review_merge(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Слить PR круга — **по кнопке владельца** (вкладка «На проверку»).
+
+        ⚠️ Решение остаётся за человеком: мёржит он сам, кнопкой в окне.
+        Программа проверяет перед мержем и отказывает с причиной: PR не из
+        круга, PR не открыт, проверки CI не зелёные.
+
+        ⚠️ Мерж — **только squash**, без `--admin` и без `--delete-branch`:
+        ветку сносит человек руками (канон проекта).
+        """
+        repo = str(args.get("repo") or "")
+        try:
+            number = int(args.get("number") or 0)
+        except (TypeError, ValueError):
+            number = 0
+        registry = fleet_mod.read_json(fleet_mod.registry_path(), None,
+                                       "Реестр круга")
+        return review_mod.merge(repo, number, registry)
+
+    # ──────────────────────────────────────────────────── вопросы владельца
+    def cmd_questions_list(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Вопросы владельца: открытые и решённые (файл на машине).
+
+        ⚠️ Файла нет или он битый — честный пустой список и причина в
+        `note`: выдуманных вопросов не бывает.
+        """
+        try:
+            return questions_mod.questions_list()
+        except Exception as exc:  # noqa: BLE001
+            return {"questions": [], "error": "вопросы не прочитаны: %s" % exc}
+
+    def cmd_questions_answer(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Ответить на вопрос владельца (кнопка во вкладке «Вопросы»).
+
+        ⚠️ Ответ обязан быть **ровно одним** из вариантов вопроса: иначе —
+        отказ с понятной причиной, а файл не трогаем.
+        """
+        try:
+            return questions_mod.questions_answer(
+                str(args.get("id") or ""), str(args.get("answer") or ""))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "question": {},
+                    "error": "ответ не записан: %s" % exc}
 
     # ────────────────────────────────────────────── «Хранилище промтов»
     def _prompt_store(self) -> Any:

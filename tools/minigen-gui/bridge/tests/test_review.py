@@ -10,10 +10,16 @@
 - **PR с пометкой промта КАРМАНА** — номер промта виден;
 - **недоступный репозиторий не роняет список**: проект помечается «не
   прочитан» с причиной, а остальные проекты в списке остаются;
-- **только чтение**: команда не пишет в GitHub (никаких `merge`/`close`).
+- **только чтение**: команда не пишет в GitHub (никаких `merge`/`close`);
+- **слив по кнопке владельца** (`review.merge`): чужой репозиторий, не
+  открытый PR и незелёный CI — отказ с причиной; зелёный PR — слив;
+  в вызове `gh` нет `--admin` и нет `--delete-branch`, мёрж — squash.
 
 ⚠️ **Сети в тестах нет**: вызов `gh` подменяется через `unittest.mock.patch`
-функции `minigen_review.run_gh` — сам `gh` не запускается никогда.
+функции `minigen_review.run_gh` — сам `gh` не запускается никогда. Слив
+проверяется на подменённой функции `run_gh_merge` (и на подменённом
+`subprocess.run`, когда проверяем сам вызов `gh`): **ничего не мёржится и
+в сеть никто не ходит**.
 """
 
 from __future__ import annotations
@@ -195,3 +201,152 @@ def test_empty_registry_gives_empty_queue():
     assert out["total"] == 0
     assert out["ready"] == 0
     assert out["notes"], "о пустой очереди сказано словами"
+
+
+# ────────────────────────────────────────────── слияние PR (кнопка владельца)
+
+def _merge_registry():
+    """Реестр круга с одним проектом."""
+    return _registry({"section": "trener", "repo": "Valstan/trener"})
+
+
+def _green_runner(number=1):
+    """Подмена чтения GitHub: один открытый PR с зелёным CI."""
+    def runner(repo):
+        return True, [_pr(number=number, checks=[_check("gate")])], ""
+    return runner
+
+
+def test_merge_refuses_foreign_repo():
+    """Репозиторий не из круга — отказ с причиной, мёржа не было."""
+    called = []
+
+    def merger(repo, number):
+        called.append((repo, number))
+        return True, ""
+
+    out = review.merge("Valstan/чужая", 1, _merge_registry(),
+                       runner=_green_runner(), merger=merger)
+
+    assert out["ok"] is False
+    assert out["merged"] is False
+    assert "не из круга" in out["error"]
+    assert called == [], "чужой репозиторий мёржить нельзя"
+
+
+def test_merge_refuses_closed_or_missing_pr():
+    """PR не открыт — отказ с причиной, мёржа не было."""
+    called = []
+
+    def merger(repo, number):
+        called.append((repo, number))
+        return True, ""
+
+    out = review.merge("Valstan/trener", 7, _merge_registry(),
+                       runner=_green_runner(number=1), merger=merger)
+
+    assert out["ok"] is False
+    assert out["merged"] is False
+    assert "не открыт" in out["error"]
+    assert called == []
+
+
+def test_merge_refuses_not_green_ci():
+    """Проверки CI не зелёные — отказ с причиной, мёржа не было."""
+    called = []
+
+    def merger(repo, number):
+        called.append((repo, number))
+        return True, ""
+
+    def red_runner(repo):
+        return True, [_pr(number=1, checks=[_check("gate", conclusion="FAILURE")])], ""
+
+    out = review.merge("Valstan/trener", 1, _merge_registry(),
+                       runner=red_runner, merger=merger)
+
+    assert out["ok"] is False
+    assert out["merged"] is False
+    assert "не зелёные" in out["error"]
+    assert called == [], "красный CI мёржить нельзя"
+
+
+def test_merge_refuses_pr_without_checks():
+    """У PR нет проверок — зелёным считать нечего, мёржа не было."""
+    called = []
+
+    def merger(repo, number):
+        called.append((repo, number))
+        return True, ""
+
+    def empty_runner(repo):
+        return True, [_pr(number=1, checks=[])], ""
+
+    out = review.merge("Valstan/trener", 1, _merge_registry(),
+                       runner=empty_runner, merger=merger)
+
+    assert out["ok"] is False
+    assert "не зелёные" in out["error"]
+    assert called == []
+
+
+def test_merge_success_calls_merger():
+    """Зелёный PR круга — слив: squash, ссылка на PR, без ошибки."""
+    calls = []
+
+    def merger(repo, number):
+        calls.append((repo, number))
+        return True, ""
+
+    out = review.merge("Valstan/trener", 42, _merge_registry(),
+                       runner=_green_runner(number=42), merger=merger)
+
+    assert out["ok"] is True
+    assert out["merged"] is True
+    assert out["error"] == ""
+    assert calls == [("Valstan/trener", 42)]
+    assert out["pr"]["number"] == 42
+    assert out["pr"]["repo"] == "Valstan/trener"
+    assert out["pr"]["url"] == "https://github.com/Valstan/trener/pull/42"
+
+
+def test_merge_reports_gh_failure():
+    """`gh` не слил — честная причина, а не «не получилось»."""
+    def merger(repo, number):
+        return False, "GraphQL: Branch is not mergeable"
+
+    out = review.merge("Valstan/trener", 42, _merge_registry(),
+                       runner=_green_runner(number=42), merger=merger)
+
+    assert out["ok"] is False
+    assert out["merged"] is False
+    assert "not mergeable" in out["error"]
+
+
+def test_gh_merge_command_is_squash_without_admin_and_delete_branch():
+    """В вызове `gh`: squash, без `--admin` и без `--delete-branch`."""
+    captured = {}
+
+    class Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        return Result()
+
+    with patch.object(review.subprocess, "run", side_effect=fake_run):
+        ok, reason = review.run_gh_merge("Valstan/trener", 42)
+
+    cmd = captured["cmd"]
+    assert ok is True
+    assert reason == ""
+    assert cmd[:2] == ["gh", "pr"]
+    assert "merge" in cmd
+    assert "--squash" in cmd, "мёрж — только squash"
+    assert "--admin" not in cmd, "обход правил не делаем"
+    assert "--delete-branch" not in cmd, "ветку сносит человек руками"
+    assert "--merge" not in cmd and "--rebase" not in cmd
+    assert "42" in cmd
+    assert "Valstan/trener" in cmd

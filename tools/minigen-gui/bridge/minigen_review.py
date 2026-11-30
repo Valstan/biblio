@@ -1,9 +1,9 @@
-"""Очередь открытых PR круга — только чтение (вкладка «На проверку»).
+"""Очередь открытых PR круга и слияние PR по кнопке владельца (вкладка «На проверку»).
 
 Заказ владельца (30.11): вкладка «На проверку» — сколько готовых PR ждут
 решения. Круг флота готовит PR по промтам КАРМАНА, а **решение о мерже и
-выкладке — за владельцем**: поэтому здесь нет ни кнопки «слить», ни кнопки
-«закрыть».
+выкладке — за владельцем**: поэтому закрыть PR программа не умеет и не
+умеет закрывать.
 
 Что модуль делает:
 
@@ -12,11 +12,19 @@
 - по каждому проекту спрашивает GitHub **только чтением**:
   `gh pr list --repo <owner/name> --state open --json ...`;
 - разбирает ответ: проверки CI, состояние проверок, пометка промта КАРМАНА
-  в теле PR.
+  в теле PR;
+- **сливает PR по кнопке владельца** (`review.merge`): только PR круга,
+  только открытый, только с зелёным CI, только squash.
 
-⚠️ **Только чтение.** Здесь нет ни `gh pr merge`, ни `gh pr close`, ни
-деплоя: команда отвечает на вопрос «что уже готово», а решение принимает
-человек.
+⚠️ **Мерж — решение владельца.** Сливает **человек**, кнопкой в окне.
+Автоматического мержа здесь нет: команда зовётся только из этой кнопки.
+
+⚠️ **Проверки до мержа** (каждая — с честной причиной отказа): репозиторий
+из круга (реестр — единственный источник), PR открыт, все проверки CI
+зелёные.
+
+⚠️ **Канон проекта в самом вызове `gh`:** никаких `--admin` и никакого
+`--delete-branch` (ветку сносит человек руками). Мерж — **только squash**.
 
 ⚠️ **Устойчивость.** Недоступный репозиторий или сорванный `gh` **не роняют
 весь список**: этот проект помечается «не прочитан» — с причиной словами.
@@ -117,6 +125,78 @@ def run_gh(repo: str) -> tuple[bool, list[dict[str, Any]], str]:
     if not isinstance(data, list):
         return False, [], "ответ gh — не список PR"
     return True, [item for item in data if isinstance(item, dict)], ""
+
+
+# ────────────────────────────────────────────── слияние PR (кнопка владельца)
+
+def circle_repos(registry: dict[str, Any]) -> list[str]:
+    """Репозитории круга — из реестра (единственный источник состава).
+
+    ⚠️ Свой список проектов здесь не заводится: круг — это реестр
+    (`fleet.json` в репозитории Мозга).
+    """
+    out: list[str] = []
+    for project in (registry.get("projects") or []):
+        if not isinstance(project, dict):
+            continue
+        repo = str(project.get("repo") or "").strip()
+        if repo and repo.lower() not in [item.lower() for item in out]:
+            out.append(repo)
+    return out
+
+
+def repo_in_circle(repo: str, registry: dict[str, Any]) -> bool:
+    """Репозиторий из круга? Чужой репозиторий мёржить нельзя."""
+    target = repo_owner_repo(repo).strip().lower()
+    if not target:
+        return False
+    return any(repo_owner_repo(item).strip().lower() == target
+               for item in circle_repos(registry))
+
+
+def pr_url(repo: str, number: int) -> str:
+    """Ссылка на PR — по правилу GitHub (`owner/name` + номер)."""
+    target = repo_owner_repo(repo)
+    try:
+        num = int(number or 0)
+    except (TypeError, ValueError):
+        num = 0
+    return "https://github.com/%s/pull/%d" % (target, num)
+
+
+def run_gh_merge(repo: str, number: int) -> tuple[bool, str]:
+    """Слить PR (squash) — **отдельная маленькая функция**.
+
+    ⚠️ Её подменяют в тестах: настоящий `gh pr merge` в тестах не зовётся
+    никогда (сети в тестах быть не должно).
+
+    ⚠️ **Канон проекта в самом вызове:** без `--admin` (обход правил не
+    делаем) и без `--delete-branch` (ветку сносит человек руками). Мерж —
+    **только squash**.
+    """
+    target = repo_owner_repo(repo)
+    if not target:
+        return False, "не указан репозиторий"
+    try:
+        num = int(number or 0)
+    except (TypeError, ValueError):
+        return False, "не указан номер PR"
+    cmd = ["gh", "pr", "merge", str(num), "--repo", target, "--squash"]
+    try:
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=GH_TIMEOUT,
+            creationflags=_NO_WINDOW)
+    except FileNotFoundError:
+        return False, "gh не найден в PATH"
+    except subprocess.TimeoutExpired:
+        return False, "gh не ответил за %d с" % GH_TIMEOUT
+    except OSError as exc:
+        return False, str(exc)
+    if res.returncode != 0:
+        reason = _first_line(res.stderr) or _first_line(res.stdout)
+        return False, reason or ("gh вернул код %d" % res.returncode)
+    return True, ""
 
 
 def check_status(item: dict[str, Any]) -> str:
@@ -271,3 +351,90 @@ def _notes(items: list[dict[str, Any]], unreadable: list[dict[str, str]]) -> lis
     if not items and not unreadable:
         out.append("Открытых PR в круге нет")
     return out
+
+
+# ─────────────────────────────────────────────── слияние PR (решение владельца)
+
+def _pr_info(repo: str, number: int, pr: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Сведения о PR — для ответа моста (что именно сливали)."""
+    data = pr if isinstance(pr, dict) else {}
+    return {
+        "repo": repo_owner_repo(repo),
+        "number": int(number or 0),
+        "title": str(data.get("title") or ""),
+        "url": pr_url(repo, number),
+    }
+
+
+def merge(repo: str, number: int, registry: dict[str, Any],
+          runner: Callable[[str], tuple[bool, list, str]] | None = None,
+          merger: Callable[[str, int], tuple[bool, str]] | None = None) -> dict[str, Any]:
+    """Слить PR круга — по кнопке владельца.
+
+    Возвращает `{"ok": bool, "merged": bool, "error": str, "pr": {...}}`.
+
+    ⚠️ **Проверки до мержа** (каждая отказывает с честной причиной):
+
+    1. репозиторий обязан быть **из круга** (реестр — единственный источник);
+    2. PR обязан быть **открытым**;
+    3. все проверки CI обязаны быть **зелёными** (без проверок зелёным
+       считать нечего).
+
+    ⚠️ `runner` — чтение GitHub (тот же `gh pr list`, что у очереди), а
+    `merger` — сам мёрж (`gh pr merge --squash`). Их подменяют в тестах:
+    сети в тестах быть не должно, а мёржить в тестах нельзя **тем более**.
+    """
+    runner = runner or run_gh
+    merger = merger or run_gh_merge
+    target = repo_owner_repo(repo)
+    try:
+        num = int(number or 0)
+    except (TypeError, ValueError):
+        num = 0
+    if not target or num <= 0:
+        return {"ok": False, "merged": False,
+                "error": "не указан репозиторий или номер PR", "pr": {}}
+    if not repo_in_circle(target, registry):
+        return {"ok": False, "merged": False,
+                "error": "репозиторий %s не из круга — мёржить нельзя" % target,
+                "pr": {}}
+
+    try:
+        ok, data, reason = runner(target)
+    except Exception as exc:  # noqa: BLE001 — чужой сбой — не наш отказ
+        ok, data, reason = False, [], str(exc)
+    if not ok:
+        return {"ok": False, "merged": False,
+                "error": reason or "репозиторий не прочитан",
+                "pr": _pr_info(target, num)}
+
+    pr: dict[str, Any] | None = None
+    for item in (data or []):
+        if not isinstance(item, dict):
+            continue
+        try:
+            item_number = int(item.get("number") or 0)
+        except (TypeError, ValueError):
+            item_number = 0
+        if item_number == num:
+            pr = item
+            break
+    if pr is None:
+        return {"ok": False, "merged": False,
+                "error": "PR #%d в %s не открыт" % (num, target),
+                "pr": _pr_info(target, num)}
+
+    checks = checks_of(pr)
+    ci_state = ci_state_of(checks)
+    if ci_state != CI_GREEN or not checks:
+        return {"ok": False, "merged": False,
+                "error": "проверки CI не зелёные (%s) — мёржить нельзя" % ci_state,
+                "pr": _pr_info(target, num, pr)}
+
+    ok, reason = merger(target, num)
+    if not ok:
+        return {"ok": False, "merged": False,
+                "error": reason or "gh не слил PR",
+                "pr": _pr_info(target, num, pr)}
+    return {"ok": True, "merged": True, "error": "",
+            "pr": _pr_info(target, num, pr)}

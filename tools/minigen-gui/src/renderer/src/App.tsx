@@ -19,6 +19,7 @@ import CuttingsTab from './tabs/CuttingsTab'
 import AgentsTab from './tabs/AgentsTab'
 import FleetTab from './tabs/FleetTab'
 import ReviewTab from './tabs/ReviewTab'
+import QuestionsTab from './tabs/QuestionsTab'
 import PromptsTab from './tabs/PromptsTab'
 import SettingsTab from './tabs/SettingsTab'
 import UpdateTab from './tabs/UpdateTab'
@@ -426,8 +427,11 @@ export default function App() {
             машине, какие и где свободные места. */}
         {tab === 'fleet' && <FleetTab />}
         {/* ⚠️ «На проверку» (заказ владельца 30.11): очередь открытых PR
-            круга. ⚠️ Кнопок мержа нет — мерж и выкладка решает владелец. */}
+            круга. Кнопка «Слить» есть, но нажимает её **владелец**. */}
         {tab === 'review' && <ReviewTab />}
+        {/* ⚠️ «Вопросы» (заказ владельца 30.11): открытые вопросы к
+            владельцу и ответ кнопкой — без чата с агентом. */}
+        {tab === 'questions' && <QuestionsTab />}
         {tab === 'stats' && <StatsTab run={run} busy={busy} />}
         {tab === 'network' && <NetworkTab snapshot={snapshot} run={run} busy={busy} />}
         {tab === 'chat' && <ChatTab />}
