@@ -12,6 +12,16 @@ import {
   type AreaSortKey
 } from './areas-sort'
 import { DRIVER_BUTTONS, driverHint, driverPosition, driverSwitchFailed, driverSwitchNote } from './driver-view'
+import {
+  LAUNCH_OPTIONS,
+  launchConfirmText,
+  launchHint,
+  launchLabel,
+  launchModeOfArea,
+  launchSwitchFailed,
+  launchSwitchNote,
+  normalizeLaunchMode
+} from './launch-view'
 import ActionRow from './ActionRow'
 import { areaActions, chatActions } from './agent-actions'
 import {
@@ -89,15 +99,19 @@ export default function AgentsTab({
   // Сортировка по клику на шапку столбца (заказ владельца 24.11).
   // По умолчанию — по статусу «Работает», работающие сверху.
   const [sort, setSort] = useState(DEFAULT_AREA_SORT)
+  /** Режим запуска агента **по умолчанию** (машинная настройка, #283). */
+  const [defaultMode, setDefaultMode] = useState('')
 
   const load = useCallback(async () => {
     try {
-      const [agents, karman] = await Promise.all([
+      const [agents, karman, modes] = await Promise.all([
         api.agentsList(),
-        api.karmanStatus().catch(() => null)
+        api.karmanStatus().catch(() => null),
+        api.agentsLaunchModes('').catch(() => null)
       ])
       setRegistry(agents)
       setChannel(karman)
+      if (modes?.default) setDefaultMode(modes.default)
       setNote('')
     } catch (err) {
       setNote(`агентов не принесли: ${String((err as Error).message || err)}`)
@@ -228,6 +242,28 @@ export default function AgentsTab({
         <div className="muted small ellipsis" title={details}>
           {details}
         </div>
+        {/* ⚠️ Промт КАРМАНА #283: переключатель режима запуска агента —
+            **свой десктоп / вкладка в «МиниГене» / вовсе без окна**. Он в
+            ячейке агента, а не отдельной колонкой: строка и так узкая
+            (заказ владельца 29.11). */}
+        <label className="launch-cell" title={launchHint(launchModeOfArea(row.live, defaultMode))}>
+          запуск:
+          <select
+            className="launch-select"
+            value={String(row.live?.launch ?? '')}
+            disabled={busy || working}
+            onChange={(event) => void changeLaunch(row, event.target.value)}
+          >
+            <option value="">
+              по умолчанию ({launchLabel(defaultMode)})
+            </option>
+            {LAUNCH_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
         {row.missing.length > 0 && (
           <div className="small warn-line">в манифесте нет: {row.missing.join(', ')}</div>
         )}
@@ -307,39 +343,37 @@ export default function AgentsTab({
   }
 
   /**
-   * Запуск агента: **где** он будет работать (заказ владельца 28.11).
+   * Запуск агента: **в том режиме, который выбран для области**
+   * (промт КАРМАНА #283).
    *
-   * - «ОК» ⇒ **внутри «МиниГена»**: своя вкладка с чатом с агентом, десктоп
-   *   Минимакса не нужен;
-   * - «Отмена» ⇒ в **десктопе Минимакса** (как раньше).
+   * ⚠️ Раньше здесь был вопрос «внутри «МиниГена» или в десктопе?». Теперь
+   * вопрос снят: режим выбирается **переключателем** (на область и общий по
+   * умолчанию), и агент стартует именно в нём — «видно без правки конфигов
+   * руками».
    *
    * ⚠️ Один агент — одна сессия: повторный запуск открывает ту же переписку,
    * а не заводит вторую. Параллельная работа — **ещё один агент**.
    */
   const startAgent = async (row: MergedRow) => {
     const slug = row.agent?.slug ?? ''
-    if (!slug) {
-      await run(() => api.start(row.area))
-      return
-    }
-    const inside = window.confirm(
-      `Запустить агента «${row.title}»?\n\n` +
-      'ОК — внутри «МиниГена»: своя вкладка с чатом, десктоп Минимакса не нужен.\n' +
-      'Отмена — в десктопе Минимакса (как раньше).'
-    )
-    if (!inside) {
+    const mode = launchModeOfArea(row.live, defaultMode)
+    if (!slug || mode === 'desktop') {
       await run(() => api.start(row.area))
       return
     }
     setWorking(true)
     try {
-      const res = await api.agentsChatOpen(slug)
+      const res = mode === 'tab'
+        ? await api.agentsChatOpen(slug)
+        : await api.agentsLaunchApply(slug, mode)
       if (res.error) {
         setNote(res.error)
         return
       }
       setNote(
-        `агент «${res.title || slug}» запущен внутри «МиниГена» — чат с ним в своей вкладке`
+        mode === 'tab'
+          ? `агент «${res.title || slug}» запущен внутри «МиниГена» — чат с ним в своей вкладке`
+          : `агент «${res.title || slug}» запущен без окна`
       )
       if (res.key) onOpenChat(res.key)
     } catch (err) {
@@ -365,6 +399,148 @@ export default function AgentsTab({
       setNote(`агент «${chat.title}» остановлен`)
     } catch (err) {
       setNote(`не остановили: ${String((err as Error).message || err)}`)
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  /**
+   * Перезапуск сессии агента (круговорот сессий, промт КАРМАНА #283).
+   *
+   * ⚠️ Агент, остановленный и открытый заново, **продолжает с того же
+   * места**: переписка и ожидающее подтверждение остаются на диске.
+   */
+  const restartAgent = async (chat: AgentChat) => {
+    setWorking(true)
+    try {
+      const res = await api.agentsChatRestart(chat.slug)
+      if (res.error) {
+        setNote(res.error)
+        return
+      }
+      setNote(
+        `агент «${chat.title}» перезапущен — переписка на месте (${res.messages ?? 0} реплик)`
+      )
+      if (res.key) onOpenChat(res.key)
+      await run(() => api.snapshot())
+    } catch (err) {
+      setNote(`не перезапустили: ${String((err as Error).message || err)}`)
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  /**
+   * Архивация сессии рантайма (круговорот сессий, промт КАРМАНА #283).
+   *
+   * ⚠️ Архивируется **сессия**, а не переписка: переписка и ожидающее
+   * подтверждение остаются на диске.
+   */
+  const archiveAgent = async (chat: AgentChat) => {
+    setWorking(true)
+    try {
+      const res = await api.agentsChatArchive(chat.slug, chat.session_id)
+      if (res.error) {
+        setNote(res.error)
+        return
+      }
+      setNote(`сессия агента «${chat.title}» архивирована${res.why ? ` (${res.why})` : ''}`)
+      await run(() => api.snapshot())
+    } catch (err) {
+      setNote(`не архивировали: ${String((err as Error).message || err)}`)
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  /**
+   * Открыть **новую** сессию в окне (круговорот сессий, #283).
+   *
+   * ⚠️ «Один агент — одна сессия» (заказ владельца 28.11): новая сессия —
+   * это **другой агент**, а не вторая сессия того же. Поэтому ищем агента,
+   * у которого сессии ещё нет и чей режим — «вкладка в «МиниГене»».
+   */
+  const openNewSession = async () => {
+    const busySlugs = new Set(agentChats.map((chat) => chat.slug))
+    const areasBySlug = new Map(areas.map((area) => [area.slug, area]))
+    const candidate = (registry?.agents ?? []).find((agent) => {
+      const slug = (agent.slug || '').trim()
+      if (!slug || busySlugs.has(slug)) return false
+      const area = areasBySlug.get((agent.area || slug).replace(/^p-/, ''))
+      const mode = launchModeOfArea(area, defaultMode)
+      return mode === 'tab'
+    })
+    if (!candidate) {
+      setNote(
+        'новой сессии негде взять: у всех агентов либо уже есть сессия, либо режим «свой десктоп»/«без окна» (один агент — одна сессия)'
+      )
+      return
+    }
+    const slug = (candidate.slug || '').trim()
+    setWorking(true)
+    try {
+      const res = await api.agentsChatOpen(slug)
+      if (res.error) {
+        setNote(res.error)
+        return
+      }
+      setNote(`сессия агента «${res.title || slug}» открыта в окне`)
+      if (res.key) onOpenChat(res.key)
+      await run(() => api.snapshot())
+    } catch (err) {
+      setNote(`не открыли: ${String((err as Error).message || err)}`)
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  /**
+   * Смена режима запуска агента (промт КАРМАНА #283).
+   *
+   * ⚠️ Порядок один и тот же: **записать выбор → остановить прежнее → поднять
+   * новое**. Прежний десктоп останавливается (лишних процессов не остаётся),
+   * а переписка и ожидающее подтверждение сохраняются — агент продолжит с
+   * того же места.
+   */
+  const changeLaunch = async (row: MergedRow, mode: string) => {
+    const current = launchModeOfArea(row.live, defaultMode)
+    const want = normalizeLaunchMode(mode)
+    if (!window.confirm(launchConfirmText(row.title, current, want))) return
+    setWorking(true)
+    try {
+      const saved = await api.agentsLaunchSetMode(row.area, mode)
+      if (launchSwitchFailed(saved)) {
+        setNote(launchSwitchNote(saved))
+        return
+      }
+      const res = await api.agentsLaunchApply(row.area, want)
+      if (launchSwitchFailed(res)) {
+        setNote(launchSwitchNote(res))
+        return
+      }
+      setNote(launchSwitchNote(res))
+      if (res.key) onOpenChat(res.key)
+      await run(() => api.snapshot())
+    } catch (err) {
+      setNote(`режим не переключился: ${String((err as Error).message || err)}`)
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  /** Режим запуска по умолчанию (машинная настройка — не в репозитории). */
+  const changeDefaultMode = async (mode: string) => {
+    setWorking(true)
+    try {
+      const res = await api.agentsLaunchSetDefault(mode)
+      if (launchSwitchFailed(res)) {
+        setNote(launchSwitchNote(res))
+        return
+      }
+      setDefaultMode(res.mode ?? mode)
+      setNote(`режим запуска по умолчанию: ${res.title ?? launchLabel(mode)}`)
+    } catch (err) {
+      setNote(`режим по умолчанию не сохранён: ${String((err as Error).message || err)}`)
     } finally {
       setWorking(false)
     }
@@ -473,6 +649,26 @@ export default function AgentsTab({
       <div className="row head">
         <h2>Агенты</h2>
         <div className="row">
+          {/* ⚠️ Промт КАРМАНА #283: общий режим запуска — **настройка
+              машины** (не в репозитории): область без своего режима берёт его. */}
+          <label
+            className="launch-cell"
+            title="Режим запуска по умолчанию: как запускать агента, у которого область своего режима не объявила. Это настройка этой машины — в публичный репозиторий она не едет."
+          >
+            запуск по умолчанию:
+            <select
+              className="launch-select"
+              value={defaultMode}
+              disabled={busy || working}
+              onChange={(event) => void changeDefaultMode(event.target.value)}
+            >
+              {LAUNCH_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
           <button className="ghost" onClick={() => void load()} disabled={busy}>
             Обновить
           </button>
@@ -647,9 +843,16 @@ export default function AgentsTab({
 
       {/* ⚠️ Агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11).
           Закрытый чат не останавливает агента: работа идёт, переписка
-          сохраняется — и вопрос агента («подтвердите действие») виден здесь. */}
+          сохраняется — и вопрос агента («подтвердите действие») виден здесь.
+          ⚠️ Промт КАРМАНА #283: это **круговорот сессий в одном окне** —
+          переключение, перезапуск, остановка, архивация и открытие новой. */}
       <div className="card">
-        <h3>Агенты внутри «МиниГена»</h3>
+        <div className="row head">
+          <h3>Агенты внутри «МиниГена»</h3>
+          <button className="ghost" onClick={() => void openNewSession()} disabled={working}>
+            Открыть новую
+          </button>
+        </div>
         {agentChats.length === 0 ? (
           <p className="muted small">
             Ни один агент не запущен внутри «МиниГена». Кнопка «Старт» у
@@ -661,6 +864,7 @@ export default function AgentsTab({
             <thead>
               <tr>
                 <th>Агент</th>
+                <th>Режим</th>
                 <th>Область (вход)</th>
                 <th>Рабочее место</th>
                 <th>Переписка</th>
@@ -677,6 +881,9 @@ export default function AgentsTab({
                       <div className="small warn-line">ждёт вашего ответа</div>
                     )}
                   </td>
+                  <td className="muted small ellipsis" title={launchHint(chat.mode)}>
+                    {chat.mode_title || launchLabel(chat.mode)}
+                  </td>
                   <td className="muted small ellipsis">{chat.area || '—'}</td>
                   <td className="muted small ellipsis">{chat.repo || '—'}</td>
                   <td className="muted small">{chat.messages} реплик</td>
@@ -689,6 +896,8 @@ export default function AgentsTab({
                         if (key === 'open-chat') onOpenChat(chat.key)
                         else if (key === 'close-chat') onCloseChat(chat.key)
                         else if (key === 'stop-agent') void stopAgent(chat)
+                        else if (key === 'restart-agent') void restartAgent(chat)
+                        else if (key === 'archive-agent') void archiveAgent(chat)
                       }}
                     />
                   </td>
