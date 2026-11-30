@@ -8,14 +8,25 @@
  * ⚠️ Никаких выдуманных данных: чего нет — показываем «—», а не догадку.
  * Пустая очередь — пустая таблица и честное «очередь пуста», а не ошибка.
  *
+ * ⚠️ **Правда важнее «почти правды»** (промт КАРМАНА #392). Раньше подпись
+ * «сливается» стояла за `mergeable = MERGEABLE` — то есть за «можно слить» —
+ * и владелец читал её как «PR сливается». Слитый PR при этом просто исчезал
+ * из очереди, а конфликтный с зелёным CI выглядел «готовым к мержу».
+ * Теперь у PR три **разные** вещи, и их нельзя путать:
+ *
+ * - **состояние** — «открыт» / «слито» / «закрыт»;
+ * - **состояние слияния** — «можно слить» / «конфликт» / «заблокировано» / …;
+ * - **готовность** — зелёный CI **по выводу проверок** и слиянию ничто не
+ *   мешает.
+ *
  * ⚠️ **Мерж и выкладка — решение владельца.** Кнопка «Слить» в строке PR
  * есть, но нажимает её **человек**: автоматического мержа нет и не будет.
- * Кнопка активна только у PR круга с зелёным CI; у остальных она неактивна,
- * а рядом — причина почему. Кнопки «закрыть» нет: закрывать PR программа
- * не умеет и не учится.
+ * Кнопка активна только у PR круга, который действительно готов; у остальных
+ * она неактивна, а рядом — причина почему. Кнопки «закрыть» нет: закрывать PR
+ * программа не умеет и не учится.
  */
 
-import type { ReviewItem, ReviewMergeResult, ReviewQueue } from '@shared/types'
+import type { ReviewItem, ReviewMerged, ReviewMergeResult, ReviewQueue } from '@shared/types'
 
 /** Тон подписи: цвет чипа в окне. */
 export type Tone = 'ok' | 'warn' | 'bad' | 'info' | 'muted'
@@ -49,8 +60,18 @@ export interface ReviewRow {
   readyTone: Tone
   /** когда создан («07.11.2026») */
   created: string
-  /** можно ли слить по словам GitHub */
-  mergeable: string
+  /** состояние PR словами («открыт» / «слито») */
+  state: string
+  /** тон состояния PR */
+  stateTone: Tone
+  /** состояние слияния словами («можно слить» / «конфликт») */
+  merge: string
+  /** тон состояния слияния */
+  mergeTone: Tone
+  /** причина словами (пусто — мешающих причин нет) */
+  mergeReason: string
+  /** конфликт с файлами («конфликт с main: docs/SESSION_HANDOFF.md») */
+  conflict: string
 }
 
 /** Тон состояния проверок: «зелёный» — норма, «красный» — тревога. */
@@ -76,7 +97,7 @@ export function promptLabel(promptId: number, hasPrompt = true): string {
 /**
  * Когда создан PR — словами: «07.11.2026».
  *
- * ⚠️ Дата приходит из GitHub строкой ISO (время — UTC), поэтому разбираем
+ * ⚠️ Дата приходит от GitHub строкой ISO (время — UTC), поэтому разбираем
  * первые десять символов: подробности до минуты владельцу тут не нужны.
  */
 export function createdLabel(createdAt: string): string {
@@ -87,16 +108,90 @@ export function createdLabel(createdAt: string): string {
   return `${parts[2]}.${parts[1]}.${parts[0]}`
 }
 
-/** Мержится ли PR по словам GitHub: «сливается» / «конфликт» / «—». */
-export function mergeableLabel(mergeable: string): string {
-  switch ((mergeable || '').trim().toUpperCase()) {
+/**
+ * Состояние PR словами: «открыт» / «слито» / «закрыт».
+ *
+ * ⚠️ Раньше состояния «слито» у панели не было вовсе ⇒ слитый PR выглядел
+ * так же, как открытый (промт КАРМАНА #392).
+ */
+export function stateLabel(item: { state?: string; state_label?: string } | undefined): string {
+  const ready = (item?.state_label || '').trim()
+  if (ready) return ready
+  switch ((item?.state || '').trim().toUpperCase()) {
+    case 'MERGED':
+      return 'слито'
+    case 'CLOSED':
+      return 'закрыт'
+    case 'OPEN':
+      return 'открыт'
+    default:
+      return DASH
+  }
+}
+
+/** Тон состояния PR: «слито» — норма, «закрыт» — тихо. */
+export function stateTone(label: string): Tone {
+  switch ((label || '').trim()) {
+    case 'открыт':
+      return 'info'
+    case 'слито':
+      return 'ok'
+    default:
+      return 'muted'
+  }
+}
+
+/**
+ * Состояние слияния словами: «можно слить» / «конфликт» / «заблокировано».
+ *
+ * ⚠️ **Никогда не пишем «сливается»**: это значило бы «PR сейчас сливается»,
+ * а на деле — «слить можно». Слияние и «можно слить» — разные вещи.
+ */
+export function mergeStateLabel(item: { merge_state?: string; mergeable?: string } | undefined): string {
+  const state = (item?.merge_state || '').trim()
+  if (state) return state
+  switch ((item?.mergeable || '').trim().toUpperCase()) {
     case 'MERGEABLE':
-      return 'сливается'
+      return 'можно слить'
     case 'CONFLICTING':
       return 'конфликт'
     default:
       return DASH
   }
+}
+
+/** Тон состояния слияния: «можно слить» — норма, «конфликт» — тревога. */
+export function mergeTone(label: string): Tone {
+  switch ((label || '').trim()) {
+    case 'можно слить':
+      return 'ok'
+    case 'конфликт':
+    case 'заблокировано':
+      return 'bad'
+    case 'отстаёт':
+    case 'неизвестно':
+    case 'нестабильно':
+      return 'warn'
+    default:
+      return 'muted'
+  }
+}
+
+/**
+ * Конфликт — словами и, если мост смог посчитать, списком файлов:
+ * «конфликт с main: docs/SESSION_HANDOFF.md».
+ *
+ * ⚠️ Сырая строка GitHub («the merge commit cannot be cleanly created»)
+ * владельцу ничего не говорит — он не знает, что делать. Файлы — когда
+ * технически доступно (считает мост через `git merge-tree`).
+ */
+export function conflictLabel(item: ReviewItem | undefined): string {
+  if (!item) return ''
+  if (mergeStateLabel(item) !== 'конфликт') return ''
+  const base = (item.base || '').trim() || 'main'
+  const files = (item.conflict_files || []).filter((file) => !!file)
+  if (!files.length) return `конфликт с ${base}`
+  return `конфликт с ${base}: ${files.join(', ')}`
 }
 
 /** Имена проверок: «build, panel» (нет — «—»). */
@@ -108,6 +203,8 @@ export function checksLabel(ci: { name: string }[] | undefined): string {
 /** Строка очереди из PR моста. */
 export function reviewRow(item: ReviewItem): ReviewRow {
   const ready = item.ready_to_merge === true
+  const state = stateLabel(item)
+  const merge = mergeStateLabel(item)
   return {
     project: item.project || DASH,
     repo: item.repo || DASH,
@@ -121,7 +218,12 @@ export function reviewRow(item: ReviewItem): ReviewRow {
     ready: ready ? 'да' : 'нет',
     readyTone: ready ? 'ok' : 'muted',
     created: createdLabel(item.created_at),
-    mergeable: mergeableLabel(item.mergeable)
+    state,
+    stateTone: stateTone(state),
+    merge,
+    mergeTone: mergeTone(merge),
+    mergeReason: (item.merge_reason || '').trim(),
+    conflict: conflictLabel(item)
   }
 }
 
@@ -160,6 +262,28 @@ export function reviewNotes(queue: ReviewQueue | null): string[] {
   return out
 }
 
+/**
+ * Свежесть снимка очереди — словами: «обновлено 12 с назад».
+ *
+ * ⚠️ Панель — единственное место, где владелец видит очередь мёржей: он
+ * должен видеть и **свежесть** этих данных (промт КАРМАНА #392).
+ */
+export function queueFreshness(queue: ReviewQueue | null): string {
+  if (!queue) return ''
+  const age = queue.age ?? 0
+  if (queue.refreshing) return 'обновляется…'
+  if (!queue.at) return ''
+  if (age < 60) return `обновлено ${age} с назад`
+  const minutes = Math.round(age / 60)
+  return `обновлено ${minutes} мин назад`
+}
+
+/** Слитые PR — строки блока «Слито». */
+export function mergedRows(queue: ReviewQueue | null): ReviewMerged[] {
+  if (!queue) return []
+  return (queue.merged ?? []).filter((item) => !!item)
+}
+
 /* ─────────────────────────────────────────────── слияние PR (кнопка владельца) */
 
 /** Тексты кнопки мержа — их видит владелец. */
@@ -187,8 +311,12 @@ export interface MergeButton {
 export interface MergeTarget {
   /** состояние проверок словами («зелёный») */
   ci_state: string
-  /** зелёный CI и есть хоть одна проверка */
+  /** зелёный CI по выводу проверок и слиянию ничего не мешает */
   ready_to_merge: boolean
+  /** причина, почему не готов (пусто — готов) */
+  ready_reason?: string
+  /** состояние слияния словами */
+  merge_state?: string
   /** репозиторий */
   repo: string
   /** номер PR */
@@ -196,11 +324,15 @@ export interface MergeTarget {
 }
 
 /**
- * Почему PR нельзя слить (по состоянию проверок).
+ * Почему PR нельзя слить — словами.
  *
- * ⚠️ Честная причина, а не «нельзя»: владелец должен видеть, что мешает.
+ * ⚠️ Сначала — причина от моста (`ready_reason`): она знает про конфликт,
+ * блокировку правилами и отставание ветки. Ответ про проверки CI — запасной
+ * вариант, когда моста не слышно.
  */
 export function mergeBlockedReason(item: MergeTarget | undefined): string {
+  const reason = (item?.ready_reason || '').trim()
+  if (reason) return reason
   switch ((item?.ci_state || '').trim()) {
     case 'красный':
       return 'проверки CI красные — сначала почините'
@@ -216,9 +348,10 @@ export function mergeBlockedReason(item: MergeTarget | undefined): string {
 /**
  * Кнопка «Слить» для строки PR.
  *
- * ⚠️ Активна только у PR круга с **зелёным CI**: у остальных — причина
- * рядом с кнопкой. Репозиторий из круга проверяет мост: он и откажет с
- * причиной, если репозиторий чужой.
+ * ⚠️ Активна только у PR круга, который **действительно готов**: зелёный CI
+ * по выводу проверок **и** состояние слияния без препятствий. Конфликтный PR
+ * с зелёным CI кнопку не получает (промт КАРМАНА #392). Репозиторий из круга
+ * проверяет мост: он и откажет с причиной, если репозиторий чужой.
  */
 export function mergeButton(item: MergeTarget | undefined): MergeButton {
   if (item?.ready_to_merge === true) {
@@ -249,6 +382,8 @@ export interface MergeState {
   text: string
   /** ссылка на PR (после мержа) */
   url: string
+  /** исходный текст GitHub (для незнакомых отказов) */
+  detail?: string
 }
 
 /** Мерж ещё не начат. */
@@ -270,12 +405,14 @@ export function mergeBusy(): MergeState {
  * Итог мержа: «Слито» со ссылкой на PR или причина отказа.
  *
  * ⚠️ Отказ — это причина словами, а не «не получилось»: владелец должен
- * понять, что именно мешает.
+ * понять, что именно мешает. Исходная строка GitHub (если мост её вернул)
+ * показывается рядом мелким шрифтом — как деталь, а не как причина.
  */
 export function mergeResult(result: ReviewMergeResult | null): MergeState {
   if (result?.merged) {
     return { status: 'done', text: MERGE_OK_TEXT, url: result.pr?.url ?? '' }
   }
   const reason = (result?.error || '').trim() || 'причина неизвестна'
-  return { status: 'failed', text: `${MERGE_FAIL_PREFIX} ${reason}`, url: '' }
+  const detail = (result?.detail || '').trim()
+  return { status: 'failed', text: `${MERGE_FAIL_PREFIX} ${reason}`, url: '', detail }
 }

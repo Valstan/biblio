@@ -1266,6 +1266,10 @@ export interface ReviewCheck {
  *
  * ⚠️ Мерж и выкладка — решение владельца: кнопка «Слить» есть, но нажимает
  * её человек (и только для PR круга с зелёным CI). Кнопки «закрыть» нет.
+ *
+ * ⚠️ **Правда важнее «почти правды»** (промт КАРМАНА #392): у PR есть и
+ * состояние (`state`), и состояние слияния (`merge_state`) — это разные
+ * вещи, и путать их нельзя. «Слито» ≠ «можно слить».
  */
 export interface ReviewItem {
   /** раздел КАРМАНА (проект круга) */
@@ -1280,10 +1284,26 @@ export interface ReviewItem {
   title: string
   /** `MERGEABLE` / `CONFLICTING` / `UNKNOWN` */
   mergeable: string
+  /** состояние PR: `OPEN` / `MERGED` / `CLOSED` */
+  state?: string
+  /** состояние PR словами: «открыт» / «слито» / «закрыт» */
+  state_label?: string
+  /** состояние слияния словами: «можно слить» / «конфликт» / «заблокировано» / … */
+  merge_state?: string
+  /** причина словами (пусто — слиянию ничего не мешает) */
+  merge_reason?: string
+  /** конфликтующие файлы (если их удалось посчитать локально) */
+  conflict_files?: string[]
   /** когда создан (ISO) */
   created_at: string
+  /** когда слит (ISO; пусто — не слит) */
+  merged_at?: string
   /** ветка PR */
   head: string
+  /** базовая ветка PR (`main`) */
+  base?: string
+  /** ссылка на PR */
+  url?: string
   /** проверки CI */
   ci: ReviewCheck[]
   /** «зелёный» / «красный» / «нет проверок» / «ждёт» */
@@ -1292,8 +1312,39 @@ export interface ReviewItem {
   has_prompt: boolean
   /** номер промта КАРМАНА (0 — пометки нет) */
   prompt_id: number
-  /** зелёный CI и есть хоть одна проверка */
+  /** зелёный CI по выводу проверок **и** состояние слияния без препятствий */
   ready_to_merge: boolean
+  /** почему не готов (пусто — готов) */
+  ready_reason?: string
+}
+
+/**
+ * Недавно слитый PR круга — для блока «Слито» (промт КАРМАНА #392).
+ *
+ * ⚠️ Слитый PR **уходит из очереди** (там он ждёт решения), но владелец
+ * должен видеть, что он слит, а не гадать, куда он делся.
+ */
+export interface ReviewMerged {
+  /** раздел КАРМАНА (проект круга) */
+  project: string
+  /** репозиторий (`owner/name`) */
+  repo: string
+  /** имя репозитория */
+  name: string
+  /** номер PR */
+  number: number
+  /** тема PR */
+  title: string
+  /** состояние PR (`MERGED`) */
+  state?: string
+  /** состояние словами («слито») */
+  state_label?: string
+  /** когда слит (ISO) */
+  merged_at: string
+  /** ветка PR */
+  head?: string
+  /** ссылка на PR */
+  url?: string
 }
 
 /** Проект, который не прочитан: репозиторий недоступен или `gh` сорвался. */
@@ -1313,6 +1364,8 @@ export interface ReviewUnreadable {
 export interface ReviewQueue {
   /** открытые PR (готовые к мержу — сверху) */
   items: ReviewItem[]
+  /** недавно слитые PR круга («слито», а не исчезли молча) */
+  merged?: ReviewMerged[]
   /** проекты, которые не прочитан (с причиной) */
   unreadable: ReviewUnreadable[]
   /** всего открытых PR */
@@ -1321,6 +1374,12 @@ export interface ReviewQueue {
   ready: number
   /** пояснения моста */
   notes?: string[]
+  /** когда снимок посчитан (epoch, секунды) */
+  at?: number
+  /** сколько секунд снимку (окно показывает свежесть) */
+  age?: number
+  /** мост обновляет снимок прямо сейчас */
+  refreshing?: boolean
 }
 
 /**
@@ -1336,6 +1395,10 @@ export interface ReviewMergeResult {
   merged: boolean
   /** причина отказа (пусто — слито) */
   error?: string
+  /** исходный текст GitHub (деталь, а не причина) */
+  detail?: string
+  /** конфликтующие файлы (если мост смог посчитать) */
+  conflict_files?: string[]
   /** сведения о PR (для ссылки после мержа) */
   pr?: {
     repo: string

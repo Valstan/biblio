@@ -15,6 +15,15 @@
   открытый PR и незелёный CI — отказ с причиной; зелёный PR — слив;
   в вызове `gh` нет `--admin` и нет `--delete-branch`, мёрж — squash.
 
+⚠️ **Правда, а не «почти правда»** (промт КАРМАНА #392):
+
+- **конфликтный PR с зелёным CI не готов к мёржу** и называет причину
+  («конфликт с `main`»), а не выглядит готовым;
+- **слитый PR виден как «слито»** и уходит из очереди, а не висит;
+- **ошибка `gh pr merge`** переводится в причину словами (сырая строка
+  GitHub — отдельной деталью);
+- **готовность читается из вывода проверок**, а не из кода возврата `gh`.
+
 ⚠️ **Сети в тестах нет**: вызов `gh` подменяется через `unittest.mock.patch`
 функции `minigen_review.run_gh` — сам `gh` не запускается никогда. Слив
 проверяется на подменённой функции `run_gh_merge` (и на подменённом
@@ -24,6 +33,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -36,12 +46,19 @@ import minigen_review as review  # noqa: E402
 
 
 def _pr(number=1, title="Задача", mergeable="MERGEABLE", checks=None,
-        body="", created="2026-11-20T10:00:00Z"):
+        body="", created="2026-11-20T10:00:00Z", state="OPEN",
+        merge_state="CLEAN", base="main", head="", draft=False):
     """PR в том виде, как его отдаёт `gh pr list --json`."""
     return {
         "number": number,
         "title": title,
+        "state": state,
         "mergeable": mergeable,
+        "mergeStateStatus": merge_state,
+        "mergedAt": "2026-11-30T19:01:05Z" if state == "MERGED" else None,
+        "baseRefName": base,
+        "headRefOid": head or ("sha%02d" % number),
+        "isDraft": draft,
         "statusCheckRollup": checks if checks is not None else [],
         "body": body,
         "createdAt": created,
@@ -60,6 +77,14 @@ def _registry(*projects):
     return {"cap": 6, "projects": list(projects)}
 
 
+def _merged_pr(number=345, title="Закрывающий handoff"):
+    """Уже слитый PR — в том виде, как его отдаёт `gh pr list --state merged`."""
+    return {"number": number, "title": title, "state": "MERGED",
+            "mergedAt": "2026-11-30T19:01:05Z",
+            "url": "https://github.com/Valstan/Gonba/pull/%d" % number,
+            "headRefName": "chore/session-close"}
+
+
 def test_green_red_and_without_checks():
     """Зелёный PR готов, красный и без проверок — нет."""
     registry = _registry({"section": "trener", "repo": "Valstan/trener"})
@@ -76,7 +101,7 @@ def test_green_red_and_without_checks():
         return True, answer.get(repo, []), ""
 
     with patch.object(review, "run_gh", side_effect=fake_run_gh):
-        out = review.queue(registry)
+        out = review.queue(registry, merged_runner=lambda repo: (False, [], ""))
 
     by_number = {item["number"]: item for item in out["items"]}
     assert out["total"] == 3
@@ -104,7 +129,7 @@ def test_prompt_mark_in_body():
         return True, answer.get(repo, []), ""
 
     with patch.object(review, "run_gh", side_effect=fake_run_gh):
-        out = review.queue(registry)
+        out = review.queue(registry, merged_runner=lambda repo: (False, [], ""))
 
     by_number = {item["number"]: item for item in out["items"]}
     assert by_number[7]["has_prompt"] is True
@@ -126,7 +151,7 @@ def test_unreadable_repo_does_not_break_the_list():
         return True, [_pr(number=1)], ""
 
     with patch.object(review, "run_gh", side_effect=fake_run_gh):
-        out = review.queue(registry)
+        out = review.queue(registry, merged_runner=lambda repo: (False, [], ""))
 
     assert out["total"] == 1, "сломанный проект не должен ронять остальные"
     assert out["items"][0]["project"] == "trener"
@@ -144,7 +169,7 @@ def test_broken_runner_does_not_break_the_list():
         raise RuntimeError("gh упал")
 
     with patch.object(review, "run_gh", side_effect=boom):
-        out = review.queue(registry)
+        out = review.queue(registry, merged_runner=lambda repo: (False, [], ""))
 
     assert out["items"] == []
     assert out["unreadable"][0]["reason"] == "gh упал"
@@ -168,7 +193,7 @@ def test_order_ready_first_then_by_date():
         return True, answer.get(repo, []), ""
 
     with patch.object(review, "run_gh", side_effect=fake_run_gh):
-        out = review.queue(registry)
+        out = review.queue(registry, merged_runner=lambda repo: (False, [], ""))
 
     numbers = [item["number"] for item in out["items"]]
     assert numbers == [3, 2, 1], "готовые сверху, внутри — по дате"
@@ -198,9 +223,155 @@ def test_empty_registry_gives_empty_queue():
     """Пустой реестр — пустая очередь и честное пояснение."""
     out = review.queue({"projects": []})
     assert out["items"] == []
+    assert out["merged"] == []
     assert out["total"] == 0
     assert out["ready"] == 0
     assert out["notes"], "о пустой очереди сказано словами"
+
+
+# ────────────────────────────────────── правда вместо «почти правды» (#392)
+
+def test_conflicting_pr_with_green_ci_is_not_ready():
+    """Конфликтный PR с зелёным CI **не готов** — это и была ложь панели."""
+    pr = _pr(number=415, mergeable="CONFLICTING", merge_state="DIRTY",
+             checks=[_check("gates")])
+    item = review.pr_item("KARMAN", "Valstan/karman", pr)
+
+    assert item["ci_state"] == "зелёный", "CI действительно зелёный"
+    assert item["ready_to_merge"] is False, "конфликтный PR готовым не бывает"
+    assert "конфликт" in item["merge_state"]
+    assert "main" in item["merge_reason"], "причина называет базовую ветку"
+    assert item["ready_reason"], "у неготового PR есть причина"
+
+
+def test_merge_state_and_reason_words():
+    """Состояние слияния — словами, причина — тоже словами."""
+    cases = [
+        (_pr(mergeable="MERGEABLE", merge_state="CLEAN"), "можно слить", ""),
+        (_pr(mergeable="CONFLICTING", merge_state="DIRTY"), "конфликт", "main"),
+        (_pr(mergeable="MERGEABLE", merge_state="BLOCKED"), "заблокировано", "правил"),
+        (_pr(mergeable="MERGEABLE", merge_state="BEHIND"), "отстаёт", "main"),
+        (_pr(mergeable="MERGEABLE", merge_state="DRAFT"), "черновик", "черновик"),
+        (_pr(mergeable="UNKNOWN", merge_state="UNKNOWN"), "неизвестно", "GitHub"),
+    ]
+    for pr, label, needle in cases:
+        state, reason = review.merge_state_of(pr)
+        assert state == label, pr
+        if needle:
+            assert needle in reason, (label, reason)
+
+
+def test_draft_and_merged_are_not_ready():
+    """Черновик и слитый PR готовыми не бывают."""
+    draft = review.pr_item("KARMAN", "Valstan/karman",
+                            _pr(draft=True, checks=[_check("gates")]))
+    assert draft["ready_to_merge"] is False
+    assert "черновик" in draft["ready_reason"]
+
+    merged = review.pr_item("GONBA", "Valstan/Gonba",
+                             _pr(state="MERGED", checks=[_check("gates")]))
+    assert merged["ready_to_merge"] is False
+    assert merged["state_label"] == "слито"
+
+
+def test_merged_pr_leaves_the_queue_but_stays_visible():
+    """Слитый PR уходит из очереди, но виден как «слито»."""
+    registry = _registry(
+        {"section": "GONBA", "repo": "Valstan/Gonba"},
+        {"section": "KARMAN", "repo": "Valstan/karman"},
+    )
+
+    def fake_run_gh(repo):
+        if repo == "Valstan/Gonba":
+            return True, [], ""
+        return True, [_pr(number=415, mergeable="CONFLICTING",
+                           merge_state="DIRTY", checks=[_check("gates")])], ""
+
+    def fake_merged(repo):
+        if repo == "Valstan/Gonba":
+            return True, [_merged_pr(number=345)], ""
+        return True, [], ""
+
+    with patch.object(review, "run_gh", side_effect=fake_run_gh):
+        out = review.queue(registry, merged_runner=fake_merged)
+
+    assert [item["number"] for item in out["items"]] == [415], \
+        "в очереди только открытые PR"
+    assert len(out["merged"]) == 1
+    assert out["merged"][0]["number"] == 345
+    assert out["merged"][0]["state_label"] == "слито"
+    assert out["merged"][0]["merged_at"] == "2026-11-30T19:01:05Z"
+
+
+def test_queue_reads_both_open_and_merged():
+    """Очередь читает и открытые PR, и недавно слитые — двумя вызовами."""
+    seen = []
+
+    def fake_run_gh(repo):
+        seen.append(("open", repo))
+        return True, [_pr(number=1, checks=[_check("gate")])], ""
+
+    def fake_merged(repo):
+        seen.append(("merged", repo))
+        return True, [_merged_pr()], ""
+
+    out = review.queue(_registry({"section": "trener", "repo": "Valstan/trener"}),
+                       runner=fake_run_gh, merged_runner=fake_merged)
+    assert ("open", "Valstan/trener") in seen
+    assert ("merged", "Valstan/trener") in seen
+    assert out["ready"] == 1
+
+
+def test_conflict_files_are_counted_locally():
+    """Конфликтующие файлы считаются `git merge-tree` — по-настоящему."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), *args], check=True,
+                           capture_output=True, text=True)
+
+        git("init", "-b", "main")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "test")
+        (repo / "docs.md").write_text("начало\n", encoding="utf-8")
+        (repo / "other.md").write_text("начало\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "начало")
+        # ветка PR: своя правка
+        git("checkout", "-b", "feat/pr")
+        (repo / "docs.md").write_text("правка ветки\n", encoding="utf-8")
+        git("commit", "-am", "правка ветки")
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        # main уехал вперёд своей правкой того же файла — конфликт
+        git("checkout", "main")
+        (repo / "docs.md").write_text("правка main\n", encoding="utf-8")
+        git("commit", "-am", "правка main")
+
+        # ⚠️ локальной копии `origin/main` нет ⇒ берём саму ветку `main`
+        files = review.conflict_files(str(repo), "main", head)
+        assert files == ["docs.md"], files
+
+
+def test_conflict_files_without_clone_are_empty():
+    """Нет клона — конфликтующие файлы не выдумываются."""
+    assert review.conflict_files("", "main", "abc") == []
+    assert review.conflict_files("C:/нет/такого/клона", "main", "abc") == []
+    assert review.conflict_files(".", "main", "") == []
+
+
+def test_item_carries_conflict_files():
+    """В строке очереди — причина конфликта и список файлов."""
+    pr = _pr(number=415, mergeable="CONFLICTING", merge_state="DIRTY",
+             checks=[_check("gates")])
+    with patch.object(review, "conflict_files", return_value=["docs/SESSION_HANDOFF.md"]):
+        item = review.pr_item("KARMAN", "Valstan/karman", pr, clone=".")
+    assert item["conflict_files"] == ["docs/SESSION_HANDOFF.md"]
+    assert item["merge_reason"], "причина конфликта словами"
 
 
 # ────────────────────────────────────────────── слияние PR (кнопка владельца)
@@ -243,11 +414,29 @@ def test_merge_refuses_closed_or_missing_pr():
         return True, ""
 
     out = review.merge("Valstan/trener", 7, _merge_registry(),
-                       runner=_green_runner(number=1), merger=merger)
+                       runner=_green_runner(number=1), merger=merger,
+                       merged_runner=lambda repo: (False, [], ""))
 
     assert out["ok"] is False
     assert out["merged"] is False
     assert "не открыт" in out["error"]
+    assert called == []
+
+
+def test_merge_says_already_merged_for_merged_pr():
+    """Слитый PR — «уже слит», а не «не открыт»."""
+    called = []
+
+    def merger(repo, number):
+        called.append((repo, number))
+        return True, ""
+
+    out = review.merge("Valstan/trener", 345, _merge_registry(),
+                       runner=_green_runner(number=1), merger=merger,
+                       merged_runner=lambda repo: (True, [_merged_pr(number=345)], ""))
+
+    assert out["ok"] is False
+    assert "уже слит" in out["error"]
     assert called == []
 
 
@@ -290,6 +479,28 @@ def test_merge_refuses_pr_without_checks():
     assert called == []
 
 
+def test_merge_refuses_conflicting_pr():
+    """Конфликтный PR не мёржится — и владелец знает почему."""
+    called = []
+
+    def merger(repo, number):
+        called.append((repo, number))
+        return True, ""
+
+    def conflicting_runner(repo):
+        return True, [_pr(number=1, mergeable="CONFLICTING",
+                           merge_state="DIRTY", checks=[_check("gate")])], ""
+
+    out = review.merge("Valstan/trener", 1, _merge_registry(),
+                       runner=conflicting_runner, merger=merger)
+
+    assert out["ok"] is False
+    assert out["merged"] is False
+    assert "конфликт" in out["error"]
+    assert "main" in out["error"], "причина называет базовую ветку"
+    assert called == [], "конфликтный PR мёржить нельзя"
+
+
 def test_merge_success_calls_merger():
     """Зелёный PR круга — слив: squash, ссылка на PR, без ошибки."""
     calls = []
@@ -310,17 +521,30 @@ def test_merge_success_calls_merger():
     assert out["pr"]["url"] == "https://github.com/Valstan/trener/pull/42"
 
 
-def test_merge_reports_gh_failure():
-    """`gh` не слил — честная причина, а не «не получилось»."""
+def test_merge_failure_is_words_not_raw_github():
+    """Ошибка `gh pr merge` — словами для владельца, сырой текст — деталью."""
     def merger(repo, number):
-        return False, "GraphQL: Branch is not mergeable"
+        return False, ("Pull request Valstan/karman#415 is not mergeable: "
+                       "the merge commit cannot be cleanly created")
 
     out = review.merge("Valstan/trener", 42, _merge_registry(),
                        runner=_green_runner(number=42), merger=merger)
 
     assert out["ok"] is False
     assert out["merged"] is False
-    assert "not mergeable" in out["error"]
+    assert "конфликт с `main`" in out["error"], out["error"]
+    assert "не mergeable" not in out["error"], "сырая строка — не причина"
+    assert "not mergeable" in out["detail"], "исходный текст GitHub не теряется"
+
+
+def test_merge_failure_reason_words():
+    """Перевод известных отказов GitHub — словами."""
+    assert "конфликт" in review.merge_failure_reason(
+        "Pull request is not mergeable: the merge commit cannot be cleanly created")
+    assert "правил" in review.merge_failure_reason(
+        "protected branch update failed: changes must be made through a PR")
+    assert "уехала" in review.merge_failure_reason("Head branch was modified")
+    assert review.merge_failure_reason("").startswith("GitHub не слил")
 
 
 def test_gh_merge_command_is_squash_without_admin_and_delete_branch():
@@ -350,3 +574,27 @@ def test_gh_merge_command_is_squash_without_admin_and_delete_branch():
     assert "--merge" not in cmd and "--rebase" not in cmd
     assert "42" in cmd
     assert "Valstan/trener" in cmd
+
+
+def test_run_gh_reads_open_prs_with_state_fields():
+    """`gh pr list` читает открытые PR и просит нужные поля."""
+    captured = {}
+
+    class Result:
+        returncode = 0
+        stdout = "[]"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        return Result()
+
+    with patch.object(review.subprocess, "run", side_effect=fake_run):
+        ok, _data, _reason = review.run_gh("Valstan/trener")
+
+    cmd = captured["cmd"]
+    assert ok is True
+    assert "--state" in cmd and "open" in cmd
+    fields = cmd[cmd.index("--json") + 1]
+    for field in ("state", "mergeStateStatus", "mergedAt", "baseRefName"):
+        assert field in fields, field
