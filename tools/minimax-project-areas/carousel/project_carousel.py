@@ -162,6 +162,11 @@ def prepare(cfg: dict):
     # ── потолок машины: место берём под блокировкой (fleet_slots)
     def start_session(lane: dict, prompt_text: str) -> bool:
         area = lane.get("slug") or section
+        # ⚠️ Заявка оператора — вне очереди (§12.2): пока она ждёт, место
+        #    освобождения достаётся ей, а круг ждёт.
+        if fleet_slots.operator_request_pending():
+            core.log("ПОЛОСА 1: ждёт заявка оператора (§12.2) — место уступаю")
+            return False
         if not fleet_slots.claim(section, area=area):
             core.log("ПОЛОСА 1: место не выдано (потолок %d живых агентов на машине) — жду"
                      % fleet_slots.cap())

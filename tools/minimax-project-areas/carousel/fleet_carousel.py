@@ -354,7 +354,37 @@ def run_once(registry: dict, st: dict) -> dict:
         if items:
             work[section] = {"prompts": items}
     busy = busy_sections(registry, st, live)
-    plan = registry_mod.plan(registry, work, busy, live_total, cap)
+    order = registry_mod.circle_order(registry, work)
+    waiting = [s for s in order
+               if s not in busy and registry_mod.pending(work, s)]
+    free = max(0, cap - live_total)
+    # Кому место сейчас, а чьё место дальше: круг резервирует один ход вперёд,
+    # иначе место освобождения забирает карусель со своей очередью, а проекты
+    # круга (ждущие с 28.11) не дождались бы очереди никогда.
+    # Заявка оператора — вне очереди (§12.2): пока она ждёт, круг не берёт
+    # место и не поднимает воркера.
+    operator_wait = slots_mod.operator_request_pending()
+    plan = waiting[:max(1, free)] if not operator_wait else []
+    turn = waiting[len(plan):len(plan) + 1]
+
+    reserved = set()
+    if turn and not operator_wait:
+        proj = registry_mod.project(registry, turn[0])
+        if slots_mod.reserve(turn[0], area=proj.get("area") or ""):
+            reserved.add(turn[0])
+            log("ФЛОТ: место в очереди за проектом %s" % turn[0])
+    # Резерв, который больше не нужен (работа закрыта или воркер умер), снимаем.
+    for section in list((st.get("reserved") or {}).keys()):
+        if section in reserved:
+            continue
+        rec = (st.get("workers") or {}).get(section) or {}
+        if rec.get("pid") and pid_alive(int(rec.get("pid") or 0)):
+            continue
+        slots_mod.release(section)
+        st["reserved"].pop(section, None)
+        log("ФЛОТ: бронь места %s снята" % section)
+    st["reserved"] = {s: {"since": now} for s in reserved}
+
     started = []
     for section in plan:
         if start_worker(registry, section, st):
@@ -365,7 +395,8 @@ def run_once(registry: dict, st: dict) -> dict:
     elif plan:
         log("ФЛОТ: место есть, но поднять не удалось: %s" % ", ".join(plan))
     return {"basket": basket, "live": live, "live_total": live_total, "cap": cap,
-            "busy": busy, "plan": plan, "started": started}
+            "busy": busy, "plan": plan, "started": started, "turn": turn,
+            "reserved": sorted(reserved)}
 
 
 def status(registry: dict, st: dict) -> None:

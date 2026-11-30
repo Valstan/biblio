@@ -131,6 +131,16 @@ case("счёт мест: заявка без сессии занимает ме�
 case("счёт мест: появившаяся сессия снимает заявку",
      slots._effective_count({"trener": [1]}, {"trener": {"area": "trener", "ts": 1}}), 1)
 
+# бронь места круга: своя не мешает, чужая занимает место
+case("бронь: своя бронь место не занимает",
+     slots._effective_count({"matricarmz": [1]},
+                            {"trener": {"area": "trener", "ts": 1}},
+                            exclude="trener"), 1)
+case("бронь: чужая бронь место занимает",
+     slots._effective_count({"matricarmz": [1]},
+                            {"trener": {"area": "trener", "ts": 1}},
+                            exclude="GONBA"), 2)
+
 
 def main() -> int:
     results = [check(title, got, want) for title, got, want in CASES]
