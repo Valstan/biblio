@@ -167,7 +167,8 @@ def prepare(cfg: dict):
         if fleet_slots.operator_request_pending():
             core.log("ПОЛОСА 1: ждёт заявка оператора (§12.2) — место уступаю")
             return False
-        if not fleet_slots.claim(section, area=area):
+        # `circle=True`: бронь круга не блокирует сам круг (см. fleet_slots).
+        if not fleet_slots.claim(section, area=area, circle=True):
             core.log("ПОЛОСА 1: место не выдано (потолок %d живых агентов на машине) — жду"
                      % fleet_slots.cap())
             return False

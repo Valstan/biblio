@@ -200,16 +200,24 @@ def claims() -> dict:
     return out
 
 
-def _effective_count(live: dict, cl: dict, exclude: str = "") -> int:
+def _effective_count(live: dict, cl: dict, exclude: str = "",
+                       skip_reserved: bool = False) -> int:
     """Живые сессии + заявки, чья сессия ещё не появилась.
 
     `exclude` — раздел, чью собственную заявку не считаем: зарезервированный
     проект берёт место сам, как только машина освободится, иначе бронь
     заблокировала бы и его самого.
+
+    `skip_reserved` — считать ли брони круга. Для своего (проекта круга) брони
+    круга не мешают: круг не должен блокировать сам себя (живой случай 30.11).
+    Для чужих (карусели «Матрицы РМЗ», Сарафана, МиниГена) бронь круга — это
+    и есть «место занято», поэтому они считают все.
     """
     total = sum(len(v) for v in live.values())
     for section, rec in cl.items():
         if exclude and section == exclude:
+            continue
+        if skip_reserved and rec.get("reserved"):
             continue
         area = rec.get("area") or ""
         if not live.get(area):
@@ -217,8 +225,12 @@ def _effective_count(live: dict, cl: dict, exclude: str = "") -> int:
     return total
 
 
-def claim(section: str, area: str = "") -> bool:
-    """Взять место под сессию. False — места нет (потолок reached)."""
+def claim(section: str, area: str = "", circle: bool = False) -> bool:
+    """Взять место под сессию. False — места нет (потолок reached).
+
+    `circle` — это проект круга: бронь круга его не блокирует (см.
+    `_effective_count`).
+    """
     if not _lock_acquire():
         # блокировку держит другой процесс — пробуем ещё раз shortly
         time.sleep(1.5)
@@ -229,7 +241,8 @@ def claim(section: str, area: str = "") -> bool:
         data = _read_json(SLOTS_FILE, {})
         cl = claims()
         limit = cap()
-        if _effective_count(live, cl, exclude=section) >= limit:
+        if _effective_count(live, cl, exclude=section,
+                            skip_reserved=circle) >= limit:
             return False
         cl[section] = {"ts": time.time(), "area": area, "pid": os.getpid(),
                        "reserved": False}
