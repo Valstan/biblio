@@ -60,6 +60,9 @@ PROJECTS_DIR = FLEET_HOME / "projects"
 #: разная (`fleet-carousel.py` против `fleet_carousel.py`), и по ней одного
 #: процесса не отличить от воркера проекта.
 MANAGER_PID_FILE = FLEET_HOME / "manager.pid"
+#: Файл pid смотрителя: без него второй смотритель поднимался рядом
+#: (живой случай 30.11 — их поднимал супервизор смены каждые 5 минут).
+WATCHER_PID_FILE = FLEET_HOME / "watcher.pid"
 WORKER = HERE / "project_carousel.py"
 
 #: Как часто смотрим на корзину и место (сек).
@@ -147,21 +150,29 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def supervisor_alive() -> bool:
-    """Есть ли уже работающий Управляющий флотом (дубль не поднимаем).
-
-    ⚠️ Строка запуска у двух файлов разная: запускалка — `fleet-carousel.py`,
-    сам управляющий — `fleet_carousel.py`. Поиск только по одному имени видел
-    «нет управляющего» ⇒ смотритель поднимал нового каждые 90 секунд
-    (живой случай 30.11). Поэтому сперва — файл с pid, и только потом строка
-    запуска, где отсекаются воркеры проектов и сам смотритель.
-    """
+def _pid_from_file(path: Path) -> int:
     try:
-        pid = int(MANAGER_PID_FILE.read_text(encoding="utf-8").strip() or 0)
+        return int(path.read_text(encoding="utf-8").strip() or 0)
     except (OSError, ValueError):
-        pid = 0
+        return 0
+
+
+def _write_pid(path: Path) -> None:
+    try:
+        FLEET_HOME.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def manager_alive() -> bool:
+    """Жив ли управляющий флотом (по файлу pid)."""
+    pid = _pid_from_file(MANAGER_PID_FILE)
     if pid and pid != os.getpid() and pid_alive(pid):
         return True
+    # запасной путь — строка запуска: имя файла у запускалки и у самого
+    # управляющего разное (`fleet-carousel.py` против `fleet_carousel.py`),
+    # поэтому ищем оба и отсекаем воркеров проектов и смотрителя.
     ps = ("(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
           "Where-Object { $_.CommandLine -like '*fleet*carousel*.py*' -and "
           "$_.CommandLine -notlike '*project_carousel*' -and "
@@ -177,6 +188,12 @@ def supervisor_alive() -> bool:
         if line.isdigit():
             return int(line) > 0
     return True
+
+
+def watcher_alive() -> bool:
+    """Жив ли смотритель флота (по файлу pid)."""
+    pid = _pid_from_file(WATCHER_PID_FILE)
+    return bool(pid and pid != os.getpid() and pid_alive(pid))
 
 
 # ────────────────────────────────────────────────────────── корзина
@@ -363,7 +380,9 @@ def status(registry: dict, st: dict) -> None:
     print("Живых сессий на машине: %d · потолок %d · свободно мест: %d"
           % (live_total, cap, max(0, cap - live_total)))
     print("Управляющий флотом: %s"
-          % ("работает" if supervisor_alive() else "НЕ РАБОТАЕТ — подними смотрителя"))
+          % ("работает" if manager_alive() else "НЕ РАБОТАЕТ"))
+    print("Смотритель флота: %s"
+          % ("работает" if watcher_alive() else "НЕ РАБОТАЕТ"))
     workers = [(sec, rec) for sec, rec in (st.get("workers") or {}).items()
                if pid_alive(int(rec.get("pid") or 0))]
     print("Воркеров в работе: %d%s"
@@ -404,9 +423,13 @@ def main() -> int:
         return 0
 
     if args.watch:
+        if watcher_alive():
+            log("смотритель флота уже есть — второй не запускаю")
+            return 0
+        _write_pid(WATCHER_PID_FILE)
         log("=== смотритель флота запущен ===")
         while True:
-            if not supervisor_alive():
+            if not manager_alive():
                 log("СМОТРИТЕЛЬ: управляющий флотом не найден — поднимаю заново")
                 subprocess.Popen([sys.executable, str(Path(__file__).resolve())],
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -414,15 +437,11 @@ def main() -> int:
             time.sleep(60)
         return 0
 
-    if supervisor_alive():
+    if manager_alive():
         log("управляющий флотом уже работает — второй не запускаю")
         return 0
 
-    try:
-        FLEET_HOME.mkdir(parents=True, exist_ok=True)
-        MANAGER_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
-    except OSError:
-        pass
+    _write_pid(MANAGER_PID_FILE)
     log("=== управляющий флотом запущен (круг: %s) ==="
         % ", ".join(registry_mod.sections(registry)))
     while True:
