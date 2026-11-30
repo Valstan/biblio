@@ -1667,7 +1667,13 @@ class Bridge:
                       system_provider=lambda: self._agent_system(
                           str((agent_chats.get(key) or {}).get("repo") or "")))
         return {"key": key, "agent": agent,
-                "history": chat_store.load(key),
+                # ⚠️ История агента — **память модели** (`{role, content}`), а не
+                # видимая переписка (`{role, text}`): вендор на реплику без
+                # `content` отвечает 400 «no sources available, the input json
+                # is empty (2013)» ⇒ ход умирал, а владелец видел только ошибку
+                # (живой случай 30.11, чат агента «Идеи»). Служебные реплики
+                # («system») в модель не идут — их видит владелец, не модель.
+                "history": chat_store.agent_history(chat_store.load(key)),
                 "area": area, "repo": repo,
                 "pending_from_disk": False}
 
@@ -1779,6 +1785,13 @@ class Bridge:
                     "text": "", "calls": []}
         if result.get("status") == "done":
             chat["history"] = self._trim_history(result.get("history") or [])
+            if not key:
+                # ⚠️ Память «Управляющего» — **та же история**:
+                # `_chat_state("")` отдаёт временный словарь, поэтому без этой
+                # строки модель в своей сессии не видела собственных прежних
+                # ходов (видимая переписка при этом полная — найдено при разборе
+                # чата агента, живой случай 30.11).
+                self.chat_history = chat["history"]
         self._save_pending(key)
         return state.jsonable(self._remember_reply(result, key))
 
@@ -1968,6 +1981,13 @@ class Bridge:
         result = chat["agent"].confirm(approved, chat["history"], area_slug, model)
         if result.get("status") == "done":
             chat["history"] = self._trim_history(result.get("history") or [])
+            if not key:
+                # ⚠️ Память «Управляющего» — **та же история**:
+                # `_chat_state("")` отдаёт временный словарь, поэтому без этой
+                # строки модель в своей сессии не видела собственных прежних
+                # ходов (видимая переписка при этом полная — найдено при разборе
+                # чата агента, живой случай 30.11).
+                self.chat_history = chat["history"]
         self._save_pending(key)
         return state.jsonable(self._remember_reply(result, key))
 
