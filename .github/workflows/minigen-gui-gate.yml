@@ -38,6 +38,12 @@ jobs:
       - name: Сборка
         run: npm run build
       - name: Зависимости Python
-        run: pip install pyyaml
-      - name: Тесты моста
+        run: pip install pyyaml pytest
+      - name: Тесты моста (unittest)
         run: python -m unittest discover -s bridge/tests -t . -v
+      # ⚠️ pytest — вторым шагом: `unittest discover` собирает только классы
+      # TestCase, а часть тестов моста написана в pytest-стиле (функции
+      # `test_*`). Без этого шага 601 тест моста шёл мимо гейта (живой случай
+      # 30.11: тесты есть, в CI их нет).
+      - name: Тесты моста (pytest)
+        run: python -m pytest bridge/tests -q

@@ -50,6 +50,9 @@ function snapshot(over: Partial<FleetSnapshot> = {}): FleetSnapshot {
         auto_merge: false,
         state: 'работает',
         worker_pid: 87860,
+        prompts: [205],
+        prompts_titles: ['Система мозга проекта'],
+        session_verdict: 'управляющий',
         note: '№1 по приоритету владельца'
       },
       {
@@ -59,7 +62,7 @@ function snapshot(over: Partial<FleetSnapshot> = {}): FleetSnapshot {
         repo: 'Valstan/Gonba',
         base_branch: 'origin/main',
         auto_merge: false,
-        state: 'готов',
+        state: 'воркер жив, сессия закрыта',
         worker_pid: 0
       }
     ],
@@ -112,6 +115,9 @@ describe('вкладка «Флот»', () => {
   it('состояния проекта переводятся в тон', () => {
     expect(stateTone('работает')).toBe('ok')
     expect(stateTone('ждёт')).toBe('warn')
+    // ⚠️ Воркер жив, а живой сессии нет — «работает» тут больше не пишется
+    // (живой случай 30.11: так было враньё).
+    expect(stateTone('воркер жив, сессия закрыта')).toBe('warn')
     expect(stateTone('готов')).toBe('muted')
     expect(stateTone('место забронировано')).toBe('info')
     expect(stateTone('начинает')).toBe('info')
@@ -160,6 +166,29 @@ describe('вкладка «Флот»', () => {
     expect(promptsLabel([205, 206])).toBe('#205, #206')
     expect(promptsLabel([])).toBe('—')
     expect(promptsLabel(undefined)).toBe('—')
+  })
+
+  it('колонка «Промты»: номера живых промтов и их заголовки', () => {
+    const rows = circleRows(snapshot())
+    expect(rows[0].prompts).toBe('#205')
+    expect(rows[0].promptTitles).toEqual(['Система мозга проекта'])
+    // Проект без промтов — «—», а не пустая строка.
+    expect(rows[1].prompts).toBe('—')
+    expect(rows[1].promptTitles).toEqual([])
+  })
+
+  it('колонка «Сессия»: вердикт сторожа по последней сессии', () => {
+    const rows = circleRows(snapshot())
+    expect(rows[0].session).toBe('управляющий')
+    // Вердикта нет — «—»: классификация чужая, выдумывать её нельзя.
+    expect(rows[1].session).toBe('—')
+  })
+
+  it('сводка: «готово к мержу» — только если очередь уже посчитана', () => {
+    expect(fleetSummary(snapshot())).not.toContain('готово к мержу')
+    expect(fleetSummary(snapshot({ ready_to_merge: 2 }))).toContain(
+      'готово к мержу: 2'
+    )
   })
 
   it('пустой снимок не падает: пустые таблицы и честные слова', () => {

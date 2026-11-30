@@ -96,6 +96,9 @@
 | Обновление | `tools/minigen-gui/bridge/minigen_update.py` | обновление программы «из окна»: своя ветка → отдельное дерево сборки (`build-src`) → сборка → раскатка |
 | КАРМАН | `tools/minigen-gui/bridge/minigen_karman.py` | канал промтов раздела `MiniGen` |
 | Флот | `tools/minigen-gui/bridge/minigen_fleet.py` | состояние круга флота для вкладки «Флот»: живые сессии машины, потолок и свободные места, состав круга, воркеры, управляющий и смотритель (только чтение) |
+| Промты разделов круга | `tools/minigen-gui/bridge/minigen_fleet_prompts.py` | живые промты разделов КАРМАНА по токену раздела (D-268) для колонки «Промты» |
+| Очередь PR | `tools/minigen-gui/bridge/minigen_review.py` | открытые PR проектов круга для вкладки «На проверку»: состояние проверок, пометка промта, готовность к меру (только чтение) |
+| Машина | `tools/minigen-gui/bridge/minigen_machine.py` | правда о машине: нагрузка (CPU, память, кто чем грузит), все живые агенты с их хозяевами, стек Сарафана (только чтение) |
 | Промты | `tools/minigen-gui/bridge/minigen_prompts.py` | промты и планы, место хранения |
 | Приём | `tools/minimax-project-areas/minigen_karman_prompts.py` | клиент раздела КАРМАНА `MiniGen` (list/--done) |
 | Файлы | `tools/minigen-gui/bridge/minigen_files.py` | ридер файлов оператора с потолками |
