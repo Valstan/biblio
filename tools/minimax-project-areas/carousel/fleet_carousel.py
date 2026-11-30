@@ -1,0 +1,367 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Управляющий флотом: круглосуточный круг проектов (D-267, NIGHT_MODE §16).
+
+Заказ владельца (30.11.2026, ~11:37 МСК): раздать всем проектам по одному
+промту из корзины, гонять по кругу, не больше шести живых агентов на машине,
+управлять всем самому, круглые сутки; если заданий нет — безопасная работа.
+
+Как устроено:
+
+  * **Круг** — реестр `.claude/fleet/fleet.json` в репозитории Мозга (§16.4;
+    единственный источник состава круга, дублировать его нельзя).
+  * **Задания** — разделы КАРМАНА, по разделу на проект (§16.1). Управляющий их
+    только читает; кладёт в корзину свои задания по обслуживанию, когда заявок
+    нет (§16.5).
+  * **Место** — общий потолок 6 живых агентов на машине (§16.3). Считаются все
+    области: полосы «Матрицы РМЗ», Сарафан, МиниГен, флот и сам Управляющий.
+  * **Полоса на проект** — воркер (`project_carousel.py`): одна область, один
+    промт за раз. Воркер сам выходит, когда живых промтов нет (§16.5 — тогда
+    Управляющий кладёт в корзину задание по обслуживанию).
+
+Порядок прохода:
+
+  1. прочитать корзину всех разделов круга;
+  2. посчитать живые сессии машины и свободные места;
+  3. наполнить корзину заданиями по обслуживанию (§16.5), если заявок нет;
+  4. выбрать следующие проекты круга (§16.2: первым идёт тот, у кого промты
+     ждут дольше) и поднять их воркеры, пока есть место;
+  5. дождаться, пока воркер закончит, и взять следующего.
+
+Запуск:
+    python fleet_carousel.py --status      # отчёт: круг, места, кто занят
+    python fleet_carousel.py --once        # один проход
+    python fleet_carousel.py               # демон (круглосуточно)
+    python fleet_carousel.py --watch       # смотритель: поднимает демон, если он упал
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+FLEET_HOME = Path(os.environ.get("FLEET_HOME", r"C:\Users\valstan\bin\fleet"))
+STATE_FILE = FLEET_HOME / "fleet-state.json"
+LOG_FILE = FLEET_HOME / "fleet-carousel.log"
+PROJECTS_DIR = FLEET_HOME / "projects"
+WORKER = HERE / "project_carousel.py"
+
+#: Как часто смотрим на корзину и место (сек).
+POLL_SEC = 45
+
+#: Пауза между двумя заданиями по обслуживанию одного проекта (сек).
+MAINTENANCE_COOLDOWN_SEC = 5400
+
+
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+registry_mod = load_module("fleet_registry", HERE / "fleet_registry.py")
+karman_mod = load_module("fleet_karman", HERE / "fleet_karman.py")
+slots_mod = load_module("fleet_slots", HERE / "fleet_slots.py")
+
+
+# ────────────────────────────────────────────────────────── журнал
+
+def log(msg: str) -> None:
+    line = "%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        FLEET_HOME.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+# ────────────────────────────────────────────────────────── состояние
+
+def default_state() -> dict:
+    return {"started_at": time.strftime("%Y-%m-%d %H:%M:%S"), "workers": {},
+            "maintenance": {}, "rounds": 0}
+
+
+def load_state() -> dict:
+    try:
+        st = json.loads(STATE_FILE.read_text(encoding="utf-8-sig"))
+        if isinstance(st, dict):
+            st.setdefault("workers", {})
+            st.setdefault("maintenance", {})
+            return st
+    except (OSError, ValueError):
+        pass
+    return default_state()
+
+
+def save_state(st: dict) -> None:
+    try:
+        FLEET_HOME.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(STATE_FILE))
+    except OSError:
+        pass
+
+
+# ────────────────────────────────────────────────────────── процессы
+
+def pid_alive(pid: int) -> bool:
+    """Жив ли процесс (Windows — через OpenProcess, без `os.kill`)."""
+    if not pid:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if handle:
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return True
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(int(pid), 0)
+    except OSError:
+        return False
+    return True
+
+
+def supervisor_alive() -> bool:
+    """Есть ли уже работающий Управляющий флотом (дубль не поднимаем)."""
+    ps = ("(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+          "Where-Object { $_.CommandLine -like '*fleet-carousel.py*' -and "
+          "$_.CommandLine -notlike '*--watch*' -and "
+          "$_.ProcessId -ne %d } | Measure-Object).Count" % os.getpid())
+    try:
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                              capture_output=True, text=True, timeout=90)
+    except Exception:  # noqa: BLE001
+        return True
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.isdigit():
+            return int(line) > 0
+    return True
+
+
+# ────────────────────────────────────────────────────────── корзина
+
+def read_basket(registry: dict) -> dict:
+    """Живые промты каждого раздела круга: {раздел: {prompts: [...]}}."""
+    out = {}
+    for section in registry_mod.sections(registry):
+        data, err = karman_mod.read_section(section)
+        if data is None:
+            log("КАРМАН: раздел %s не прочитан (%s)" % (section, err))
+            out[section] = {"prompts": [], "error": err}
+            continue
+        out[section] = data
+    return out
+
+
+def fill_maintenance(registry: dict, basket: dict, st: dict, now: float) -> int:
+    """Корзина пуста ⇒ кладём в неё задание по обслуживанию (§16.5).
+
+    Задание — обычный промт в корзине: те же правила круга, тот же потолок,
+    тот же отчёт. Кладём только в пустой раздел и не чаще, чем раз в
+    MAINTENANCE_COOLDOWN_SEC: иначе круг засоряется заданиями, которые никто
+    не успевает взять.
+    """
+    published = 0
+    for section in registry_mod.sections(registry):
+        if registry_mod.pending(basket, section):
+            continue                      # у проекта есть живые заявки
+        rec = (st.get("maintenance") or {}).get(section) or {}
+        last = float(rec.get("published_at") or 0)
+        if last and (now - last) < MAINTENANCE_COOLDOWN_SEC:
+            continue
+        proj = registry_mod.project(registry, section)
+        title = "Обслуживание проекта %s: безопасный рефакторинг без деградации функций" % section
+        _, body = karman_mod.maintenance_prompt(
+            section, title, proj.get("repo") or "", proj.get("clone") or "",
+            proj.get("base_branch") or "origin/main")
+        pid, err = karman_mod.publish(section, title, body)
+        if not pid:
+            log("ФЛОТ: обслуживание %s не опубликовано (%s)" % (section, err))
+            continue
+        st.setdefault("maintenance", {})[section] = {"published_at": now, "prompt_id": pid}
+        basket[section] = {"prompts": [{"id": pid, "title": title,
+                                        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S")}]}
+        published += 1
+        log("ФЛОТ: заявок нет ⇒ обслуживание %s опубликовано как промт #%d" % (section, pid))
+    return published
+
+
+# ────────────────────────────────────────────────────────── воркеры
+
+def busy_sections(registry: dict, st: dict, live: dict) -> set:
+    """Разделы, у которых агент уже есть: воркер жив ИЛИ в области есть сессия."""
+    busy = set()
+    for section, rec in (st.get("workers") or {}).items():
+        pid = int(rec.get("pid") or 0)
+        if pid_alive(pid):
+            busy.add(section)
+        else:
+            st["workers"].pop(section, None)
+    for proj in registry.get("projects") or []:
+        area = proj.get("area") or ""
+        if live.get(area):
+            busy.add(proj.get("section") or "")
+    return busy
+
+
+def write_config(registry: dict, section: str) -> str:
+    proj = registry_mod.project(registry, section)
+    cfg = {
+        "section": section,
+        "area": proj.get("area") or section,
+        "title": proj.get("title") or section,
+        "repo": proj.get("repo") or "",
+        "clone": proj.get("clone") or "",
+        "base_branch": proj.get("base_branch") or "origin/main",
+    }
+    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = PROJECTS_DIR / ("%s.json" % section)
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return str(path)
+
+
+def start_worker(registry: dict, section: str, st: dict) -> bool:
+    """Поднять воркера проекта."""
+    cfg_path = write_config(registry, section)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        out = open(LOG_FILE, "a", encoding="utf-8")
+    except OSError:
+        out = subprocess.DEVNULL
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(WORKER), "--section", section, "--config", cfg_path],
+            stdout=out, stderr=out, creationflags=flags)
+    except Exception as exc:  # noqa: BLE001
+        log("ФЛОТ: воркер %s не поднялся (%s)" % (section, exc))
+        return False
+    st.setdefault("workers", {})[section] = {"pid": proc.pid, "since": time.time(),
+                                            "config": cfg_path}
+    log("ФЛОТ: воркер %s поднят (pid %s)" % (section, proc.pid))
+    return True
+
+
+# ────────────────────────────────────────────────────────── проход
+
+def run_once(registry: dict, st: dict) -> dict:
+    """Один проход круга. Возвращает сводку."""
+    now = time.time()
+    st["rounds"] = int(st.get("rounds") or 0) + 1
+    basket = read_basket(registry)
+    live = slots_mod.live_by_area()
+    live_total = sum(len(v) for v in live.values())
+    cap = slots_mod.cap()
+
+    fill_maintenance(registry, basket, st, now)
+
+    busy = busy_sections(registry, st, live)
+    plan = registry_mod.plan(registry, basket, busy, live_total, cap)
+    started = []
+    for section in plan:
+        if start_worker(registry, section, st):
+            started.append(section)
+    if started:
+        log("ФЛОТ: место выдано: %s (живых сессий %d, потолок %d)"
+            % (", ".join(started), live_total, cap))
+    elif plan:
+        log("ФЛОТ: место есть, но поднять не удалось: %s" % ", ".join(plan))
+    return {"basket": basket, "live": live, "live_total": live_total, "cap": cap,
+            "busy": busy, "plan": plan, "started": started}
+
+
+def status(registry: dict, st: dict) -> None:
+    basket = read_basket(registry)
+    live = slots_mod.live_by_area()
+    live_total = sum(len(v) for v in live.values())
+    cap = slots_mod.cap()
+    busy = busy_sections(registry, st, live)
+    print("=" * 78)
+    print("Флот — круг проектов на %s" % time.strftime("%Y-%m-%d %H:%M"))
+    print("=" * 78)
+    print("Живых сессий на машине: %d · потолок %d · свободно мест: %d"
+          % (live_total, cap, max(0, cap - live_total)))
+    print("-" * 78)
+    for section in registry_mod.circle_order(registry, basket):
+        proj = registry_mod.project(registry, section)
+        items = registry_mod.pending(basket, section)
+        ids = [int(p.get("id") or 0) for p in items]
+        state = "РАБОТАЕТ" if section in busy else ("ждёт" if ids else "—")
+        print("  %-18s %-9s промты: %-14s область %-11s %s"
+              % (section, state, ids[:4], proj.get("area") or "—",
+                 (proj.get("note") or "")[:40]))
+    print("-" * 78)
+    print("Журнал: %s" % LOG_FILE)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Управляющий флотом (D-267)")
+    ap.add_argument("--once", action="store_true", help="один проход и выход")
+    ap.add_argument("--status", action="store_true", help="только отчёт")
+    ap.add_argument("--watch", action="store_true",
+                    help="смотритель: поднимает рабочий процесс, если он упал")
+    ap.add_argument("--registry", default="", help="путь к реестру круга")
+    args = ap.parse_args()
+
+    try:
+        registry = registry_mod.load_registry(args.registry)
+    except (OSError, ValueError) as exc:
+        log("ФЛОТ: реестр круга не прочитан (%s)" % exc)
+        return 1
+
+    st = load_state()
+    if args.status:
+        status(registry, st)
+        return 0
+
+    if args.watch:
+        log("=== смотритель флота запущен ===")
+        while True:
+            if not supervisor_alive():
+                log("СМОТРИТЕЛЬ: управляющий флотом не найден — поднимаю заново")
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve())],
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                time.sleep(90)
+            time.sleep(60)
+        return 0
+
+    if supervisor_alive():
+        log("управляющий флотом уже работает — второй не запускаю")
+        return 0
+
+    log("=== управляющий флотом запущен (круг: %s) ==="
+        % ", ".join(registry_mod.sections(registry)))
+    while True:
+        try:
+            run_once(registry, st)
+            save_state(st)
+        except Exception as exc:  # noqa: BLE001
+            log("ОШИБКА прохода: %r" % (exc,))
+        if args.once:
+            break
+        time.sleep(POLL_SEC)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

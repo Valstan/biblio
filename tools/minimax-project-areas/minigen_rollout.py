@@ -86,6 +86,13 @@ FILES = ("minigen_core.py", "minimax-netwatch.py", "minimax-sessionwatch.py",
          # сторожа из каталога уровнем выше, обёртки — каркас рядом с собой.
          "carousel/matrica-night-carousel.py",
          "carousel/minigen-night-carousel.py",
+         # 30.11 (D-267): круглосуточный флот — управляющий кругом,
+         # воркер проекта, общий счётчик слотов, реестр круга, клиент КАРМАНА.
+         "carousel/fleet_carousel.py",
+         "carousel/project_carousel.py",
+         "carousel/fleet_slots.py",
+         "carousel/fleet_registry.py",
+         "carousel/fleet_karman.py",
          "carousel/sarafan-night-carousel.py")
 # ⚠️ **Конфиг областей (`mcode-project-areas.json`) в списке раскатки НЕТ — и
 # это решение, а не забывчивость** (канон владельца 27.11):
@@ -1015,6 +1022,11 @@ def main() -> int:
     for name in ("minigen_core.py", "minigen_thread.py", "minimax-netwatch.py",
                  "minimax-sessionwatch.py", "minimax-autheal.py", "minimax-points.py",
                  "carousel/matrica-night-carousel.py", "carousel/minigen-night-carousel.py",
+                 "carousel/fleet_carousel.py",
+                 "carousel/project_carousel.py",
+                 "carousel/fleet_slots.py",
+                 "carousel/fleet_registry.py",
+                 "carousel/fleet_karman.py",
                  "carousel/sarafan-night-carousel.py"):
         r = subprocess.run([sys.executable, "-m", "py_compile", str(BIN / name)],
                            capture_output=True, text=True)

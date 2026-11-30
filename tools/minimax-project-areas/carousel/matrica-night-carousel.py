@@ -95,6 +95,15 @@ TREE_BUSY_WINDOW_MS = 10 * 60 * 1000
 #: Карусель крутится вхолостую, промты висят «в работе» без работы.
 PENDING_APPEAR_TIMEOUT_SEC = 420
 
+#: Потолок живых агентов на машине (D-267, NIGHT_MODE §16.3): не больше шести
+#: ОДНОВРЕМЕННО на всей машине. Считаются все живые сессии всех областей —
+#: «Матрица РМЗ», Сарафан, МиниГен, флот и сам Управляющий (замер D-266:
+#: седьмой агент — это задержка, а не скорость). Проверка идёт перед стартом
+#: сессии; место берётся под блокировкой (`fleet_slots.py`), чтобы две
+#: карусели не выдали шестого и седьмого одновременно.
+#: None ⇒ проверка выключена (обёртки могут переопределить ручку).
+SLOT_GATE = None
+
 #: Инструкция агенту про архив промта (переопределяется под другой проект).
 ARCHIVE_HINT = """10. АРХИВ ПРОМТА — по факту выполнения (архив = «сделано»). Когда задача выполнена и PR слит:
     $env:PROMPTS_TOKEN_MATRICARMZ = (Get-Content "$env:USERPROFILE\\.matricarmz-keys\\prompts-token" -Raw).Trim()
@@ -647,8 +656,58 @@ def lane_snapshot(lane: dict) -> dict:
         con.close()
 
 
+#: Модуль счётчика слотов (грузим один раз).
+_SLOTS = None
+
+
+def _slots_module():
+    """`fleet_slots.py` рядом с каркасом (может отсутствовать — не беда)."""
+    global _SLOTS
+    if _SLOTS is None:
+        spec = importlib.util.spec_from_file_location(
+            "fleet_slots", str(Path(__file__).resolve().parent / "fleet_slots.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _SLOTS = mod
+    return _SLOTS
+
+
+def _machine_slot_gate(lane: dict) -> bool:
+    """Есть ли место под новую сессию — потолок живых агентов на машине.
+
+    Если счётчик недоступен — место разрешаем: поломка учёта не должна
+    останавливать работу (потолок проверяет ещё и Управляющий флотом).
+    """
+    try:
+        mod = _slots_module()
+    except Exception:  # noqa: BLE001
+        return True
+    try:
+        section = lane.get("section") or lane.get("slug") or ""
+        return bool(mod.claim(section, area=lane.get("slug") or ""))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _release_slot(lane: dict) -> None:
+    """Вернуть место: сессия не поднялась — слот не должен пропасть."""
+    try:
+        mod = _slots_module()
+        mod.release(lane.get("section") or lane.get("slug") or "")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def start_session(lane: dict, prompt_text: str) -> bool:
     """Новая сессия в области с заданным текстом (текст идёт через stdin)."""
+    # ⚠️ ПОТОЛОК МАШИНЫ (D-267, §16.3): живая сессия уже шестая — седьмую
+    #    не поднимаем. Место берётся под блокировкой, чтобы две карусели
+    #    не выдали его одновременно.
+    gate = SLOT_GATE if SLOT_GATE is not None else _machine_slot_gate
+    if not gate(lane):
+        log("ПОЛОСА %d: место не выдано (потолок живых агентов на машине) — жду"
+            % lane["n"])
+        return False
     env = core.area_env(area_dir(lane))
     cmd = [str(core.MCODE), "exec", "--cwd", lane["folder"], "--input", "-"]
     try:
@@ -662,6 +721,7 @@ def start_session(lane: dict, prompt_text: str) -> bool:
                                 stdout=out, stderr=out, creationflags=flags)
     except Exception as exc:  # noqa: BLE001
         log("ПОЛОСА %d: не удалось запустить mcode exec (%s)" % (lane["n"], exc))
+        _release_slot(lane)
         return False
     try:
         proc.stdin.write(prompt_text.encode("utf-8"))
