@@ -214,6 +214,28 @@ def prompt_files(prompt_id: int) -> set:
     return out
 
 
+def _lane_free(ls: dict) -> bool:
+    """Полоса свободна: ничего не держит и не ждёт подтверждения сессии."""
+    return not ls.get("cur") and not ls.get("pending")
+
+
+def _pick_lane_for_new(st: dict) -> dict:
+    """Куда класть свежий промт.
+
+    Раньше выбиралась полоса с самой короткой очередью, а при равных очередях —
+    первая по номеру. Из-за этого промт, добавленный в раздел КАРМАНА, когда
+    работают первая и вторая полосы, вставал в очередь первой и ждал её, даже
+    если третья полоса свободна: **заявка оператора не могла пойти параллельно**
+    (D-264, протокол ночной смены §12).
+
+    Теперь — свободная полоса (из свободных — с самой короткой очередью).
+    Порядок внутри полосы прежний: по возрастанию номеров промтов.
+    """
+    free = [L for L in LANES if _lane_free(st["lanes"][L["slug"]])]
+    pool = free or LANES
+    return min(pool, key=lambda L: len(st["lanes"][L["slug"]].get("queue") or []))
+
+
 def refresh_queues(st: dict) -> None:
     """Подобрать новые живые промты раздела в очереди полос.
 
@@ -237,7 +259,7 @@ def refresh_queues(st: dict) -> None:
     known |= set(st.get("reserve") or [])
     fresh = [pid for pid in live if pid not in known]
     for pid in fresh:
-        lane = min(LANES, key=lambda L: len(st["lanes"][L["slug"]].get("queue") or []))
+        lane = _pick_lane_for_new(st)
         ls = st["lanes"][lane["slug"]]
         ls["queue"] = sorted(set(ls.get("queue") or []) | {pid})
         log("ПОЛОСА %d: новый живой промт #%d добавлен в очередь" % (lane["n"], pid))
