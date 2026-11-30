@@ -190,8 +190,11 @@ def prepare(cfg: dict):
 
     # ── «жив ли воркер этого проекта»
     def worker_alive() -> bool:
+        # ⚠️ Имя файла в строке запуска — `project_carousel.py` (подчёркивание).
+        # Ищем оба написания: по одному воркер не видел воркера и второй
+        # поднимался рядом (живой случай 30.11).
         ps = ("(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
-              "Where-Object { $_.CommandLine -like '*project-carousel.py*' -and "
+              "Where-Object { $_.CommandLine -like '*project*carousel*.py*' -and "
               "$_.CommandLine -like '*%s*' -and "
               "$_.ProcessId -ne %d } | Measure-Object).Count"
               % (section, os.getpid()))
