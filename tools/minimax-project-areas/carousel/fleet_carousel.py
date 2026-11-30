@@ -378,20 +378,21 @@ def run_once(registry: dict, st: dict) -> dict:
     # карусель со своей очередью, а проекты круга (ждущие с 28.11) не дождались
     # бы очереди никогда. Бронь не поднимает сессию и не считается живым
     # агентом; пока ждёт заявка оператора, круг место уступает.
+    old_reserved = set(st.get("reserved") or {})
     reserved = set()
-    for section in (st.get("reserved") or {}):
-        if registry_mod.pending(work, section) and not operator_wait:
-            reserved.add(section)
-    if not reserved and not operator_wait and waiting:
+    if not operator_wait and waiting:
+        # Бронь — ЗА ТЕКУЩИМ ХОДОМ: первый проект круга, у которого есть
+        # незакрытая работа и который ещё не в работе. Как только ход взял
+        # слот, область занята живой сессией ⇒ бронь в счёте мест не значится
+        # ⇒ старые карусели снова могут брать место.
         turn = waiting[:1]
         proj = registry_mod.project(registry, turn[0])
         if slots_mod.reserve(turn[0], area=proj.get("area") or ""):
             reserved.add(turn[0])
-            log("ФЛОТ: место в очереди за проектом %s" % turn[0])
-    # Бронь, которая больше не нужна (работа закрыта), снимаем.
-    for section in list((st.get("reserved") or {}).keys()):
-        if section in reserved:
-            continue
+            if turn[0] not in old_reserved:
+                log("ФЛОТ: место в очереди за проектом %s" % turn[0])
+    # Бронь, которая переехала на другой ход, снимаем.
+    for section in old_reserved - reserved:
         slots_mod.release(section)
         log("ФЛОТ: бронь места %s снята" % section)
     st["reserved"] = {s: {"since": now} for s in reserved}
