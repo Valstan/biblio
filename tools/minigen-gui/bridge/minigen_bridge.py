@@ -70,6 +70,7 @@ import minigen_install as install_mod  # noqa: E402
 import minigen_repos as repos_mod      # noqa: E402
 import minigen_errors as errors_mod     # noqa: E402 — свои критические ошибки (#185)
 import minigen_fleet as fleet_mod       # noqa: E402 — флот: живые агенты и круг (30.11)
+import minigen_review as review_mod     # noqa: E402 — очередь готовых PR круга (30.11)
 from minigen_agent import Agent, ModelUnavailable  # noqa: E402
 import minigen_agent as agent_mod  # noqa: E402 — системный промпт по умолчанию
 
@@ -86,6 +87,10 @@ PROMPT_DISPATCH_EVERY = 60
 #: (секунды). Цикл автораздачи ходит раз в минуту — без этого журнал забивался
 #: бы одной и той же строкой. Первое появление причины пишется сразу.
 PROMPT_NOTE_EVERY = 6 * 3600
+
+#: Сколько живёт кэш очереди PR в памяти моста (секунды). Одна очередь —
+#: восемь вызовов `gh`, а вкладка спрашивает её по таймеру.
+REVIEW_CACHE_TTL = 60
 
 # ──────────────────────────────────── водитель сессий проекта (промт #174, #177)
 #: Значения переключателя «водитель проекта» — **как в ядре**
@@ -268,6 +273,10 @@ class Bridge:
         self._points: dict[str, dict[str, Any]] = {}
         self._points_at: dict[str, int] = {}
         self._points_lock = threading.Lock()
+        # ⚠️ Очередь PR круга — **с кэшем на минуту**: одна проверка — это
+        # восемь вызовов `gh` (по проекту), а вкладка «На проверку» спрашивает
+        # очередь по таймеру. Кэш в памяти: на диск мост ничего не пишет.
+        self._review_cache: dict[str, Any] = {"at": 0.0, "data": {}}
         self._daemon_stop = threading.Event()
         self._daemon_thread: threading.Thread | None = None
         self._prompt_stop = threading.Event()
@@ -591,6 +600,9 @@ class Bridge:
             # (заказ владельца 30.11: «где мне смотреть, какие агенты
             # запущены и работают?»)
             "fleet.status": self.cmd_fleet_status,
+            # очередь готовых PR круга (вкладка «На проверку»): **только
+            # чтение** — `gh pr list`, без мержа и без закрытия
+            "review.queue": self.cmd_review_queue,
         }
 
     # Команды, чей вызов **не** отчитывается в «ящик отчётов»: иначе
@@ -604,9 +616,11 @@ class Bridge:
     # ⚠️ `fleet.status` — вкладка «Флот» спрашивает состояние флота по
     # таймеру (заказ владельца 30.11): это чтение, а отчёт о нём в «ящике
     # отчётов» только забил бы его шумом.
+    # ⚠️ `review.queue` — то же самое: вкладка «На проверку» спрашивает
+    # очередь PR по таймеру.
     NO_REPORT_CMDS = ("chat.", "reports.", "update.status",
                      "agents.list", "karman.status", "prompts.list",
-                     "fleet.status")
+                     "fleet.status", "review.queue")
 
     def dispatch(self, cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         handler = self.handlers.get(cmd)
@@ -2481,6 +2495,35 @@ class Bridge:
         показывает эти пояснения, а не молчит).
         """
         return fleet_mod.snapshot(self.core)
+
+    # ──────────────────────────────────────── очередь готовых PR круга
+    def _review_queue(self, force: bool = False) -> dict[str, Any]:
+        """Очередь открытых PR круга — с кэшем на минуту.
+
+        ⚠️ Кэш нужен потому, что одна очередь — это **восемь** вызовов `gh`
+        (по проекту круга), а вкладка «На проверку» спрашивает её по
+        таймеру. Кэш в памяти процесса: на диск мост ничего не пишет.
+        """
+        now = time.time()
+        cached = self._review_cache or {}
+        data = cached.get("data") or {}
+        fresh = now - float(cached.get("at") or 0) < REVIEW_CACHE_TTL
+        if data and fresh and not force:
+            return data
+        registry = fleet_mod.read_json(fleet_mod.registry_path(), None,
+                                       "Реестр круга")
+        data = review_mod.queue(registry)
+        self._review_cache = {"at": now, "data": data}
+        return data
+
+    def cmd_review_queue(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Очередь открытых PR круга — **только чтение**.
+
+        Заказ владельца (30.11): вкладка «На проверку» — «сколько готовых PR
+        ждут решения». ⚠️ **Мерж и выкладка — решение владельца**: команда
+        ничего не сливает и не закрывает, она только читает.
+        """
+        return self._review_queue()
 
     # ────────────────────────────────────────────── «Хранилище промтов»
     def _prompt_store(self) -> Any:
