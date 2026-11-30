@@ -1,10 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import type { ReviewQueue } from '../src/shared/types'
 import {
+  MERGE_CONFIRM_LABEL,
   checksLabel,
   ciTone,
   createdLabel,
   mergeableLabel,
+  mergeBusy,
+  mergeButton,
+  mergeConfirm,
+  mergeConfirmText,
+  mergeIdle,
+  mergeResult,
   promptLabel,
   reviewNotes,
   reviewRows,
@@ -168,3 +175,65 @@ describe('вкладка «На проверку»', () => {
     expect(reviewSummary(empty)).toContain('готово к мержу: 0')
   })
 })
+
+/**
+ * Кнопка «Слить» (заказ владельца 30.11: решение о мерже остаётся за
+ * владельцем — но кнопка в панели теперь есть).
+ *
+ * Проверяем: кнопка активна только у PR с зелёным CI, у остальных — честная
+ * причина; подтверждение в два шага; после мержа — «Слито» со ссылкой на PR,
+ * а при отказе — причина словами.
+ */
+describe('кнопка «Слить» в очереди', () => {
+  it('кнопка активна только у PR с зелёным CI', () => {
+    const items = queue().items
+    const green = mergeButton(items[0])
+    expect(green.label).toBe('Слить')
+    expect(green.enabled).toBe(true)
+    expect(green.hint).toBe('')
+
+    const red = mergeButton(items[1])
+    expect(red.enabled).toBe(false)
+    expect(red.hint).toContain('красные')
+
+    const without = mergeButton(items[2])
+    expect(without.enabled).toBe(false)
+    expect(without.hint).toContain('нет проверок')
+  })
+
+  it('подтверждение в два шага говорит, что именно сливается', () => {
+    const text = mergeConfirmText(queue().items[0])
+    expect(text).toContain('#380')
+    expect(text).toContain('Valstan/karman')
+    expect(text).toContain('squash')
+    expect(MERGE_CONFIRM_LABEL).toBe('Точно?')
+  })
+
+  it('состояния кнопки: ждёт, сливает, слито, отказ', () => {
+    expect(mergeIdle().status).toBe('idle')
+    expect(mergeConfirm(queue().items[0]).status).toBe('confirm')
+    expect(mergeBusy().status).toBe('busy')
+
+    const done = mergeResult({
+      ok: true,
+      merged: true,
+      pr: { repo: 'Valstan/karman', number: 380, url: 'https://github.com/Valstan/karman/pull/380' }
+    })
+    expect(done.status).toBe('done')
+    expect(done.text).toBe('Слито')
+    expect(done.url).toBe('https://github.com/Valstan/karman/pull/380')
+
+    const failed = mergeResult({ ok: false, merged: false, error: 'проверки CI не зелёные' })
+    expect(failed.status).toBe('failed')
+    expect(failed.text).toContain('Не слилось')
+    expect(failed.text).toContain('проверки CI не зелёные')
+    expect(failed.url).toBe('')
+  })
+
+  it('отказ без причины всё равно говорит словами', () => {
+    const failed = mergeResult(null)
+    expect(failed.status).toBe('failed')
+    expect(failed.text).toContain('причина неизвестна')
+  })
+})
+

@@ -32,9 +32,12 @@ import type {
   MachineSnapshot,
   ModelCatalog,
   NetworkState,
+  OwnerQuestionAnswer,
+  OwnerQuestionsSnapshot,
   ProgramVersion,
   PromptsSnapshot,
   PromptsView,
+  ReviewMergeResult,
   ReviewQueue,
   Settings,
   Snapshot,
@@ -217,12 +220,29 @@ export const api = {
   fleetStatus: () => call<FleetSnapshot>('fleet.status'),
   // ── «На проверку» (очередь готовых PR круга, 30.11) ──────────────────────
   /**
-   * Открытые PR проектов круга — **только чтение**.
+   * Открытые PR проектов круга — чтение.
    *
    * ⚠️ Мерж и выкладка — решение владельца: команда ничего не сливает и не
    * закрывает.
    */
   reviewQueue: () => call<ReviewQueue>('review.queue'),
+  /**
+   * Слить PR круга — **по кнопке владельца** (вкладка «На проверку»).
+   *
+   * ⚠️ Проверки делает мост: PR из круга, PR открыт, проверки CI зелёные.
+   * Мерж — squash, без `--admin` и без `--delete-branch`.
+   */
+  reviewMerge: (repo: string, number: number) =>
+    call<ReviewMergeResult>('review.merge', { repo, number }),
+  // ── «Вопросы» (вкладка «Вопросы», 30.11) ─────────────────────────────────
+  /** Открытые и решённые вопросы владельца (файл на машине). */
+  questionsList: () => call<OwnerQuestionsSnapshot>('questions.list'),
+  /**
+   * Ответить на вопрос: ответ — **ровно один** из вариантов, иначе мост
+   * откажет с причиной, а файл не тронет.
+   */
+  questionsAnswer: (id: string, answer: string) =>
+    call<OwnerQuestionAnswer>('questions.answer', { id, answer }),
   // ── «Машина» (нагрузка, стек Сарафана, все живые агенты — 30.11) ────────
   /** Нагрузка машины, кто чем грузит, стек Сарафана и все живые агенты. */
   machineStatus: () => call<MachineSnapshot>('machine.status'),

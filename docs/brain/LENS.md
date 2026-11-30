@@ -97,7 +97,8 @@
 | КАРМАН | `tools/minigen-gui/bridge/minigen_karman.py` | канал промтов раздела `MiniGen` |
 | Флот | `tools/minigen-gui/bridge/minigen_fleet.py` | состояние круга флота для вкладки «Флот»: живые сессии машины, потолок и свободные места, состав круга, воркеры, управляющий и смотритель (только чтение) |
 | Промты разделов круга | `tools/minigen-gui/bridge/minigen_fleet_prompts.py` | живые промты разделов КАРМАНА по токену раздела (D-268) для колонки «Промты» |
-| Очередь PR | `tools/minigen-gui/bridge/minigen_review.py` | открытые PR проектов круга для вкладки «На проверку»: состояние проверок, пометка промта, готовность к меру (только чтение) |
+| Очередь PR | `tools/minigen-gui/bridge/minigen_review.py` | открытые PR проектов круга для вкладки «На проверку»: состояние проверок, пометка промта, готовность к меру; **слив по кнопке владельца** (`review.merge`: только PR круга, только открытый, только с зелёным CI, squash — без `--admin` и без `--delete-branch`) |
+| Вопросы владельца | `tools/minigen-gui/bridge/minigen_questions.py` | вопросы владельца для вкладки «Вопросы»: чтение файла вопросов и запись ответа кнопкой (ответ — ровно один из вариантов, запись атомарная, повторный ответ перезаписывает) |
 | Машина | `tools/minigen-gui/bridge/minigen_machine.py` | правда о машине: нагрузка (CPU, память, кто чем грузит), все живые агенты с их хозяевами, стек Сарафана (только чтение) |
 | Промты | `tools/minigen-gui/bridge/minigen_prompts.py` | промты и планы, место хранения |
 | Приём | `tools/minimax-project-areas/minigen_karman_prompts.py` | клиент раздела КАРМАНА `MiniGen` (list/--done) |
@@ -121,9 +122,10 @@
 | Дымовой режим | `tools/minigen-gui/src/main/smoke.ts` | снимки вкладок для приёмки глазами |
 | Мост в окно | `tools/minigen-gui/src/preload/index.ts` | `contextBridge`: `call`, `openExternal`, `saveText`, `pickFiles` |
 | Оболочка | `tools/minigen-gui/src/renderer/src/App.tsx` | вкладки, опрос состояния, обработка ошибок |
-| Вкладки | `tools/minigen-gui/src/renderer/src/tabs/` | Области · Статистика · Сеть · Чат · Журнал · Гены · Агенты · **Флот** · Промты · Обновление · Настройки |
+| Вкладки | `tools/minigen-gui/src/renderer/src/tabs/` | Области · Статистика · Сеть · Чат · Журнал · Гены · Агенты · **Флот** · **На проверку** · **Вопросы** · Промты · Обновление · Настройки |
 | Ряд действий агента | `tools/minigen-gui/src/renderer/src/tabs/ActionRow.tsx`, `tools/minigen-gui/src/renderer/src/tabs/agent-actions.ts` | кнопки управления агентом — **в одну строку**; не помещаются ⇒ значки, подпись **над** кнопкой при наведении |
 | Переключатель запуска | `tools/minigen-gui/src/renderer/src/tabs/launch-view.ts` | логика режима запуска агента: три режима, режим области важнее общего, подтверждение смены (промт #283) |
+| Вопросы владельца | `tools/minigen-gui/src/renderer/src/tabs/QuestionsTab.tsx`, `tools/minigen-gui/src/renderer/src/tabs/questions-view.ts` | вкладка «Вопросы»: открытые вопросы и ответ **кнопкой** (два шага: «Выбрать» → «Точно?»), решённые — в блоке «Решено» |
 | Контракт | `tools/minigen-gui/src/shared/types.ts` | общий контракт данных окна и моста |
 
 ### Слой 4 — встроенная нейросеть

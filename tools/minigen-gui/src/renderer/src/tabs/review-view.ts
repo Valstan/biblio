@@ -8,12 +8,14 @@
  * ⚠️ Никаких выдуманных данных: чего нет — показываем «—», а не догадку.
  * Пустая очередь — пустая таблица и честное «очередь пуста», а не ошибка.
  *
- * ⚠️ **Мерж и выкладка — решение владельца.** Здесь только чтение: кнопок
- * «слить» и «закрыть» нет, и появление такой кнопки — отдельное решение
- * владельца, а не следствие этой правки.
+ * ⚠️ **Мерж и выкладка — решение владельца.** Кнопка «Слить» в строке PR
+ * есть, но нажимает её **человек**: автоматического мержа нет и не будет.
+ * Кнопка активна только у PR круга с зелёным CI; у остальных она неактивна,
+ * а рядом — причина почему. Кнопки «закрыть» нет: закрывать PR программа
+ * не умеет и не учится.
  */
 
-import type { ReviewItem, ReviewQueue } from '@shared/types'
+import type { ReviewItem, ReviewMergeResult, ReviewQueue } from '@shared/types'
 
 /** Тон подписи: цвет чипа в окне. */
 export type Tone = 'ok' | 'warn' | 'bad' | 'info' | 'muted'
@@ -156,4 +158,124 @@ export function reviewNotes(queue: ReviewQueue | null): string[] {
     if (!out.includes(text)) out.push(text)
   }
   return out
+}
+
+/* ─────────────────────────────────────────────── слияние PR (кнопка владельца) */
+
+/** Тексты кнопки мержа — их видит владелец. */
+export const MERGE_LABEL = 'Слить'
+export const MERGE_CONFIRM_LABEL = 'Точно?'
+export const MERGE_OK_TEXT = 'Слито'
+export const MERGE_FAIL_PREFIX = 'Не слилось:'
+
+/** Кнопка «Слить» в строке PR. */
+export interface MergeButton {
+  /** надпись на кнопке */
+  label: string
+  /** можно ли нажать */
+  enabled: boolean
+  /** почему нельзя (пусто — можно) */
+  hint: string
+}
+
+/**
+ * Данные PR, нужные кнопке «Слить».
+ *
+ * ⚠️ Имена полей — как у моста (`ReviewItem`): так логика кнопки работает и
+ * со строкой очереди, и с элементом моста.
+ */
+export interface MergeTarget {
+  /** состояние проверок словами («зелёный») */
+  ci_state: string
+  /** зелёный CI и есть хоть одна проверка */
+  ready_to_merge: boolean
+  /** репозиторий */
+  repo: string
+  /** номер PR */
+  number: number
+}
+
+/**
+ * Почему PR нельзя слить (по состоянию проверок).
+ *
+ * ⚠️ Честная причина, а не «нельзя»: владелец должен видеть, что мешает.
+ */
+export function mergeBlockedReason(item: MergeTarget | undefined): string {
+  switch ((item?.ci_state || '').trim()) {
+    case 'красный':
+      return 'проверки CI красные — сначала почините'
+    case 'нет проверок':
+      return 'у PR нет проверок CI'
+    case 'ждёт':
+      return 'проверки CI ещё идут'
+    default:
+      return 'CI не зелёный — мёржить нельзя'
+  }
+}
+
+/**
+ * Кнопка «Слить» для строки PR.
+ *
+ * ⚠️ Активна только у PR круга с **зелёным CI**: у остальных — причина
+ * рядом с кнопкой. Репозиторий из круга проверяет мост: он и откажет с
+ * причиной, если репозиторий чужой.
+ */
+export function mergeButton(item: MergeTarget | undefined): MergeButton {
+  if (item?.ready_to_merge === true) {
+    return { label: MERGE_LABEL, enabled: true, hint: '' }
+  }
+  return { label: MERGE_LABEL, enabled: false, hint: mergeBlockedReason(item) }
+}
+
+/** Подтверждение мержа (шаг 2): что именно сливаем. */
+export function mergeConfirmText(item: MergeTarget | undefined): string {
+  const repo = (item?.repo || '').trim() || '—'
+  const number = item?.number ?? 0
+  return `Слить PR #${number} (${repo})? Мерж — squash, ветку сносит человек руками.`
+}
+
+/** Ключ строки PR в карте состояний мержа. */
+export function mergeKey(item: MergeTarget | undefined): string {
+  return `${(item?.repo || '').trim()}:${item?.number ?? 0}`
+}
+
+/** Состояние кнопки мержа. */
+export type MergeStatus = 'idle' | 'confirm' | 'busy' | 'done' | 'failed'
+
+/** Что показывать рядом с кнопкой мержа. */
+export interface MergeState {
+  status: MergeStatus
+  /** текст словами (причина отказа или итог) */
+  text: string
+  /** ссылка на PR (после мержа) */
+  url: string
+}
+
+/** Мерж ещё не начат. */
+export function mergeIdle(): MergeState {
+  return { status: 'idle', text: '', url: '' }
+}
+
+/** Мерж ждёт подтверждения (шаг 2). */
+export function mergeConfirm(item: ReviewItem): MergeState {
+  return { status: 'confirm', text: mergeConfirmText(item), url: '' }
+}
+
+/** Мерж идёт. */
+export function mergeBusy(): MergeState {
+  return { status: 'busy', text: 'сливаю…', url: '' }
+}
+
+/**
+ * Итог мержа: «Слито» со ссылкой на PR или причина отказа.
+ *
+ * ⚠️ Отказ — это причина словами, а не «не получилось»: владелец должен
+ * понять, что именно мешает.
+ */
+export function mergeResult(result: ReviewMergeResult | null): MergeState {
+  if (result?.merged) {
+    return { status: 'done', text: MERGE_OK_TEXT, url: result.pr?.url ?? '' }
+  }
+  const reason = (result?.error || '').trim() || 'причина неизвестна'
+  return { status: 'failed', text: `${MERGE_FAIL_PREFIX} ${reason}`, url: '' }
 }
