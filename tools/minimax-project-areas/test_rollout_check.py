@@ -1,0 +1,244 @@
+# -*- coding: utf-8 -*-
+"""Приёмка: сверка боевого места с эталоном (`minigen_rollout.py --check`).
+
+Живой случай 30.11 (три раза подряд: 10:16 → 15:01 → 15:23). Правка доставки
+паспорта нитки слита в master (PR #302): текст запроса уходит в stdin
+(`stdin_text=`), а cmd.exe больше не режет его по первому переводу строки.
+Но **боевая машина не раскатана** ⇒ новая сессия получает только заголовок
+«ПАСПОРТ НИТКИ (перенос сессии):» (31 знак) — тело паспорта пропало.
+
+Между «PR слит» и «машина починена» была **дыра**: никто не сверял боевое
+место с эталоном, и повтор обнаруживался только по факту — через сутки.
+Теперь сверка есть, и она **ничего не пишет**: `--check` только читает.
+
+Проверяем на живом коде:
+- сверка находит расхождение боевого места с эталоном;
+- сверка честно говорит, что доставка многострочного текста сломана
+  (ядро без `stdin_text` / сторож без `stdin_text=`), и называет причину
+  (cmd.exe режет позиционный аргумент);
+- `--check` не пишет на боевое место ничего;
+- код возврата `--check` — 1, когда место отстаёт, и 0, когда совпадает.
+
+Запуск: python3 tools/minimax-project-areas/test_rollout_check.py
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import pathlib
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def load_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    sys.argv = ["x"]
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def snapshot(root: pathlib.Path) -> dict:
+    """Слепок содержимого папки (путь → байты) — чтобы доказать: не писали."""
+    out: dict = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            out[str(path.relative_to(root))] = path.read_bytes()
+    return out
+
+
+def main() -> int:
+    failures: list[str] = []
+
+    def check(cond: bool, message: str) -> None:
+        if not cond:
+            failures.append(message)
+            print("   FAIL: " + message)
+
+    rollout = load_module("rollout_check", HERE / "minigen_rollout.py")
+
+    # ── 1) сверка вообще есть ──────────────────────────────────────────────
+    print("1) сверка боевого места есть и ничего не пишет")
+    missing = [fname for fname in ("check_live", "live_drift", "live_delivery",
+                                   "print_live_check")
+               if not hasattr(rollout, fname)]
+    for fname in missing:
+        check(False, "в minigen_rollout.py нет функции %s" % fname)
+    check("--check" in (HERE / "minigen_rollout.py").read_text(encoding="utf-8"),
+          "в minigen_rollout.py нет режима --check")
+    if missing:
+        # Без сверки проверять нечего — дальше пошли бы падать с трассировкой.
+        print("❌ приёмка сверки боевого места: FAIL (%d)" % len(failures))
+        return 1
+
+    # Эталон для сверки: настоящие ядро и сторож + заглушка на остальное.
+    repo_core = (HERE / "minigen_core.py").read_bytes()
+    repo_watch = (HERE / "minimax-sessionwatch.py").read_bytes()
+    master: dict = {name: "эталон\n".encode("utf-8") for name in rollout.FILES}
+    master["minigen_core.py"] = repo_core
+    master["minimax-sessionwatch.py"] = repo_watch
+
+    # ── 2) доставка: свежее место — ок, отставшее — сломано и с причиной ──
+    print("2) сверка честно видит сломанную доставку текста запроса")
+    with tempfile.TemporaryDirectory() as tmp:
+        live = pathlib.Path(tmp) / "bin"
+        for name, blob in master.items():
+            path = live / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+
+        ok, why = rollout.live_delivery(live)
+        check(ok is True,
+              "свежее боевое место названо сломанным: %s" % why)
+
+        # Отставшее ядро: параметра `stdin_text` в mcode_run нет.
+        (live / "minigen_core.py").write_bytes(repo_core.replace(b"stdin_text",
+                                                                b"prompt_text"))
+        ok2, why2 = rollout.live_delivery(live)
+        check(ok2 is False, "отставшее ядро названо исправным: %s" % why2)
+        check("cmd.exe" in why2,
+              "причина обрезки не названа (cmd.exe): %s" % why2)
+
+        # Ядро свежее, а сторож отставший: текст идёт позиционным аргументом.
+        (live / "minigen_core.py").write_bytes(repo_core)
+        (live / "minimax-sessionwatch.py").write_bytes(
+            repo_watch.replace(b"stdin_text=", b"prompt_text="))
+        ok3, why3 = rollout.live_delivery(live)
+        check(ok3 is False, "отставший сторож назван исправным: %s" % why3)
+        check("stdin_text" in why3,
+              "сверка не сказала, чего не хватает (stdin_text): %s" % why3)
+
+    # ── 3) расхождение с эталоном ловится ─────────────────────────────────
+    print("3) расхождение боевого места с эталоном ловится")
+    with tempfile.TemporaryDirectory() as tmp:
+        live = pathlib.Path(tmp) / "bin"
+        for name, blob in master.items():
+            path = live / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+        # Один файл отстал, другой потерян.
+        (live / "minigen_core.py").write_bytes(
+            repo_core + "\n# правка на месте\n".encode("utf-8"))
+        (live / "minimax-points.py").unlink()
+
+        def reader(name: str, ref: str = "origin/master") -> bytes:
+            return master[name]
+
+        drift = rollout.live_drift("origin/master", live, reader=reader)
+        states = {item["name"]: item["state"] for item in drift}
+        check(states.get("minigen_core.py") == "отстаёт",
+              "изменённый на месте файл не назван отставшим: %s"
+              % states.get("minigen_core.py"))
+        check(states.get("minimax-points.py") == "нет",
+              "потерянный на месте файл не назван потерянным: %s"
+              % states.get("minimax-points.py"))
+        check(states.get("minigen_thread.py") == "такой же",
+              "совпадающий файл назван отставшим: %s"
+              % states.get("minigen_thread.py"))
+
+    # ── 4) `--check` ничего не пишет и честно отвечает кодом ──────────────
+    print("4) `--check` ничего не пишет и отвечает кодом")
+    with tempfile.TemporaryDirectory() as tmp:
+        live = pathlib.Path(tmp) / "bin"
+        program = pathlib.Path(tmp) / "program"
+        source = pathlib.Path(tmp) / "source"
+        program.mkdir(parents=True, exist_ok=True)
+        source.mkdir(parents=True, exist_ok=True)
+        for name, blob in master.items():
+            path = live / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+        # Боевое место отстало: ядро без `stdin_text`.
+        (live / "minigen_core.py").write_bytes(repo_core.replace(b"stdin_text",
+                                                                b"prompt_text"))
+
+        old_bin = rollout.BIN
+        old_root = rollout.PROGRAM_ROOT
+        old_src = rollout.PROGRAM_SRC
+        old_ref = rollout.own_ref
+        old_master = rollout.master_file
+        old_target = rollout.target_hash
+        old_bundle = rollout.built_commit
+        old_resolve = rollout.resolve_hash
+        rollout.BIN = live
+        rollout.PROGRAM_ROOT = program
+        rollout.PROGRAM_SRC = source
+        rollout.own_ref = lambda repo: "origin/master"
+        rollout.master_file = lambda name, ref="origin/master": master[name]
+        rollout.target_hash = lambda ref="origin/master": "deadbeef"
+        rollout.built_commit = lambda *a, **k: ""
+        rollout.resolve_hash = lambda rev: ""
+        before = snapshot(live)
+        out = io.StringIO()
+        argv = sys.argv
+        try:
+            sys.argv = ["minigen_rollout.py", "--check"]
+            with contextlib.redirect_stdout(out):
+                rc = rollout.main()
+        finally:
+            sys.argv = argv
+            rollout.BIN = old_bin
+            rollout.PROGRAM_ROOT = old_root
+            rollout.PROGRAM_SRC = old_src
+            rollout.own_ref = old_ref
+            rollout.master_file = old_master
+            rollout.target_hash = old_target
+            rollout.built_commit = old_bundle
+            rollout.resolve_hash = old_resolve
+        after = snapshot(live)
+
+        check(before == after,
+              "--check изменил боевое место: %s" % sorted(
+                  set(before) ^ set(after)) or "содержимое отличается")
+        check(rc == 1, "--check вернул код %s, а место отстаёт (ждали 1)" % rc)
+        text = out.getvalue()
+        check("отстаёт" in text, "--check не сказал про расхождение: %s" % text)
+        check("cmd.exe" in text, "--check не назвал причину обрезки: %s" % text)
+        check("minigen_rollout.py" in text,
+              "--check не подсказал, чем чинить: %s" % text)
+
+        # А когда место совпадает с эталоном — код 0.
+        for name, blob in master.items():
+            path = live / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+        rollout.BIN = live
+        rollout.PROGRAM_ROOT = program
+        rollout.PROGRAM_SRC = source
+        rollout.own_ref = lambda repo: "origin/master"
+        rollout.master_file = lambda name, ref="origin/master": master[name]
+        rollout.target_hash = lambda ref="origin/master": "deadbeef"
+        rollout.built_commit = lambda *a, **k: ""
+        rollout.resolve_hash = lambda rev: ""
+        out2 = io.StringIO()
+        argv = sys.argv
+        try:
+            sys.argv = ["minigen_rollout.py", "--check"]
+            with contextlib.redirect_stdout(out2):
+                rc2 = rollout.main()
+        finally:
+            sys.argv = argv
+            rollout.BIN = old_bin
+            rollout.PROGRAM_ROOT = old_root
+            rollout.PROGRAM_SRC = old_src
+            rollout.own_ref = old_ref
+            rollout.master_file = old_master
+            rollout.target_hash = old_target
+            rollout.built_commit = old_bundle
+            rollout.resolve_hash = old_resolve
+        check(rc2 == 0,
+              "--check вернул код %s, а место совпадает (ждали 0): %s"
+              % (rc2, out2.getvalue()))
+
+    if failures:
+        print("❌ приёмка сверки боевого места: FAIL (%d)" % len(failures))
+        return 1
+    print("✅ приёмка сверки боевого места: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
