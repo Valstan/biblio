@@ -95,6 +95,7 @@
 | Установка | `tools/minigen-gui/bridge/minigen_install.py` | установка программы и ярлыков |
 | Обновление | `tools/minigen-gui/bridge/minigen_update.py` | обновление программы «из окна»: своя ветка → отдельное дерево сборки (`build-src`) → сборка → раскатка |
 | КАРМАН | `tools/minigen-gui/bridge/minigen_karman.py` | канал промтов раздела `MiniGen` |
+| Флот | `tools/minigen-gui/bridge/minigen_fleet.py` | состояние круга флота для вкладки «Флот»: живые сессии машины, потолок и свободные места, состав круга, воркеры, управляющий и смотритель (только чтение) |
 | Промты | `tools/minigen-gui/bridge/minigen_prompts.py` | промты и планы, место хранения |
 | Приём | `tools/minimax-project-areas/minigen_karman_prompts.py` | клиент раздела КАРМАНА `MiniGen` (list/--done) |
 | Файлы | `tools/minigen-gui/bridge/minigen_files.py` | ридер файлов оператора с потолками |
@@ -117,7 +118,7 @@
 | Дымовой режим | `tools/minigen-gui/src/main/smoke.ts` | снимки вкладок для приёмки глазами |
 | Мост в окно | `tools/minigen-gui/src/preload/index.ts` | `contextBridge`: `call`, `openExternal`, `saveText`, `pickFiles` |
 | Оболочка | `tools/minigen-gui/src/renderer/src/App.tsx` | вкладки, опрос состояния, обработка ошибок |
-| Вкладки | `tools/minigen-gui/src/renderer/src/tabs/` | Области · Статистика · Сеть · Чат · Журнал · Гены · Агенты · Промты · Обновление · Настройки |
+| Вкладки | `tools/minigen-gui/src/renderer/src/tabs/` | Области · Статистика · Сеть · Чат · Журнал · Гены · Агенты · **Флот** · Промты · Обновление · Настройки |
 | Ряд действий агента | `tools/minigen-gui/src/renderer/src/tabs/ActionRow.tsx`, `tools/minigen-gui/src/renderer/src/tabs/agent-actions.ts` | кнопки управления агентом — **в одну строку**; не помещаются ⇒ значки, подпись **над** кнопкой при наведении |
 | Переключатель запуска | `tools/minigen-gui/src/renderer/src/tabs/launch-view.ts` | логика режима запуска агента: три режима, режим области важнее общего, подтверждение смены (промт #283) |
 | Контракт | `tools/minigen-gui/src/shared/types.ts` | общий контракт данных окна и моста |

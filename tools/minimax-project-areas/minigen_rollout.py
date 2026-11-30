@@ -93,6 +93,14 @@ FILES = ("minigen_core.py", "minimax-netwatch.py", "minimax-sessionwatch.py",
          "carousel/fleet_slots.py",
          "carousel/fleet_registry.py",
          "carousel/fleet_karman.py",
+         # ⚠️ 30.11 (вкладка «Флот» программы): модуль `minigen_fleet.py`
+         # лежит в `tools/minigen-gui/bridge/`, и в этом списке его **нет**
+         # по умыслу. Список везёт **демонам** в `bin`, а мостовые модули
+         # едут вместе с программой: раскатка копирует дерево моста целиком
+         # (`_copy_tree` от `tools/minigen-gui/bridge` в папку программы).
+         # Если добавить его сюда, на машине появится лишняя копия файла в
+         # `bin`, а каталог демонов в `sys.path` стоит раньше моста ⇒ мост
+         # импортировал бы **другую** копию того же модуля.
          "carousel/sarafan-night-carousel.py")
 # ⚠️ **Конфиг областей (`mcode-project-areas.json`) в списке раскатки НЕТ — и
 # это решение, а не забывчивость** (канон владельца 27.11):
