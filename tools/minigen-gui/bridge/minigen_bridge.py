@@ -76,6 +76,7 @@ import minigen_review as review_mod     # noqa: E402 — очередь гото
 import minigen_questions as questions_mod  # noqa: E402 — вопросы владельца (30.11)
 import minigen_machine as machine_mod   # noqa: E402 — нагрузка машины и стек Сарафана (30.11)
 import minigen_day as day_mod            # noqa: E402 — «Сутки»: кто работал и обслуживался (#432)
+import minigen_tick as tick_mod          # noqa: E402 — ТИК-ТАК: планировщик работы агентов (D-274)
 import minigen_proxy as proxy_mod        # noqa: E402 — прокси из реестра машины (#499)
 from minigen_agent import Agent, ModelUnavailable  # noqa: E402
 import minigen_agent as agent_mod  # noqa: E402 — системный промпт по умолчанию
@@ -117,6 +118,14 @@ DAY_CACHE_TTL = 30
 #: Сколько живут прочитанные промты разделов (секунды). Они не зависят от
 #: окна, поэтому переиспользуются при его смене.
 DAY_PROMPTS_TTL = 60
+
+#: Как часто перемерять нагрузку машины для адаптации ТИК-ТАК (секунды).
+#: ⚠️ Замер стоит секунды (PowerShell), а тик бывает каждые пол-минуты —
+#: без кэша служба сама себе мешала бы.
+TICK_LOAD_TTL = 60
+
+#: Как часто пересчитывать свободные места флота для адаптации (секунды).
+TICK_FREE_TTL = 30
 
 # ──────────────────────────────────── водитель сессий проекта (промт #174, #177)
 #: Значения переключателя «водитель проекта» — **как в ядре**
@@ -323,12 +332,21 @@ class Bridge:
         # ⚠️ Промт КАРМАНА #471: очередь заданий от круга флота (внешний вход).
         self._task_stop = threading.Event()
         self._task_thread: threading.Thread | None = None
+        # ⚠️ ТИК-ТАК (решение D-274): служба планировщика работы агентов.
+        # Пока выключена (настройка `tickEnabled`) — поток спит и ничего не
+        # трогает. Нагрузка машины и число свободных мест **кэшируются**:
+        # замер стоит секунды, а тик бывает чаще.
+        self._tick_stop = threading.Event()
+        self._tick_thread: threading.Thread | None = None
+        self._tick_load_cache: dict[str, Any] = {"at": 0.0, "load": {}}
+        self._tick_free_cache: dict[str, Any] = {"at": 0.0, "free": 0}
         self.handlers = self._build_handlers()
         self.migrate_legacy_prompts()
         enforce_autoheal()
         self.heal_areas()
         self.start_daemon_supervision()
         self.start_prompt_dispatch()
+        self.start_tick_service()
 
     def heal_areas(self) -> None:
         """Починить список областей, если он потерян (живой случай 28.11).
@@ -664,6 +682,15 @@ class Bridge:
             # «Сутки»: кто работал и обслуживался за прошедшие сутки, а кто
             # молчал (промт КАРМАНА #432) — только чтение
             "day.summary": self.cmd_day_summary,
+            # ⚠️ ТИК-ТАК (решение D-274): круглосуточный планировщик работы
+            # агентов. Цели и промты — в настройках программы; журнал тиков —
+            # в базе программы новым видом (`kind`).
+            "tick.get": self.cmd_tick_get,
+            "tick.set": self.cmd_tick_set,
+            "tick.enable": self.cmd_tick_enable,
+            "tick.run": self.cmd_tick_run,
+            "tick.status": self.cmd_tick_status,
+            "tick.experience": self.cmd_tick_experience,
         }
 
     # Команды, чей вызов **не** отчитывается в «ящик отчётов»: иначе
@@ -687,7 +714,8 @@ class Bridge:
     NO_REPORT_CMDS = ("chat.", "reports.", "update.status",
                      "agents.list", "karman.status", "prompts.list",
                      "fleet.status", "review.queue", "machine.status",
-                     "questions.list", "questions.answer", "day.summary")
+                     "questions.list", "questions.answer", "day.summary",
+                     "tick.get", "tick.status")
 
     def dispatch(self, cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         handler = self.handlers.get(cmd)
@@ -3037,6 +3065,404 @@ class Bridge:
                                     "title": str(item.get("title") or "")})
             out[name] = {"prompts": prompts, "error": ""}
         return out
+
+    # ───────────────────────────────────────────────────────── ТИК-ТАК (D-274)
+    #
+    # Круглосуточный планировщик работы агентов. Логика — в `minigen_tick.py`
+    # (перенесена из внешнего будильника без изменения поведения); мост даёт
+    # службе источники (вердикты сторожа, области) и пишет журнал в базу
+    # программы новым видом (`kind`) — по канону репозитория (промт #92).
+
+    def start_tick_service(self) -> None:
+        """Поток службы ТИК-ТАК.
+
+        ⚠️ Служба **выключена по умолчанию** (настройка `tickEnabled`): решение
+        владельца D-274 — сначала заработать, потом включить. Пока выключено,
+        поток спит и ничего не трогает.
+        """
+        if self._tick_thread is not None:
+            return
+        self._tick_thread = threading.Thread(target=self._tick_loop,
+                                             args=(self._tick_stop,), daemon=True)
+        self._tick_thread.start()
+
+    def _tick_loop(self, stop: threading.Event) -> None:
+        """Цикл службы: раз в `tickIntervalSec` — проход планировщика."""
+        last = 0.0
+        while not stop.wait(1.0):
+            try:
+                settings = state.read_settings()
+                if not settings.get(tick_mod.SETTING_ENABLED):
+                    last = 0.0
+                    continue
+                try:
+                    every = max(5, int(settings.get(tick_mod.SETTING_INTERVAL) or 30))
+                except (TypeError, ValueError):
+                    every = 30
+                now = time.time()
+                if last and (now - last) < every:
+                    continue
+                last = now
+                self.run_tick(settings)
+            except Exception as exc:  # noqa: BLE001 — служба не должна ронять программу
+                try:
+                    self.core.log("ТИК-ТАК: проход не удался: %s" % exc)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def run_tick(self, settings: dict[str, Any] | None = None,
+                 dry_run: bool = False) -> dict[str, Any]:
+        """Один проход планировщика: обойти цели, разбудить готовых.
+
+        Возвращает разбор прохода: `sent`, `skipped`, `errors`, `plan` и
+        `entries` (подробности по каждой цели — из них пишется журнал).
+        """
+        settings = settings if settings is not None else state.read_settings()
+        try:
+            config = tick_mod.Config.from_settings(settings)
+        except Exception as exc:  # noqa: BLE001 — цель задана неверно
+            return {"ok": False, "error": "цели не прочитаны: %s" % exc}
+        plan = self._tick_plan(settings)
+        tick_state = tick_mod.State(tick_mod.STATE_FILE)
+        # ⚠️ Журнал — **тихим**: stdout моста — это канал протокола (JSON-lines),
+        # туда писать нельзя (окно разобрало бы строку как ответ).
+        log = tick_mod.Log(tick_mod.LOG_FILE, quiet=True)
+        sched = tick_mod.Scheduler(config, tick_state, log, dry_run=dry_run,
+                                   sessions_provider=self._tick_sessions,
+                                   watcher=self.mods.get("sessionwatch"),
+                                   areas=self._tick_areas(), plan=plan)
+        try:
+            summary = sched.tick()
+        except Exception as exc:  # noqa: BLE001 — проход не должен ронять службу
+            log.error("проход не удался: %s" % exc)
+            return {"ok": False, "error": str(exc)}
+        sched.heartbeat(tick_mod.HEARTBEAT_FILE)
+        self._tick_write_journal(summary.get("entries") or [], plan)
+        why = str(plan.get("why") or "")
+        try:
+            self.core.log("ТИК-ТАК: проход — разбужено %d, пропущено %d, ошибок %d%s"
+                          % (len(summary.get("sent") or []),
+                             len(summary.get("skipped") or []),
+                             int(summary.get("errors") or 0),
+                             (" · " + why) if why else ""))
+        except Exception:  # noqa: BLE001 — журнал программы не главное
+            pass
+        out = {"ok": True, "sent": list(summary.get("sent") or []),
+               "skipped": [list(item) for item in (summary.get("skipped") or [])],
+               "errors": int(summary.get("errors") or 0),
+               "entries": list(summary.get("entries") or []),
+               "plan": plan, "why": why}
+        return out
+
+    def _tick_write_journal(self, entries: list[dict[str, Any]],
+                            plan: dict[str, Any]) -> None:
+        """Журнал тика — в базу программы (новый вид `tick`)."""
+        if not entries:
+            return
+        try:
+            con = minigen_db.connect()
+            try:
+                tick_mod.write_journal(con, entries, plan)
+            finally:
+                con.close()
+        except Exception as exc:  # noqa: BLE001 — журнал не главное
+            try:
+                self.core.log("ТИК-ТАК: журнал тиков не записан: %s" % exc)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _tick_sessions(self) -> list[dict[str, Any]]:
+        """Сессии машины с вердиктами сторожа — по ним выбираем «кого будить».
+
+        ⚠️ Источник — **тот же** сторож, что у программы (`state.session_verdicts`),
+        а не отдельный процесс: одна реализация правил.
+        """
+        rows: list[dict[str, Any]] = []
+        try:
+            areas = list(self.core.areas() or [])
+        except Exception:  # noqa: BLE001 — области не прочитались
+            return rows
+        for area in areas:
+            slug = str((area or {}).get("slug") or "")
+            if not slug:
+                continue
+            try:
+                verdicts = state.session_verdicts(self.mods, area) or []
+            except Exception:  # noqa: BLE001 — сторож молчит — молчим и мы
+                continue
+            for item in verdicts:
+                if not isinstance(item, dict):
+                    continue
+                sid = str(item.get("session_id") or "")
+                if not sid:
+                    continue
+                rows.append({"area": slug, "session_id": sid,
+                             "verdict": str(item.get("verdict") or ""),
+                             "reason": str(item.get("reason") or "")[:200],
+                             "session": item})
+        return rows
+
+    def _tick_areas(self) -> dict[str, Any]:
+        """Области по слагу — сторожу нужна область, а не только слаг."""
+        out: dict[str, Any] = {}
+        try:
+            for area in self.core.areas() or []:
+                slug = str((area or {}).get("slug") or "")
+                if slug:
+                    out[slug] = area
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+    def _tick_machine_load(self) -> dict[str, Any]:
+        """Нагрузка машины (CPU, свободная память) — с кэшем."""
+        cached = self._tick_load_cache or {}
+        now = time.time()
+        if now - float(cached.get("at") or 0) < TICK_LOAD_TTL:
+            return dict(cached.get("load") or {})
+        load: dict[str, Any] = {}
+        try:
+            snap = machine_mod.snapshot(self.core)
+            load = dict(snap.get("load") or {})
+        except Exception:  # noqa: BLE001 — замер не удался ⇒ считаем, что нагрузки нет
+            load = {}
+        self._tick_load_cache = {"at": now, "load": load}
+        return load
+
+    def _tick_free_places(self) -> int:
+        """Сколько мест свободно на машине — по данным флота (с кэшем)."""
+        cached = self._tick_free_cache or {}
+        now = time.time()
+        if now - float(cached.get("at") or 0) < TICK_FREE_TTL:
+            return int(cached.get("free") or 0)
+        free = 0
+        try:
+            snap = fleet_mod.snapshot(self.core)
+            free = int(snap.get("free") or 0)
+        except Exception:  # noqa: BLE001 — флот не прочитан ⇒ мест не знаем
+            free = 0
+        self._tick_free_cache = {"at": now, "free": free}
+        return free
+
+    def _tick_plan(self, settings: dict[str, Any]) -> dict[str, Any]:
+        """План адаптации: частота и число целей — по нагрузке и местам."""
+        if not settings.get(tick_mod.SETTING_ADAPTIVE, True):
+            return {"mode": "обычный", "factor": 1, "maxTargets": 0, "why": "",
+                    "cpu": 0, "ramFreeMb": 0, "free": 0}
+        return tick_mod.adaptive_plan(self._tick_machine_load(),
+                                      self._tick_free_places(), settings)
+
+    # ── команды окна и инструментов нейросети ──────────────────────────────
+
+    def cmd_tick_get(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Настройки ТИК-ТАК: цели, режим адаптации, пороги."""
+        settings = state.read_settings()
+        try:
+            config = tick_mod.Config.from_settings(settings)
+        except Exception as exc:  # noqa: BLE001 — цель задана неверно
+            return {"ok": False, "error": "цели не прочитаны: %s" % exc}
+        return {
+            "ok": True,
+            "enabled": bool(settings.get(tick_mod.SETTING_ENABLED)),
+            "adaptive": bool(settings.get(tick_mod.SETTING_ADAPTIVE, True)),
+            "intervalSec": int(settings.get(tick_mod.SETTING_INTERVAL) or 30),
+            "targets": [target.view() for target in config.targets],
+            "thresholds": {
+                "cpuHigh": int(settings.get(tick_mod.SETTING_CPU_HIGH)
+                               or tick_mod.DEFAULT_CPU_HIGH),
+                "ramLowMb": int(settings.get(tick_mod.SETTING_RAM_LOW)
+                                or tick_mod.DEFAULT_RAM_LOW_MB),
+                "minFreePlaces": int(settings.get(tick_mod.SETTING_MIN_FREE)
+                                     or tick_mod.DEFAULT_MIN_FREE_PLACES),
+            },
+        }
+
+    def cmd_tick_set(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Записать настройки ТИК-ТАК — в том числе **промт цели**.
+
+        ⚠️ Цели проверяются **до** записи: плохой интервал или цель без
+        области ⇒ отказ с причиной, а не тихая поломка службы.
+
+        ⚠️ Правка одной цели (`target` + поля) — обычное дело: так управляющий
+        агент меняет работу планировщика в течение суток (заказ владельца).
+        """
+        args = args or {}
+        patch: dict[str, Any] = {}
+        if "enabled" in args:
+            # ⚠️ Главный переключатель службы — **решение владельца** (D-274):
+            # включать и выключать круглосуточный будильник может только он
+            # (кнопка во вкладке «ТИК-ТАК»), а управляющий агент — нет.
+            return {"ok": False,
+                    "error": "включение и выключение самой службы — решение "
+                             "владельца (во вкладке «ТИК-ТАК»)"}
+        if "adaptive" in args:
+            patch[tick_mod.SETTING_ADAPTIVE] = bool(args.get("adaptive"))
+        if "intervalSec" in args:
+            try:
+                every = int(args.get("intervalSec") or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "интервал прохода должен быть числом"}
+            if every < 5 or every > 3600:
+                return {"ok": False, "error": "интервал прохода — от 5 с до 1 ч"}
+            patch[tick_mod.SETTING_INTERVAL] = every
+        for key, setting, low, high in (
+                ("cpuHigh", tick_mod.SETTING_CPU_HIGH, 1, 100),
+                ("ramLowMb", tick_mod.SETTING_RAM_LOW, 0, 1024 * 1024),
+                ("minFreePlaces", tick_mod.SETTING_MIN_FREE, 0, 100)):
+            if key not in args:
+                continue
+            try:
+                value = int(args.get(key) or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "%s должен быть числом" % key}
+            if not (low <= value <= high):
+                return {"ok": False, "error": "%s — от %d до %d" % (key, low, high)}
+            patch[setting] = value
+        if args.get("targets") is not None:
+            raw_targets = args.get("targets")
+            if not isinstance(raw_targets, list):
+                return {"ok": False, "error": "цели должны быть списком"}
+            try:
+                for item in raw_targets:
+                    tick_mod.Target.from_dict(item)
+            except (ValueError, TypeError) as exc:
+                return {"ok": False, "error": str(exc)}
+            patch[tick_mod.SETTING_TARGETS] = raw_targets
+        elif args.get("target") is not None:
+            patched, err = self._tick_patch_target(args)
+            if err:
+                return {"ok": False, "error": err}
+            patch[tick_mod.SETTING_TARGETS] = patched
+        if not patch:
+            return {"ok": False, "error": "нечего менять"}
+        state.write_settings(patch)
+        return self.cmd_tick_get({})
+
+    def _tick_patch_target(self, args: dict[str, Any]) -> tuple[list[Any], str]:
+        """Правка одной цели (чаще всего — промта). Возвращает (цели, ошибка)."""
+        name = str(args.get("target") or "").strip()
+        if not name:
+            return [], "не указана цель"
+        settings = state.read_settings()
+        current = [dict(item) for item in (settings.get(tick_mod.SETTING_TARGETS) or [])
+                   if isinstance(item, dict)]
+        found = None
+        for item in current:
+            if str(item.get("name") or "") == name:
+                found = item
+                break
+        if found is None:
+            return [], "нет такой цели: %s" % name
+        for arg, field in (("message", "message"), ("interval", "interval"),
+                           ("targetEnabled", "enabled"),
+                           ("quiet_hours", "quiet_hours"),
+                           ("max_per_hour", "max_per_hour"),
+                           ("jitter_sec", "jitter_sec"), ("area", "area"),
+                           ("session", "session"), ("force", "force"),
+                           ("check_verdict", "check_verdict"),
+                           ("wake_verdicts", "wake_verdicts")):
+            if arg in args:
+                found[field] = args.get(arg)
+        try:
+            target = tick_mod.Target.from_dict(found)
+        except (ValueError, TypeError) as exc:
+            return [], str(exc)
+        return [target.to_dict() if str(item.get("name") or "") == name else item
+                for item in current], ""
+
+    def cmd_tick_enable(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Включить или выключить **саму службу** ТИК-ТАК.
+
+        ⚠️ Это решение **владельца** (решение D-274): поэтому команда живёт
+        отдельно от `tick.set` — управляющий агент настроек целей и промтов
+        меняет сам, а круглосуточный будильник включает хозяин (кнопка во
+        вкладке «ТИК-ТАК»).
+        """
+        args = args or {}
+        if "on" not in args:
+            return {"ok": False, "error": "нужно on: true или on: false"}
+        on = bool(args.get("on"))
+        state.write_settings({tick_mod.SETTING_ENABLED: on})
+        try:
+            self.core.log("ТИК-ТАК: служба %s (решение владельца)"
+                          % ("включена" if on else "выключена"))
+        except Exception:  # noqa: BLE001 — журнал программы не главное
+            pass
+        return self.cmd_tick_get({})
+
+    def cmd_tick_run(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Проход планировщика **сейчас** (кнопка «Проход сейчас»).
+
+        ⚠️ Проход идёт **даже если служба выключена**: это явное действие
+        владельца (или управляющего агента), а не работа фонового потока.
+        """
+        args = args or {}
+        result = self.run_tick(dry_run=bool(args.get("dry_run")))
+        if not result.get("ok"):
+            return result
+        return {"ok": True, "sent": result.get("sent") or [],
+                "skipped": result.get("skipped") or [],
+                "errors": result.get("errors") or 0,
+                "entries": result.get("entries") or [],
+                "plan": result.get("plan") or {},
+                "why": result.get("why") or ""}
+
+    def cmd_tick_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Состояние службы: жив или молчит, последний пульс, последние тики."""
+        args = args or {}
+        try:
+            limit = int(args.get("limit") or 40)
+        except (TypeError, ValueError):
+            limit = 40
+        settings = state.read_settings()
+        service = tick_mod.heartbeat_state()
+        journal: list[dict[str, Any]] = []
+        experience: list[dict[str, Any]] = []
+        try:
+            con = minigen_db.connect()
+            try:
+                journal = tick_mod.journal_tail(con, limit)
+                experience = tick_mod.experience_list(con, limit)
+            finally:
+                con.close()
+        except Exception as exc:  # noqa: BLE001 — базы может не быть
+            journal = []
+            experience = []
+        plan = self._tick_plan(settings)
+        return {"ok": True,
+                "enabled": bool(settings.get(tick_mod.SETTING_ENABLED)),
+                "adaptive": bool(settings.get(tick_mod.SETTING_ADAPTIVE, True)),
+                "service": service, "plan": plan,
+                "journal": journal, "experience": experience}
+
+    def cmd_tick_experience(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Накопленный опыт планировщика: прочитать или записать заметку.
+
+        ⚠️ Это **место, где опыт копится**, а не отдельная подсистема памяти:
+        запись в базе программы новым видом (`tick-experience`). Опыт читает
+        управляющий агент и решает по нему, кого будить и что писать в промт.
+        """
+        args = args or {}
+        action = str(args.get("action") or "list").strip().lower()
+        try:
+            con = minigen_db.connect()
+            try:
+                if action == "add":
+                    text = str(args.get("text") or "").strip()
+                    if not text:
+                        return {"ok": False, "error": "пустая заметка"}
+                    return tick_mod.add_experience(con, text,
+                                                   str(args.get("target") or ""),
+                                                   str(args.get("outcome") or ""))
+                try:
+                    limit = int(args.get("limit") or 50)
+                except (TypeError, ValueError):
+                    limit = 50
+                return {"ok": True, "experience": tick_mod.experience_list(con, limit)}
+            finally:
+                con.close()
+        except Exception as exc:  # noqa: BLE001 — базы может не быть
+            return {"ok": False, "error": str(exc)}
 
     def _review_ready(self) -> int | None:
         """Сколько PR круга готовы к мержу — **если очередь уже посчитана**.

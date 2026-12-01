@@ -174,7 +174,8 @@ button.ghost {
 }
 
 input,
-select {
+select,
+textarea {
   font: inherit;
   background: var(--bg);
   border: 1px solid var(--line);
@@ -182,6 +183,15 @@ select {
   color: var(--text);
   padding: 6px 8px;
   min-width: 120px;
+}
+
+/* Промт цели планировщика (вкладка «ТИК-ТАК»): поле на несколько строк. */
+textarea.tick-prompt {
+  width: 100%;
+  min-height: 70px;
+  resize: vertical;
+  font-size: 12px;
+  line-height: 1.35;
 }
 
 label {
