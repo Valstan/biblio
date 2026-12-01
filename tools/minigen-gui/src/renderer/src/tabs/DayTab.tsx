@@ -104,13 +104,14 @@ export default function DayTab() {
       {/* Окно сбора переключается: по умолчанию — сутки. */}
       <div className="card">
         <h3>Окно</h3>
-        <div className="chips">
+        <div className="window-switch">
           {WINDOW_CHOICES.map((item) => (
             <button
               key={item.hours}
-              className={hours === item.hours ? 'chip ok' : 'chip muted'}
+              className={`window-btn ${hours === item.hours ? 'on' : 'off'}`}
               onClick={() => void switchWindow(item.hours)}
               disabled={busy}
+              aria-pressed={hours === item.hours}
               title={`Показать за ${item.label}`}
             >
               {item.label}

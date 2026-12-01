@@ -646,6 +646,32 @@ table.grid td.col-driver {
   white-space: nowrap;
 }
 
+/* ── «Сутки» (промт КАРМАНА #432): переключатель окна сбора ─────────────────
+   Ряд кнопок-взаимоисключающих: выбранное окно — зелёное, остальные приглушены
+   (тот же вид, что у переключателя водителя сессий). */
+.window-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+button.window-btn {
+  padding: 3px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+button.window-btn.on {
+  border-color: #2c5c34;
+  color: #7ee787;
+  background: rgba(126, 231, 135, 0.12);
+  font-weight: 600;
+}
+
+button.window-btn.off {
+  color: var(--muted);
+}
+
 .banner {
   background: var(--card);
   border: 1px solid var(--line);
