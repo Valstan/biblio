@@ -2236,6 +2236,11 @@ class Bridge:
                 # «МиниГене» / вовсе без окна.
                 "mode": mode,
                 "mode_title": agent_chats.mode_title(mode),
+                # ⚠️ Промт КАРМАНА #477: у нитки видно **рабочее дерево и
+                # ветку** — две нитки одного репозитория в разных деревьях
+                # не конфликтуют (дерево нитки уточняется по живой сессии).
+                "worktree": str(item.get("repo") or ""),
+                "branch": fleet_mod.branch_of(item.get("repo")),
                 "session_id": str(item.get("session_id") or ""),
                 "pid": int(item.get("pid") or 0),
                 "started_at": int(item.get("started_at") or 0),

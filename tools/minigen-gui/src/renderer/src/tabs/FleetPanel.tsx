@@ -1,6 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
 import type { FleetSnapshot, MachineSnapshot } from '@shared/types'
-import { api } from '../api'
 import {
   circleRows,
   fleetSummary,
@@ -23,70 +21,39 @@ import {
 } from './machine-view'
 
 /**
- * Вкладка «Флот» — **правда о машине**: кто реально живёт, что он делает,
- * кто чем грузит комп и что происходит с Сарафаном.
+ * Данные флота — **в объединённом экране** (промт КАРМАНА #477).
  *
- * Заказ владельца (30.11): «в МиниГене бардак, вкладка Агенты показывает одних
- * агентов, а вкладка Флот показывает каких-то других, а где искать правду
- * непонятно… нагрузку на комп бы где-то показывать, кто чем грузит комп, какие
- * агенты грузят и на сколько… сарафан можно показать насколько грузит, у него
- * куча дел должна быть работать, постоянные волны, обработки инфы, там в нём ещё
- * должны агенты грузиться… узнать бы хоть, реально крутятся и работают там у
- * него агенты или так просто на бумажке написано что есть».
+ * ⚠️ Заказ владельца 01.12: «функция не снимается — данные круга, счётчик
+ * живых, свободные места остаются видны». Поэтому содержимое бывшей вкладки
+ * «Флот» переехало **целиком** и без правок: та же таблица круга, тот же
+ * счётчик живых агентов, те же свободные места, та же нагрузка, тот же
+ * Сарафан и те же воркеры.
  *
- * Что показывает:
- * - **сводку**: «Живых агентов: 7 из 6» и сколько мест свободно;
- * - **управляющего и смотрителя** флота: живы ли;
- * - **круг флота**: состав, состояние каждого проекта, приоритет, воркер, живые
- *   промты раздела и текущий ход;
- * - **всех живых агентов машины**: кто это (круг, смена, программа) и что он
- *   делает — одна правда, а не две вкладки с разными списками;
- * - **нагрузку**: процессор, память, кто чем грузит, кто сколько занимает;
- * - **Сарафан**: стек (веб, beat, worker, волна, радар, вк-бот, redis, postgres)
- *   и его агенты прямо сейчас.
- *
- * ⚠️ Данные спрашиваются у моста по таймеру: окно открывается раньше моста,
- * и разовый запрос в этот момент падает (мост ещё не поднялся). Поэтому
- * спрашиваем и при монтировании, и по таймеру. Сбор флота и сбор машины
- * независимы: упал один — второй показывается как есть.
+ * ⚠️ Модуль **читает данные**, а не спрашивает их сам: сбор делает
+ * `ThreadsTab` (он же перерисовывает список ниток из того же снимка), а
+ * панель только рисует. Так мост не спрашивается дважды подряд.
  */
 
-/** Как часто вкладка спрашивает состояние (секунд). */
-const FLEET_REFRESH_SECONDS = 10
+interface Props {
+  /** Снимок флота (`fleet.status`). */
+  snapshot: FleetSnapshot | null
+  /** Снимок машины (`machine.status`). */
+  machine: MachineSnapshot | null
+  /** Пояснение: флот не спросили. */
+  note?: string
+  /** Пояснение: машину не спросили. */
+  machineNote?: string
+  /** Обновить снимки. */
+  onRefresh?: () => void
+}
 
-export default function FleetTab() {
-  const [snapshot, setSnapshot] = useState<FleetSnapshot | null>(null)
-  const [machine, setMachine] = useState<MachineSnapshot | null>(null)
-  const [note, setNote] = useState('')
-  const [machineNote, setMachineNote] = useState('')
-
-  const load = useCallback(async () => {
-    const [fleetResult, machineResult] = await Promise.allSettled([
-      api.fleetStatus(),
-      api.machineStatus()
-    ])
-    if (fleetResult.status === 'fulfilled') {
-      setSnapshot(fleetResult.value)
-      setNote('')
-    } else {
-      setNote(`флот не спросили: ${String((fleetResult.reason as Error)?.message || fleetResult.reason)}`)
-    }
-    if (machineResult.status === 'fulfilled') {
-      setMachine(machineResult.value)
-      setMachineNote('')
-    } else {
-      setMachineNote(
-        `машину не спросили: ${String((machineResult.reason as Error)?.message || machineResult.reason)}`
-      )
-    }
-  }, [])
-
-  useEffect(() => {
-    void load()
-    const timer = window.setInterval(() => void load(), FLEET_REFRESH_SECONDS * 1000)
-    return () => window.clearInterval(timer)
-  }, [load])
-
+export default function FleetPanel({
+  snapshot,
+  machine,
+  note = '',
+  machineNote = '',
+  onRefresh
+}: Props) {
   const circle = circleRows(snapshot)
   const sessions = sessionRows(snapshot)
   const workers = workerRows(snapshot)
@@ -100,14 +67,16 @@ export default function FleetTab() {
   const sarafanLive = sarafanAgents(machine)
 
   return (
-    <section>
+    <section className="fleet-panel">
       <div className="row head">
         <h2>Флот</h2>
         <div className="row">
           <span className="muted small">{turnLabel(snapshot)}</span>
-          <button className="ghost" onClick={() => void load()}>
-            Обновить
-          </button>
+          {onRefresh && (
+            <button className="ghost" onClick={onRefresh}>
+              Обновить
+            </button>
+          )}
         </div>
       </div>
 

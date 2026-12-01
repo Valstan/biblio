@@ -119,6 +119,42 @@ export function appendMessage(messages: ChatMessage[], message: ChatMessage): Ch
 }
 
 /**
+ * Отправляет ли эта комбинация клавиш сообщение.
+ *
+ * ⚠️ Промт КАРМАНА #477: обычный Enter — **перенос строки**, отправка —
+ * Ctrl+Enter (или Cmd+Enter на маке). Поле многострочное, иначе нельзя
+ * написать задание в несколько строк.
+ */
+export function shouldSendOnKey(key: string, ctrlKey = false, metaKey = false): boolean {
+  if (key !== 'Enter') return false
+  return Boolean(ctrlKey || metaKey)
+}
+
+/**
+ * Убрать из переписки реплику, которую **не отправили**.
+ *
+ * ⚠️ Мост не ответил ⇒ сообщение не ушло. Оставлять его в ленте как
+ * отправленное — враньё; владелец должен увидеть, что текст остался в поле
+ * и ждёт повтора.
+ */
+export function dropSentMessage(messages: ChatMessage[], sent: ChatMessage): ChatMessage[] {
+  const list = messages ?? []
+  const last = list[list.length - 1]
+  if (!last || last !== sent) return list
+  return list.slice(0, -1)
+}
+
+/**
+ * Что оставить в поле после неудачной отправки.
+ *
+ * ⚠️ Текст задания терять нельзя. Но если владелец уже напечатал новое
+ * сообщение — его не затираем.
+ */
+export function draftAfterFailure(sent: string, current: string): string {
+  return (current ?? '').trim() ? current : sent
+}
+
+/**
  * Собрать реплики из ответа моста: ответ нейросети (текст и вызовы) — и,
  * если сбой, честная системная пометка с текстом ошибки.
  */

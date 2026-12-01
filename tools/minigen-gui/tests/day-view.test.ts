@@ -161,10 +161,11 @@ describe('вкладка «Сутки» есть в окне', () => {
   it('идёт после «Вопросов» — порядок прежних вкладок не ломается', () => {
     const ids = TABS.map((item) => item.id)
     expect(ids.indexOf('day')).toBe(ids.indexOf('questions') + 1)
-    // ⚠️ Прежний порядок «Агенты → Флот → На проверку → Вопросы» остаётся
-    // целым: новая вкладка — добавление, а не перестановка.
-    expect(ids.indexOf('fleet')).toBe(ids.indexOf('agents') + 1)
-    expect(ids.indexOf('review')).toBe(ids.indexOf('fleet') + 1)
+    // ⚠️ Прежний порядок «Агенты → На проверку → Вопросы» остаётся целым:
+    // новая вкладка — добавление, а не перестановка. Отдельной вкладки
+    // «Флот» больше нет (промт #477) — «Агенты» и «Флот» это один экран.
+    expect(ids).not.toContain('fleet')
+    expect(ids.indexOf('review')).toBe(ids.indexOf('agents') + 1)
     expect(ids.indexOf('questions')).toBe(ids.indexOf('review') + 1)
   })
 })

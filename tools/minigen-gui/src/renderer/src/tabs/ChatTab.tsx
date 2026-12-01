@@ -2,11 +2,14 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Dr
 import type { ChatAttachment, ChatMessage, ChatReply, ModelCatalog, ModelEntry, PendingAction } from '@shared/types'
 import { api } from '../api'
 import * as chatStore from './chat-store'
+import ChatInput, { CHAT_INPUT_HINT } from './chat-input'
 import {
   appendAssistant,
   appendMessage,
   callDetails,
   callsSummary,
+  draftAfterFailure,
+  dropSentMessage,
   pendingArgs,
   pendingNote,
   restoreMessages
@@ -48,7 +51,11 @@ import {
  * в контекст хода. Приложенный файл уходит в модель (в вендор) — об этом
  * окно предупреждает честно, а не молча.
  */
-export default function ChatTab({ chat = '', agentTitle = '' }: { chat?: string; agentTitle?: string }) {
+export default function ChatTab({
+  chat = '',
+  agentTitle = '',
+  title = ''
+}: { chat?: string; agentTitle?: string; title?: string }) {
   // Кто ведёт этот чат: у агента внутри «МиниГена» — его имя (приветствие
   // должно звучать его голосом, а не голосом Управляющего — заказ владельца
   // 28.11, живой случай 29.11).
@@ -331,27 +338,34 @@ export default function ChatTab({ chat = '', agentTitle = '' }: { chat?: string;
     // ⚠️ Пока переписка восстанавливается — отправлять нельзя: ответ моста
     // вернул бы историю и **затёр** бы реплику, которую владелец уже отправил.
     if ((!text && files.length === 0) || busy || loadingHistory) return
-    setInput('')
-    setAttachments([])
     // Реплика владельца попадает в переписку сразу — не дожидаясь моста.
     // Вложения — вместе с ней, чтобы в логе сразу было видно, что приложено.
-    setMessages(
-      appendMessage(chatStore.getMessages(chat), {
-        role: 'user',
-        text,
-        attachments: files.length > 0 ? visibleAttachments(files) : undefined
-      })
-    )
+    // ⚠️ Промт КАРМАНА #477: поле **не очищаем** до успеха — при ошибке
+    // отправки текст задания должен остаться (и вернуться в поле).
+    const sent: ChatMessage = {
+      role: 'user',
+      text,
+      attachments: files.length > 0 ? visibleAttachments(files) : undefined
+    }
+    setMessages(appendMessage(chatStore.getMessages(chat), sent))
     setBusy(true)
     try {
       applyReply(await api.chatSend(text, files.length > 0 ? files : undefined, chat))
+      // ✅ Мост принял — только теперь поле чистое.
+      setInput('')
+      setAttachments([])
     } catch (err) {
+      // ❌ Не принял: реплики в ленте нет (она не ушла), текст — в поле.
       setMessages(
-        appendMessage(chatStore.getMessages(chat), {
-          role: 'system',
-          text: `чат недоступен: ${(err as Error).message}`
-        })
+        appendMessage(
+          dropSentMessage(chatStore.getMessages(chat), sent),
+          {
+            role: 'system',
+            text: `чат недоступен — сообщение не отправлено: ${(err as Error).message}`
+          }
+        )
       )
+      setInput(draftAfterFailure(text, input))
     } finally {
       setBusy(false)
     }
@@ -393,7 +407,10 @@ export default function ChatTab({ chat = '', agentTitle = '' }: { chat?: string;
     >
       {dragOver && <div className="drop-hint">Отпустите файл — прикреплю к чату</div>}
       <div className="row head">
-        <h2>Управляющий</h2>
+        {/* ⚠️ Заголовок чата: «Управляющий» — это чат программы, а чат агента
+            называется его именем (промт КАРМАНА #477: справа от списка ниток
+            — диалог с **этой** ниткой). */}
+        <h2>{title || 'Управляющий'}</h2>
         <button className="ghost" onClick={clear}>
           Очистить
         </button>
@@ -524,35 +541,25 @@ export default function ChatTab({ chat = '', agentTitle = '' }: { chat?: string;
         </div>
       )}
 
-      <div className="row chat-input">
-        <button
-          className="ghost attach-btn"
-          onClick={() => void attachByDialog()}
-          title="Прикрепить файл к чату"
-        >
-          Прикрепить файл
-        </button>
-        <input
-          value={input}
-          placeholder="Например: проверь интернет у всех областей"
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault()
-              void send()
-            }
-          }}
-        />
-        <button
-          className="primary"
-          onClick={() => void send()}
-          disabled={busy || (!input.trim() && attachments.length === 0)}
-        >
-          Отправить
-        </button>
-      </div>
+      <ChatInput
+        value={input}
+        onChange={setInput}
+        onSend={() => void send()}
+        disabled={busy || loadingHistory}
+        placeholder="Например: проверь интернет у всех областей"
+        before={
+          <button
+            className="ghost attach-btn"
+            onClick={() => void attachByDialog()}
+            title="Прикрепить файл к чату"
+          >
+            Прикрепить файл
+          </button>
+        }
+      />
       <div className="muted small attach-hint">
-        Файлы, приложенные к чату, уходят в модель (в вендор) — вместе с содержимым.
+        {CHAT_INPUT_HINT}. Файлы, приложенные к чату, уходят в модель (в вендор) —
+        вместе с содержимым.
       </div>
       {attachNote && <div className="attach-note">{attachNote}</div>}
     </section>

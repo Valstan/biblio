@@ -113,6 +113,24 @@ export const api = {
   areasRebuild: () =>
     call<{ ok: boolean; error?: string; areas?: number; added?: string[] }>('areas.rebuild'),
   sessions: (slug: string) => call<{ sessions: unknown[] }>('sessions.list', { slug }),
+  /**
+   * Переписка нитки **вне программы**: сообщения сессии области
+   * (промт КАРМАНА #477 — «у нитки вне программы история уже читается мостом»).
+   */
+  sessionsRead: (slug: string, sessionId: string, last = 50) =>
+    call<{ session_id?: string; title?: string; messages?: { role: string; text: string; at?: number }[] }>(
+      'sessions.read',
+      { slug, session_id: sessionId, last }
+    ),
+  /**
+   * Закрыть сессию нитки — беседа закрывается **вместе с сессией**
+   * (промт КАРМАНА #477, п. 4).
+   */
+  sessionsClose: (slug: string, sessionId: string) =>
+    call<{ ok?: boolean; error?: string }>('sessions.close', {
+      slug,
+      session_id: sessionId
+    }),
   networkCheck: () => call<NetworkState>('network.check'),
   journal: (params: { limit?: number; contains?: string; tag?: string }) =>
     call<{ lines: JournalLine[]; path: string }>('journal.read', params),

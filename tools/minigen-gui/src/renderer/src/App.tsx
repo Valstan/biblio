@@ -16,8 +16,7 @@ import ChatTab from './tabs/ChatTab'
 import JournalTab from './tabs/JournalTab'
 import GenesTab from './tabs/GenesTab'
 import CuttingsTab from './tabs/CuttingsTab'
-import AgentsTab from './tabs/AgentsTab'
-import FleetTab from './tabs/FleetTab'
+import ThreadsTab from './tabs/ThreadsTab'
 import DayTab from './tabs/DayTab'
 import ReviewTab from './tabs/ReviewTab'
 import QuestionsTab from './tabs/QuestionsTab'
@@ -132,6 +131,16 @@ export default function App() {
     }, Math.max(1000, interval))
     return () => window.clearInterval(timer)
   }, [interval, refresh])
+
+  // ── старая точка входа «Флот» ведёт в объединённый экран (промт #477) ──
+  //
+  // ⚠️ Отдельной вкладки «Флот» больше нет (заказ владельца 01.12): агенты
+  // программы и нитки круга стоят в **одном** списке. Но если кто-то (старая
+  // запись в настройках, ссылка) попросит «Флот» — попадём в тот же экран, а
+  // не в пустоту.
+  useEffect(() => {
+    if ((tab as string) === 'fleet') setTab('agents')
+  }, [tab])
 
   // ── вопрос первого запуска копии (заказ владельца 25.11, промт #131) ────
   // ⚠️ Вопрос живёт в окне, а не в установщике: программа может быть
@@ -404,10 +413,13 @@ export default function App() {
       )}
 
       <main className="content">
-        {/* ⚠️ «Области» и «Агенты» — одна вкладка (заказ владельца 28.11):
-            список один, и в нём видно и агента, и его область. */}
+        {/* ⚠️ «Агенты» и «Флот» — **один экран** (заказ владельца 01.12, промт
+            КАРМАНА #477): список ниток слева (и программы, и круга — без
+            деления на группы), диалог с историей справа, данные флота — рядом.
+            ⚠️ Старая точка входа «Флот» ведёт **туда же** (см. `useEffect`
+            выше): функция не снята, вкладка просто стала частью экрана. */}
         {tab === 'agents' && (
-          <AgentsTab
+          <ThreadsTab
             areas={areas}
             snapshot={snapshot}
             run={run}
@@ -418,15 +430,13 @@ export default function App() {
               setTab(key as TabId)
             }}
             onCloseChat={(key) => setClosedChats((list) => [...list, key])}
+            onRefreshChats={() => void loadAgentChats()}
           />
         )}
         {/* Чат агента, запущенного внутри «МиниГена». */}
         {tab.startsWith('agent:') && (
           <ChatTab chat={tab} agentTitle={agentTitleOf(tab)} />
         )}
-        {/* ⚠️ «Флот» (заказ владельца 30.11): сколько агентов живо на этой
-            машине, какие и где свободные места. */}
-        {tab === 'fleet' && <FleetTab />}
         {/* ⚠️ «Сутки» (промт КАРМАНА #432): кто работал и обслуживался за
             прошедшие сутки, а кто молчал; какие проекты не обслуживались. */}
         {tab === 'day' && <DayTab />}
