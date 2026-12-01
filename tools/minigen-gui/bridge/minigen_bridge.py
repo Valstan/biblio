@@ -76,6 +76,7 @@ import minigen_review as review_mod     # noqa: E402 — очередь гото
 import minigen_questions as questions_mod  # noqa: E402 — вопросы владельца (30.11)
 import minigen_machine as machine_mod   # noqa: E402 — нагрузка машины и стек Сарафана (30.11)
 import minigen_day as day_mod            # noqa: E402 — «Сутки»: кто работал и обслуживался (#432)
+import minigen_proxy as proxy_mod        # noqa: E402 — прокси из реестра машины (#499)
 from minigen_agent import Agent, ModelUnavailable  # noqa: E402
 import minigen_agent as agent_mod  # noqa: E402 — системный промпт по умолчанию
 
@@ -3682,6 +3683,34 @@ class Bridge:
         return {"ok": True, "path": path}
 
 
+def apply_registry_proxy() -> dict[str, Any]:
+    """Сверка прокси с реестром машины при старте окна и фонового режима.
+
+    ⚠️ Промт КАРМАНА #499: окно и фоновый режим **наследуют** переменные
+    окружения того, кто их запустил, а в сессии владельца там может лежать
+    мёртвый прокси (Happ выключен) ⇒ нитка внутри окна падала с `WinError
+    10061`, и смену вытаскивали перезапуском окна с прокси, заданным руками.
+
+    Правило: переменные приводятся к реестру прокси машины
+    (`%LOCALAPPDATA%\\mcode-web\\proxy-env.json`), а мёртвый прокси **обнуляется**
+    — тогда программа идёт напрямую (вендор доступен без прокси).
+
+    Мост — общий предок окна и фонового режима (окно поднимает мост как
+    дочерний процесс) ⇒ правило применяется **один раз и в одном месте**: в
+    лаунчерах дублировать нельзя, иначе правило разъедется.
+    """
+    try:
+        report = proxy_mod.reconcile()
+    except Exception as exc:  # noqa: BLE001 — прокси не должен ронять программу
+        return {"ok": False, "error": str(exc)}
+    try:
+        state.load_daemons()["core"].log("Панель «МиниГен»: прокси — %s"
+                                          % report.get("why"))
+    except Exception:  # noqa: BLE001 — журнал не главное
+        pass
+    return report
+
+
 def main() -> int:
     """Слушать stdin, отвечать в stdout.
 
@@ -3689,6 +3718,10 @@ def main() -> int:
     демонов (автозапуск при входе в Windows). Запускать через `pythonw.exe`,
     чтобы не было окна консоли.
     """
+    # ⚠️ Прокси — из реестра машины, а не из окружения того, кто запустил
+    # окно (промт КАРМАНА #499). Раньше окно наследовало мёртвый прокси сессии
+    # и нитка внутри вкладки падала с `WinError 10061`.
+    apply_registry_proxy()
     if "--daemon" in sys.argv:
         return daemon_mode()
     bridge = Bridge()

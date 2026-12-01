@@ -39,6 +39,7 @@ KNOWLEDGE_PACK = HERE.parent / "docs" / "knowledge-pack.md"
 import minigen_provider as provider  # noqa: E402
 import minigen_council as council    # noqa: E402
 import minigen_treatment as treatment  # noqa: E402
+import minigen_proxy as proxy        # noqa: E402 — прокси из реестра машины (#499)
 
 MAX_ROUNDS = 24
 DEFAULT_TIMEOUT = 120
@@ -154,6 +155,14 @@ def _post_json(url: str, headers: dict[str, str], body: dict[str, Any],
     req.add_header("Content-Type", "application/json")
     for key, value in headers.items():
         req.add_header(key, value)
+    # ⚠️ Прокси — из реестра машины, а не из того окружения, которое программа
+    # унаследовала при старте (промт КАРМАНА #499). Проверка здесь, перед
+    # запросом: прокси мог умереть или смениться, пока окно открыто. Мёртвый
+    # прокси ⇒ переменные обнуляются, запрос идёт напрямую.
+    try:
+        proxy.reconcile()
+    except Exception:  # noqa: BLE001 — сверка не должна ронять ход
+        pass
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
