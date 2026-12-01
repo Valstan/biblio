@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 import minigen_lock
+import minigen_proxy as proxy_mod
 
 # Три демона: имя — для журнала и окна, скрипт — что запускать.
 DAEMONS = (
@@ -250,12 +251,24 @@ def _status_fresh() -> dict[str, Any]:
 
 
 def _child_env() -> dict[str, str]:
-    """Окружение для демона: прокси-переменные из реестра (свежие)."""
+    """Окружение для демона: прокси-переменные из реестра (свежие).
+
+    ⚠️ Два правила, оба нужны (промт КАРМАНА #499):
+    1. `core.refresh_env()` — переменные пользователя из `HKCU\\Environment`
+       (его правило для режимов «без окна» и «вкладка» — не трогаем);
+    2. сверка с **реестром прокси машины** (`proxy-env.json`) — это источник
+       правды о том, какой прокси сейчас жив. Реестр пользователя может
+       отстать (Happ выключен ⇒ мёртвый порт), а демон пойдёт по нему.
+    """
     try:
         from minigen_state import load_daemons
         core = load_daemons()["core"]
         core.refresh_env()
     except Exception:  # noqa: BLE001
+        pass
+    try:
+        proxy_mod.reconcile()
+    except Exception:  # noqa: BLE001 — окружение и так годится
         pass
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
