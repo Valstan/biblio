@@ -82,6 +82,16 @@ CLOSE_GRACE_FOREIGN = 480      # пауза перед закрытием чуж
 CLOSE_WAIT_SEC = 900           # сколько ждать завершения «закрывающего» хода, сек
 DEAD_TURN_WAIT_SEC = 900       # сколько ждать, пока сторож поднимет оборванный ход, сек
 RETRY_COOLDOWN_SEC = 900       # пауза после упавшего хода (кредиты/сеть), сек
+# ⚠️ Живой случай 01.12.2026, вечер: нитка умирала не «сама», а по отказу
+#    провайдера «insufficient balance (1008)» (код рантайма 50110) — очки
+#    аккаунта области кончились. Карусель читала это как «агент оборвался»,
+#    ждала 900 с, отдавала промт в очередь и поднимала нитку заново — с тем же
+#    исчерпанным аккаунтом ⇒ велосипед 15 минут (нить #511, #512 так и не
+#    начали работать). Отказ по очкам — не обрыв: поднимать её нечем, пока
+#    очки не вернутся.
+BALANCE_CODE = 50110           # код рантайма: отказ провайдера «insufficient balance (1008)»
+BALANCE_MARK = "insufficient balance"
+POINTS_WAIT_SEC = 1800         # пауза при отказе по очкам (очки сами не вернутся), сек
 MAX_REQUEUE = 2                # сколько раз промт можно вернуть в очередь
 PROMPT_ID_RE = re.compile(r"#(\d{2,4})")
 #: Окно «дерево занято»: недавно активная чужая сессия тоже занимает папку
@@ -640,6 +650,42 @@ def area_dir(lane: dict) -> Path:
     return core.AREAS_ROOT / ("p-" + lane["slug"])
 
 
+def balance_refusal(lane: dict, sid: str) -> str:
+    """Отказ провайдера **по очкам**? Пусто — это не отказ по очкам.
+
+    Живой случай 01.12.2026, вечер: нитка падала с `error_code = 50110` и
+    `error_message = "insufficient balance (1008)"` — очки аккаунта области
+    кончились. Карусель читала это как «агент оборвался», ждала 900 с и
+    поднимала нитку заново — с тем же исчерпанным аккаунтом (нить #511 и
+    #512 так и не начали работать).
+
+    Источник правды — **база рантайма области**, только чтение
+    (`core.connect` открывает её в режиме `mode=ro`).
+    """
+    if not sid:
+        return ""
+    adir = area_dir(lane)
+    con = core.connect(core.area_db(adir))
+    if not con:
+        return ""
+    try:
+        rows = con.execute(
+            "select error_code, error_message from local_runtime_sessions "
+            "where session_id like ?", (str(sid) + "%",)).fetchall()
+    except Exception:  # noqa: BLE001 — не нашли ⇒ это не отказ по очкам
+        return ""
+    finally:
+        try:
+            con.close()
+        except Exception:  # noqa: BLE001
+            pass
+    for code, msg in rows:
+        text = str(msg or "").strip()
+        if int(code or 0) == BALANCE_CODE or BALANCE_MARK in text.lower():
+            return text or ("отказ провайдера по очкам (код %s)" % code)
+    return ""
+
+
 def lane_snapshot(lane: dict) -> dict:
     """Состояние полосы по базе рантайма: free / busy / done + список сессий."""
     adir = area_dir(lane)
@@ -1193,6 +1239,24 @@ def handle_lane(lane: dict, ls: dict, snap: dict, now: float,
     #    сторож сессий («Продолжай»), карусель ждёт и не вмешивается.
     if turn.get("status") == "failed" and not sw.looks_finished(final.get("text") or ""):
         dead_since = int(turn.get("completed_at_ms") or 0) or int(cur.get("since") or now)
+        # ⚠️ Отказ провайдера **по очкам** (50110) — это НЕ обрыв нитки. Живой
+        #    случай 01.12.2026, вечер: нитка #511/#512 падала так четыре раза
+        #    подряд, карусель ждала по 900 с и поднимала нитку заново — с тем же
+        #    исчерпанным аккаунтом ⇒ велосипед. Поднимать такую нитку нечем,
+        #    пока очки не вернутся: отпускаем полосу сразу и говорим честно.
+        refusal = balance_refusal(lane, cur.get("sid"))
+        if refusal:
+            log("ПОЛОСА %d: ход сессии %s отклонён провайдером по очкам (%s) — очки "
+                "аккаунта области кончились. Нитку не поднимаю (ждать нечего), промт "
+                "ждёт очков" % (lane["n"], str(cur.get("sid"))[:12], refusal))
+            ls["points_blocked"] = {"sid": cur.get("sid"), "why": refusal, "at": int(now)}
+            ls["cur"] = None
+            ls["dead_turn"] = ""
+            try:
+                archive_session(lane, cur.get("sid"))
+            except Exception:  # noqa: BLE001 — архив не главное
+                pass
+            return "free"
         if ls.get("dead_turn") != cur.get("sid"):
             log("ПОЛОСА %d: ход сессии %s упал, итоговой сводки нет — агент оборвался "
                 "(чаще всего смена аккаунта лечащим посреди хода). Закрывать такую "
@@ -1332,6 +1396,21 @@ def finish_prompt(lane: dict, ls: dict, prompt_id: int, now: float, st: dict = N
             rework.pop(str(prompt_id), None)
             st["rework"] = rework
             log("ПОЛОСА %d: ДОРАБОТКА промта #%d закрыта" % (lane["n"], prompt_id))
+        return
+    # ⚠️ Отказ по очкам — причина не в агенте: попытку НЕ засчитываем, иначе
+    #    промт исчерпает их за три прохода и выпадет из круга, ни разу не
+    #    начав работать (живой случай 01.12.2026: нитки #511 и #512 так и
+    #    не начали работать — круг крутил их по кругу на исчерпанных очках).
+    blocked = ls.get("points_blocked") or {}
+    if blocked and int(blocked.get("at") or 0) >= int(now) - 3600:
+        log("ПОЛОСА %d: промт #%d ждёт очков (%s) — попытку не засчитываю, "
+            "следующая попытка через %d с"
+            % (lane["n"], prompt_id, blocked.get("why") or "очки кончились",
+               POINTS_WAIT_SEC))
+        ls["queue"] = [prompt_id] + [q for q in (ls.get("queue") or []) if q != prompt_id]
+        ls["pending"] = 0
+        ls["not_before"] = now + POINTS_WAIT_SEC
+        ls["points_blocked"] = {}
         return
     tries = ls.setdefault("tries", {})
     tries[str(prompt_id)] = int(tries.get(str(prompt_id), 0)) + 1
