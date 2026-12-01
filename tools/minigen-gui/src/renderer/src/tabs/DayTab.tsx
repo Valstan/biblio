@@ -11,6 +11,8 @@ import {
   silentRows,
   taskRows,
   unservedRows,
+  unwatchedRows,
+  UNWATCHED_CAPTION,
   WINDOW_CHOICES,
   windowText
 } from './day-view'
@@ -86,6 +88,7 @@ export default function DayTab() {
   const tasks = taskRows(snapshot)
   const silent = silentRows(snapshot)
   const unserved = unservedRows(snapshot)
+  const unwatched = unwatchedRows(snapshot)
   const sources = sourceRows(snapshot)
   const notes = notesOf(snapshot)
 
@@ -149,6 +152,12 @@ export default function DayTab() {
               <div className="num">{unserved.length}</div>
               <div className="muted">проектов не обслужено</div>
             </div>
+            {unwatched.length > 0 && (
+              <div className="card">
+                <div className="num">{unwatched.length}</div>
+                <div className="muted">разделов не под надзором</div>
+              </div>
+            )}
             <div className="card">
               <span className="chip ok">{daySummary(snapshot)}</span>
             </div>
@@ -202,7 +211,18 @@ export default function DayTab() {
                       </td>
                       <td className="muted small">{row.login}</td>
                       <td className="muted small">{row.network}</td>
-                      <td className="muted small">{row.watcher}</td>
+                      <td className="muted small">
+                        {row.watcher}
+                        {/* ⚠️ Чем подтверждено — словами: у флотной области
+                            молчание сторожа объяснено (запрет второго водителя,
+                            D-249), и без этой строки оно читалось бы как
+                            «сторож проглядел область» (промт #444). */}
+                        {row.notes.length > 0 && (
+                          <div className="muted small">
+                            {row.notes.join(' · ')}
+                          </div>
+                        )}
+                      </td>
                       <td className="muted small">{row.source}</td>
                     </tr>
                   ))}
@@ -275,6 +295,38 @@ export default function DayTab() {
               </table>
             )}
           </div>
+
+          {/* Отдельным списком — разделы, за которыми никто не следит.
+              Там лежат невзятые задания, которые ждут владельца: это не
+              брак обслуживания (промт КАРМАНА #444). */}
+          {unwatched.length > 0 && (
+            <div className="card">
+              <h3>Не под надзором</h3>
+              <p className="muted small">{UNWATCHED_CAPTION}</p>
+              <table className="grid compact">
+                <thead>
+                  <tr>
+                    <th>Раздел</th>
+                    <th>Задание</th>
+                    <th>Причина</th>
+                    <th>Откуда</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {unwatched.map((row) => (
+                    <tr key={`${row.section}:${row.reason}`}>
+                      <td>
+                        <span className="title">{row.section}</span>
+                      </td>
+                      <td className="muted small">{row.title}</td>
+                      <td className="muted small">{row.reason}</td>
+                      <td className="muted small">{row.source}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           {/* Что делали: задания по номеру промта КАРМАНА. */}
           <div className="card">

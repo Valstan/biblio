@@ -45,15 +45,17 @@ class FakeCore:
     """Подделка ядра: области, база рантайма, журнал, отчёты, сторож."""
 
     def __init__(self, areas=None, journal=None, reports=None,
-                 session_state=None, live=None):
+                 session_state=None, live=None, fleet_areas=None, local=None):
         self._areas = areas or []
         self._journal = Path(journal) if journal else None
         self._reports = Path(reports) if reports else None
         self._session_state = Path(session_state) if session_state else None
         self._live = live or {}
+        self._fleet_areas = fleet_areas or []
         self.JOURNAL = self._journal or Path("нет-журнала.log")
         self.REPORTS = self._reports or Path("нет-отчётов.jsonl")
         self.SESSION_STATE = self._session_state or Path("нет-сторожа.json")
+        self.LOCAL = Path(local) if local else Path("нет-каталога")
 
     def areas(self):
         return self._areas
@@ -73,6 +75,10 @@ class FakeCore:
 
     def live_sessions(self, area):
         return self._live.get((area or {}).get("slug"), [])
+
+    def fleet_circle_areas(self):
+        """Флотные области — **как у ядра**: имена каталогов с префиксом «p-»."""
+        return {"p-%s" % slug for slug in self._fleet_areas}
 
 
 def _make_area(root: Path, slug: str, title: str, sessions=None) -> dict:
@@ -460,3 +466,195 @@ def test_no_writes_and_no_network():
 
     assert after == before, "сводка не должна ничего писать на диск"
     assert snap["agents"], "сводка собралась"
+
+
+# ─────────────────────────────────── промт КАРМАНА #444: молчание сторожа
+
+def test_fleet_area_names_why_the_watchdog_is_silent():
+    """⚠️ У флотной области молчание сторожа **названо словами**.
+
+    Дыра промта #444: у флотных областей (KARMAN, trener) строка про сторож
+    просто отсутствовала, а флаг «сторож» стоял «нет» — как будто сторож
+    проглядел область по-настоящему. На деле сторож сессий в флотных областях
+    **не действует по правилу** (запрет второй водителя, D-249): нитками круга
+    ведёт Управляющий флотом.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        area = _make_area(root, "karman", "КАРМАН", [
+            {"session_id": "mvs_1",
+             "title": "ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — промт КАРМАНА #427, "
+                      "полоса 1 «KARMAN». План.",
+             "created_at_ms": BASE - HOUR, "updated_at_ms": BASE - HOUR},
+        ])
+        core = FakeCore(areas=[area], fleet_areas=["karman"])
+        snap = day.snapshot(core, hours=24, now_ms=BASE,
+                            sections={"karman": "KARMAN"})
+
+    served = snap["agents"][0]["served"]
+    watcher_notes = [n for n in served["notes"] if n.startswith("сторож:")]
+    assert watcher_notes, "у флотной области должна быть строка про сторожа"
+    note = watcher_notes[0]
+    assert "не действует" in note, "причина молчания названа словами: %s" % note
+    assert "Управляющий флотом" in note, "названо, кто ведёт нитками: %s" % note
+    assert "D-249" in note, "ссылка на решение владельца, а не на промт: %s" % note
+    assert "не видел" not in note, "не «сторож не видел»"
+    assert served["watcherRule"] is True, "окну сказано флагом, а не словами"
+
+
+def test_non_fleet_area_keeps_its_previous_reason():
+    """⚠️ У прочих областей причина и доказательство **прежние**.
+
+    Сторож там действует: молчание не «по правилу», значит, и называть его
+    нечем. Прежнее доказательство (журнал / ящик отчётов / вердикт сторожа)
+    остаётся как было.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        area = _make_area(root, "trener", "Интер (тренер)", [
+            {"session_id": "mvs_1",
+             "title": "ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — промт КАРМАНА #424, "
+                      "полоса 1 «trener». План.",
+             "created_at_ms": BASE - HOUR, "updated_at_ms": BASE - HOUR},
+        ])
+        journal = root / "journal.log"
+        _write(journal, [_journal_line(BASE - HOUR, "СЕССИИ: trener — зависшая "
+                                                     "сессия: ход идёт")])
+        core = FakeCore(areas=[area], journal=journal, fleet_areas=["karman"])
+        snap = day.snapshot(core, hours=24, now_ms=BASE,
+                            sections={"trener": "trener"})
+
+    served = snap["agents"][0]["served"]
+    assert served["watcher"] is True, "прежнее доказательство осталось"
+    watcher_notes = [n for n in served["notes"] if n.startswith("сторож:")]
+    assert len(watcher_notes) == 1, "строка про сторожа прежняя: %s" % watcher_notes
+    assert "видел сессию области" in watcher_notes[0]
+    assert "не действует" not in watcher_notes[0], "у прочей области правила круга нет"
+    assert served.get("watcherRule") is not True
+
+
+def test_sections_without_supervision_go_to_their_own_list():
+    """⚠️ «Не следили» ≠ «не обслужили»: разделы без надзора — в свой список.
+
+    Раздел под надзором (круг флота) остаётся в «не обслуживались», раздел
+    без надзора уходит в «не под надзором» — и **ни одна строка не теряется**.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        karman = _make_area(root, "karman", "КАРМАН", [
+            {"session_id": "mvs_1",
+             "title": "ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — промт КАРМАНА #427, "
+                      "полоса 1 «KARMAN». План.",
+             "created_at_ms": BASE - HOUR, "updated_at_ms": BASE - HOUR},
+        ])
+        p_kompik = _make_area(root, "p-kompik", "Компик", [
+            {"session_id": "mvs_2",
+             "title": "ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — промт КАРМАНА #420, "
+                      "полоса 1 «Компик». План.",
+             "created_at_ms": BASE - HOUR, "updated_at_ms": BASE - HOUR},
+        ])
+        core = FakeCore(areas=[karman, p_kompik], fleet_areas=["karman"])
+        registry = {"projects": [{"section": "KARMAN", "area": "karman"}]}
+        prompts = {
+            "KARMAN": {"prompts": [{"id": 428, "title": "обслуживание"}],
+                       "error": ""},
+            "Valentinki": {"prompts": [{"id": 439, "title": "фейерверки"}],
+                           "error": ""},
+        }
+        snap = day.snapshot(core, hours=24, now_ms=BASE, prompts=prompts,
+                            registry=registry,
+                            sections={"karman": "KARMAN",
+                                      "p-kompik": "Valentinki"},
+                            fleet={"maintenance": {"KARMAN": {
+                                "prompt_id": 428,
+                                "published_at": (BASE - HOUR) / 1000}}})
+
+    unserved = snap["unserved"]
+    unwatched = snap["unwatched"]
+    assert [row["section"] for row in unserved] == ["KARMAN"], \
+        "под надзором — в «не обслуживались»"
+    assert [row["section"] for row in unwatched] == ["Valentinki"], \
+        "без надзора — в свой список"
+    assert "не под надзором" in unwatched[0]["reason"], "причина названа словами"
+    assert "#439" in unwatched[0]["reason"], "прежняя причина сохранена"
+
+
+def test_unwatched_split_loses_no_row():
+    """Ни одна строка списка «не обслуживались» не пропала при разделении."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        karman = _make_area(root, "karman", "КАРМАН", [
+            {"session_id": "mvs_1", "title": "ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — "
+                                           "промт КАРМАНА #427.",
+             "created_at_ms": BASE - HOUR, "updated_at_ms": BASE - HOUR},
+        ])
+        p_kompik = _make_area(root, "p-kompik", "Компик", [
+            {"session_id": "mvs_2", "title": "ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — "
+                                           "промт КАРМАНА #420.",
+             "created_at_ms": BASE - HOUR, "updated_at_ms": BASE - HOUR},
+        ])
+        brain = _make_area(root, "brain", "МОЗГ", [
+            {"session_id": "mvs_3", "title": "ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — "
+                                           "промт КАРМАНА #150.",
+             "created_at_ms": BASE - HOUR, "updated_at_ms": BASE - HOUR},
+        ])
+        core = FakeCore(areas=[karman, p_kompik, brain], fleet_areas=["karman"])
+        registry = {"projects": [{"section": "KARMAN", "area": "karman"}]}
+        prompts = {
+            "KARMAN": {"prompts": [{"id": 428, "title": "обслуживание"}],
+                       "error": ""},
+            "Valentinki": {"prompts": [{"id": 439, "title": "фейерверки"}],
+                           "error": ""},
+            "brain_matrica": {"prompts": [{"id": 299, "title": "диктамки"}],
+                              "error": ""},
+        }
+        snap = day.snapshot(core, hours=24, now_ms=BASE, prompts=prompts,
+                            registry=registry,
+                            sections={"karman": "KARMAN",
+                                      "p-kompik": "Valentinki",
+                                      "brain": "brain_matrica"},
+                            fleet={"maintenance": {}})
+
+    total = len(snap["unserved"]) + len(snap["unwatched"])
+    sections = {row["section"] for row in snap["unserved"]}
+    sections |= {row["section"] for row in snap["unwatched"]}
+    assert total == 3, "все три раздела на месте: %s" % sections
+    assert "KARMAN" in sections and "Valentinki" in sections \
+        and "brain_matrica" in sections
+    for row in snap["unserved"] + snap["unwatched"]:
+        assert row["reason"], "у каждой строки есть причина"
+
+
+def test_watchdog_rule_falls_back_to_the_circle_registry():
+    """Ядро без правила флота ⇒ состав круга берём из канона (fleet.json).
+
+    ⚠️ Свой список флотных областей заводить нельзя (G795): тогда вкладка и
+    сторож разойдутся. Канон круга — единственный источник.
+    """
+    class OldCore(FakeCore):
+        """Ядро без `fleet_circle_areas` (старая машина)."""
+
+        fleet_circle_areas = None
+
+        def __getattribute__(self, name):
+            if name == "fleet_circle_areas":
+                raise AttributeError(name)
+            return object.__getattribute__(self, name)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        area = _make_area(root, "karman", "КАРМАН", [
+            {"session_id": "mvs_1", "title": "ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — "
+                                           "промт КАРМАНА #427.",
+             "created_at_ms": BASE - HOUR, "updated_at_ms": BASE - HOUR},
+        ])
+        core = OldCore(areas=[area])
+        registry = {"projects": [{"section": "KARMAN", "area": "karman"}]}
+        snap = day.snapshot(core, hours=24, now_ms=BASE, registry=registry,
+                            sections={"karman": "KARMAN"})
+
+    served = snap["agents"][0]["served"]
+    assert served["watcherRule"] is True, "флотная область узнана по канону"
+    assert any("не действует" in n for n in served["notes"])
+    assert any("ядро без правила флота" in n for n in snap["notes"]), \
+        "причина названа словами: %s" % snap["notes"]

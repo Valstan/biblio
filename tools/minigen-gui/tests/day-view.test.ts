@@ -12,6 +12,7 @@ import {
   taskRows,
   tasksLabel,
   unservedRows,
+  unwatchedRows,
   windowLabel,
   windowText,
   WINDOW_CHOICES
@@ -126,6 +127,14 @@ function snapshot(over: Partial<DaySnapshot> = {}): DaySnapshot {
         source: 'канал промтов КАРМАНА'
       }
     ],
+    unwatched: [
+      {
+        section: 'brain_matrica',
+        title: 'Диктамки из мессенджера',
+        reason: 'не под надзором (ни смены, ни круга флота) — промт #299 не взят',
+        source: 'канал промтов КАРМАНА; надзор: реестр круга и состояния каруселей смены'
+      }
+    ],
     notes: ['ящик отчётов демонов: ящик отчётов обрезан: сохранилось только с 30.11 23:44'],
     takenAtMs: BASE,
     sources: [
@@ -231,6 +240,7 @@ describe('честность данных', () => {
     expect(agentRows(null)).toEqual([])
     expect(silentRows(null)).toEqual([])
     expect(unservedRows(null)).toEqual([])
+    expect(unwatchedRows(null)).toEqual([])
     expect(taskRows(null)).toEqual([])
   })
 
@@ -267,6 +277,96 @@ describe('списки «молчали» и «не обслуживались»
       expect(row.reason.length, 'причина должна быть непустой').toBeGreaterThan(0)
       expect(row.source.length, 'источник должен быть виден').toBeGreaterThan(0)
     }
+  })
+})
+
+/**
+ * Промт КАРМАНА #444: молчание сторожа без причины.
+ *
+ * Дыра была: у флотной области строка про сторож просто отсутствовала, а
+ * колонка показывала «не обслуживался» — как будто сторож проглядел область
+ * по-настоящему. На деле сторож сессий в флотных областях **не действует по
+ * правилу** (запрет второй водителя, D-249): нитками круга ведёт Управляющий
+ * флотом.
+ */
+describe('молчание сторожа названо (промт #444)', () => {
+  const fleetAgent = {
+    slug: 'karman',
+    title: 'КАРМАН',
+    section: 'KARMAN',
+    worked: true,
+    fromMs: BASE - 6 * HOUR,
+    toMs: BASE - HOUR,
+    sessions: 1,
+    live: false,
+    tasks: [],
+    served: {
+      login: true,
+      network: true,
+      watcher: false,
+      watcherRule: true,
+      notes: [
+        'вход: лечащий смотрел за областью — КАРМАН: лечить нечего (журнал, 01.12 06:44)',
+        'сеть: сетевой сторож обслуживал путь на машине (83 событий за окно) — область в это время работала',
+        'сторож: в флотной области не действует — нитками круга ведёт Управляющий флотом (запрет второй водителя, D-249)'
+      ]
+    },
+    source: 'база рантайма области',
+    reason: ''
+  }
+
+  it('у флотной области колонка «сторож» говорит, что он не действует по правилу', () => {
+    const label = serviceLabel(fleetAgent, 'watcher')
+    expect(label).toContain('по правилу')
+    expect(label).toContain('круг')
+    expect(label).toContain('D-249')
+    expect(label).not.toBe('не обслуживался')
+    expect(label).not.toBe('нет данных')
+  })
+
+  it('причина молчания сторожа названа словами и со ссылкой на решение', () => {
+    const note = fleetAgent.served.notes.find((item) => item.startsWith('сторож:'))
+    expect(note, 'строка про сторож должна быть').toBeTruthy()
+    expect(note).toContain('не действует')
+    expect(note).toContain('Управляющий флотом')
+    expect(note).toContain('D-249')
+  })
+
+  it('у прочей области причина прежняя — «обслуживался» по доказательству', () => {
+    const rows = agentRows(snapshot())
+    expect(rows[0].watcher).toBe('обслуживался')
+    expect(rows[0].watcher).not.toBe('по правилу (ведёт круг)')
+  })
+})
+
+/**
+ * «Не следили» ≠ «не обслужили»: разделы, за которыми никто не следит, —
+ * в отдельном списке (промт КАРМАНА #444).
+ */
+describe('список «не под надзором»', () => {
+  it('разделы без надзора лежат в своём списке, а не в «не обслуживались»', () => {
+    const unwatched = unwatchedRows(snapshot())
+    expect(unwatched).toHaveLength(1)
+    expect(unwatched[0].section).toBe('brain_matrica')
+    expect(unwatched[0].reason).toContain('не под надзором')
+    const unserved = unservedRows(snapshot())
+    expect(
+      unserved.some((row) => row.section === 'brain_matrica'),
+      'раздел без надзора не должен быть в «не обслуживались»'
+    ).toBe(false)
+  })
+
+  it('у каждой строки списка есть причина и источник', () => {
+    for (const row of unwatchedRows(snapshot())) {
+      expect(row.reason.length, 'причина должна быть непустой').toBeGreaterThan(0)
+      expect(row.source.length, 'источник должен быть виден').toBeGreaterThan(0)
+    }
+  })
+
+  it('сводка считает оба списка', () => {
+    const text = daySummary(snapshot())
+    expect(text).toContain('не обслужены проекты: 2')
+    expect(text).toContain('не под надзором: 1')
   })
 })
 

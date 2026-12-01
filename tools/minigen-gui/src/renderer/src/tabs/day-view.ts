@@ -18,7 +18,8 @@ import type {
   DayAgent,
   DaySnapshot,
   DaySource,
-  DayTask
+  DayTask,
+  DayUnwatched
 } from '@shared/types'
 import { formatDateTime } from '../time'
 
@@ -117,6 +118,23 @@ export interface DayUnservedRow {
   source: string
 }
 
+/** Строка «не под надзором» (раздел, за которым никто не следит). */
+export interface DayUnwatchedRow {
+  section: string
+  title: string
+  reason: string
+  source: string
+}
+
+/**
+ * Подпись списка «не под надзором» — словами.
+ *
+ * ⚠️ Владелец должен понять, что это **не** брак обслуживания: за такими
+ * разделами никто не стоит, и задания там ждут его (промт КАРМАНА #444).
+ */
+export const UNWATCHED_CAPTION =
+  'В этих разделах Мозг не следит — там лежат невзятые задания, которые ждут владельца.'
+
 /**
  * Сводка за окно: «Работали: 5 из 22 · молчали: 17».
  *
@@ -132,6 +150,8 @@ export function daySummary(snapshot: DaySnapshot | null): string {
   let text = `Работали: ${worked} из ${agents.length} · молчали: ${silent}`
   const unserved = (snapshot.unserved ?? []).length
   if (unserved) text += ` · не обслужены проекты: ${unserved}`
+  const unwatched = (snapshot.unwatched ?? []).length
+  if (unwatched) text += ` · не под надзором: ${unwatched}`
   return text
 }
 
@@ -225,6 +245,16 @@ export function serviceLabel(agent: DayAgent, kind: 'login' | 'network' | 'watch
   const word = kind === 'login' ? 'вход' : kind === 'network' ? 'сеть' : 'сторож'
   const mine = notes.filter((note) => note.trim().startsWith(`${word}:`))
   const joined = mine.join(' · ').trim()
+  // ⚠️ Сторож в флотной области **не действует по правилу** — это не «не
+  // обслуживался» и не «не видел»: нитками круга ведёт Управляющий флотом
+  // (запрет второй водителя, D-249). Владелец должен видеть это словами,
+  // а не пустотой (промт КАРМАНА #444).
+  //
+  // ⚠️ Флаг берём у моста (`watcherRule`), а не угадываем по словам заметки:
+  // правило одно, и оно **из ядра**.
+  if (kind === 'watcher' && agent.served?.watcherRule) {
+    return 'по правилу (ведёт круг, D-249)'
+  }
   if (!joined) {
     return agent.served ? (agent.served[kind] ? 'обслуживался' : 'не обслуживался') : 'нет данных'
   }
@@ -269,6 +299,22 @@ export function silentRows(snapshot: DaySnapshot | null): DaySilentRow[] {
 /** Список «не обслуживались». */
 export function unservedRows(snapshot: DaySnapshot | null): DayUnservedRow[] {
   return (snapshot?.unserved ?? []).map((item) => ({
+    section: item.section,
+    title: item.title || item.section,
+    reason: item.reason || 'нет данных',
+    source: item.source || DASH
+  }))
+}
+
+/**
+ * Список «не под надзором» — разделы, за которыми **никто не следит**.
+ *
+ * ⚠️ Это **отдельный** список (промт КАРМАНА #444): там лежат невзятые
+ * задания, которые ждут владельца. В списке «не обслуживались» такие
+ * разделы выглядели бы браком обслуживания.
+ */
+export function unwatchedRows(snapshot: DaySnapshot | null): DayUnwatchedRow[] {
+  return (snapshot?.unwatched ?? []).map((item: DayUnwatched) => ({
     section: item.section,
     title: item.title || item.section,
     reason: item.reason || 'нет данных',
