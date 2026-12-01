@@ -867,6 +867,107 @@ button.window-btn.off {
   flex: 1;
 }
 
+/* ── многострочное поле ввода (промт КАРМАНА #477) ────────────────────────── */
+
+/*
+ * Поле растёт под текст: Enter переносит строку, отправка — Ctrl+Enter
+ * (или Cmd+Enter) либо кнопкой «Отправить». Кнопка видна всегда.
+ */
+.chat-input .chat-textarea {
+  flex: 1;
+  min-height: 54px;
+  max-height: 320px;
+  resize: vertical;
+  font: inherit;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  overflow: auto;
+}
+
+.chat-input .chat-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* ── объединённый экран ниток (промт КАРМАНА #477) ───────────────────────── */
+
+/* Список ниток — слева, диалог — справа. */
+.threads-layout {
+  display: grid;
+  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 900px) {
+  .threads-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.threads-list {
+  max-height: 70vh;
+  overflow: auto;
+}
+
+.thread-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.thread-item {
+  border-bottom: 1px solid var(--line);
+}
+
+.thread-item.active {
+  background: #202932;
+}
+
+.thread-open {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: inherit;
+  padding: 8px 4px;
+  cursor: pointer;
+  font: inherit;
+}
+
+.thread-open:hover {
+  background: #1b232b;
+}
+
+.thread-facts {
+  margin: 6px 0;
+}
+
+.thread-task {
+  margin: 4px 0 8px;
+}
+
+.thread-chat {
+  display: flex;
+  flex-direction: column;
+  min-height: 60vh;
+}
+
+.thread-chat .chat {
+  flex: 1;
+  min-height: 0;
+}
+
+.thread-chat.empty {
+  justify-content: center;
+}
+
 /* ── вложения к чату «Управляющего» (промт #90) ─────────────────────────── */
 
 /* Зона приёма файлов — весь чат: подсветка при перетаскивании. */

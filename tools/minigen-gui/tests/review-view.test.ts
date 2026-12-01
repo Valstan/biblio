@@ -152,11 +152,14 @@ function queue(over: Partial<ReviewQueue> = {}): ReviewQueue {
 }
 
 describe('вкладка «На проверку»', () => {
-  it('вкладка есть в окне и идёт после «Флота»', () => {
+  it('вкладка есть в окне и идёт после «Агентов»', () => {
     const ids = TABS.map((item) => item.id)
     expect(ids).toContain('review')
     expect(TABS.map((item) => item.label)).toContain('На проверку')
-    expect(ids.indexOf('review')).toBe(ids.indexOf('fleet') + 1)
+    // ⚠️ Отдельной вкладки «Флот» больше нет (промт КАРМАНА #477): «Агенты»
+    // и «Флот» — один экран, поэтому «На проверку» идёт сразу за ним.
+    expect(ids).not.toContain('fleet')
+    expect(ids.indexOf('review')).toBe(ids.indexOf('agents') + 1)
   })
 
   it('сводка: сколько готово к мержу и сколько открытых PR', () => {

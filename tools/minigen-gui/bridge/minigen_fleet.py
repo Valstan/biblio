@@ -202,6 +202,9 @@ def live_sessions(core: Any) -> list[dict]:
         slug = str(area.get("slug") or "")
         for session in sessions:
             session = session or {}
+            # ⚠️ Промт КАРМАНА #477: у нитки видно **рабочее дерево и ветку** —
+            # две нитки одного репозитория в разных деревьях не конфликтуют.
+            worktree = str(session.get("workspace_dir") or "")
             out.append({
                 "area": slug,
                 "title": str(session.get("title") or ""),
@@ -209,6 +212,8 @@ def live_sessions(core: Any) -> list[dict]:
                 "status": str(session.get("status") or ""),
                 "since": _session_since(session),
                 "kind": str(session.get("kind") or ""),
+                "worktree": worktree,
+                "branch": branch_of(worktree),
             })
     return out
 
@@ -220,6 +225,41 @@ def _session_since(session: dict) -> float:
     except (TypeError, ValueError):
         return 0.0
     return ms / 1000.0 if ms > 0 else 0.0
+
+
+def branch_of(folder: str | os.PathLike[str] | None) -> str:
+    """Ветка рабочего дерева — **по файлу `.git/HEAD`**, без запуска git.
+
+    ⚠️ Промт КАРМАНА #477: в списке ниток видно «рабочее дерево и ветку», чтобы
+    две нитки одного репозитория в разных деревьях не выглядели конфликтом.
+    Читать `.git/HEAD` — дёшево и безопасно; запускать git на каждый проект
+    моста нельзя (это сотни миллисекунд на ветку).
+
+    ⚠️ `.git` в worktree — **файл** («gitdir: …»), а не папка: ветку читаем
+    из указателя. Ветки нет (отделённый HEAD) — короткий коммит.
+    """
+    path = str(folder or "").strip()
+    if not path:
+        return ""
+    root = Path(path)
+    dotgit = root / ".git"
+    head = dotgit / "HEAD"
+    try:
+        if dotgit.is_file():
+            # worktree: «gitdir: C:/repo/.git/worktrees/<имя>»
+            raw = dotgit.read_text(encoding="utf-8", errors="ignore")
+            for line in raw.splitlines():
+                if line.lower().startswith("gitdir:"):
+                    head = Path(line.split(":", 1)[1].strip()) / "HEAD"
+                    break
+        text = head.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+    if not text:
+        return ""
+    if text.startswith("ref:"):
+        return text.split("refs/heads/", 1)[-1].strip() or text.split("/", 2)[-1]
+    return text[:8]
 
 
 def claims(slots: dict, now: float | None = None) -> dict:
@@ -365,6 +405,10 @@ def circle(registry: dict, worker_list: list[dict], claim_map: dict,
             "priority": _priority(project),
             "repo": str(project.get("repo") or ""),
             "base_branch": str(project.get("base_branch") or ""),
+            # ⚠️ Промт КАРМАНА #477: рабочая папка проекта — по ней видно,
+            # где работает нитка (две нитки одного репозитория в разных
+            # деревьях не мешают друг другу).
+            "clone": str(project.get("clone") or ""),
             "auto_merge": bool(project.get("auto_merge")),
             "state": state,
             "worker_pid": pid,

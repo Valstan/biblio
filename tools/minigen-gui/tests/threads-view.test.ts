@@ -1,0 +1,400 @@
+import { describe, expect, it } from 'vitest'
+import type { AgentChat, FleetSnapshot } from '../src/shared/types'
+import {
+  closeConfirmText,
+  closeDecision,
+  emptyHistoryNote,
+  fleetKey,
+  historyTarget,
+  modeTitleOf,
+  STATE_QUESTION,
+  STATE_WORKING,
+  threadRows,
+  type ThreadRow
+} from '../src/renderer/src/tabs/threads-view'
+import {
+  forgetThreadHistory,
+  historyCacheKey,
+  loadThreadHistory,
+  threadMessages
+} from '../src/renderer/src/tabs/thread-history'
+import { shouldSendOnKey } from '../src/renderer/src/tabs/chat-view'
+import { TABS } from '../src/renderer/src/tabs/tabs'
+
+/**
+ * Приёмка объединённого экрана ниток (промт КАРМАНА #477).
+ *
+ * Заказ владельца (01.12.2026, голосом): вкладки «Агенты» и «Флот» — **одна**;
+ * нитки не делятся на «таких и не таких»; открытие нитки показывает
+ * **историю**; закрытие — вместе с сессией и без потери вопроса; поле ввода
+ * многострочное; две нитки одного репозитория в разных деревьях видны
+ * раздельно.
+ *
+ * Здесь проверяется **правило**, а не «на глаз»: список, закрытие, ввод и
+ * история — чистая логика, которую можно прогнать без окна и без машины.
+ */
+
+/** Чат агента программы (своя нитка). */
+function chat(over: Partial<AgentChat> = {}): AgentChat {
+  return {
+    key: 'agent:ideas',
+    slug: 'ideas',
+    title: 'Идеи',
+    area: 'ideas',
+    repo: 'D:\\valstan\\REPO\\ideas',
+    started_at: 0,
+    mode: 'tab',
+    mode_title: 'вкладка в «МиниГене»',
+    session_id: 'sess-1',
+    pid: 4242,
+    pending: null,
+    messages: 3,
+    open: true,
+    ...over
+  }
+}
+
+/** Чат круга флота (чужая нитка). */
+function fleetChat(over: Partial<AgentChat> = {}): AgentChat {
+  return {
+    key: 'agent:fleet-trener',
+    slug: 'fleet-trener',
+    title: 'тренер',
+    area: 'trener',
+    repo: 'D:\\valstan\\REPO\\trener',
+    started_at: 0,
+    mode: 'headless',
+    mode_title: 'без окна',
+    session_id: 'sess-9',
+    pid: 777,
+    pending: null,
+    messages: 0,
+    open: false,
+    foreign: true,
+    ...over
+  }
+}
+
+/** Снимок флота. */
+function fleet(over: Partial<FleetSnapshot> = {}): FleetSnapshot {
+  return {
+    cap: 10,
+    live: 2,
+    free: 8,
+    sessions: [],
+    circle: [],
+    workers: [],
+    manager: { pid: 1, alive: true },
+    watcher: { pid: 2, alive: true },
+    notes: [],
+    turn: 'trener',
+    ...over
+  }
+}
+
+describe('(а) один список: и агенты программы, и нитки круга', () => {
+  it('в списке видны обе нитки — без деления на группы', () => {
+    const rows = threadRows({
+      chats: [chat(), fleetChat()],
+      fleet: fleet()
+    })
+    const titles = rows.map((row) => row.title)
+    expect(titles).toContain('Идеи')
+    expect(titles).toContain('тренер')
+    // ⚠️ Одна таблица, а не две: порядок — по названию, а не «сначала
+    // программа, потом круг».
+    expect(rows.length).toBe(2)
+  })
+
+  it('режим запуска — столбец, а не отдельный список', () => {
+    const rows = threadRows({
+      chats: [chat({ mode: 'tab', mode_title: 'вкладка в «МиниГене»' })],
+      fleet: fleet()
+    })
+    const row = rows.find((item) => item.title === 'Идеи')
+    expect(row?.mode).toBe('tab')
+    expect(row?.modeTitle).toBe('вкладка в «МиниГене»')
+    // У нитки вне программы режим свой — и он тоже столбец.
+    expect(modeTitleOf('', true)).toBe('вне программы')
+  })
+
+  it('в строке видны: название, область, что делает, режим, состояние, pid и ветка', () => {
+    const rows = threadRows({
+      chats: [chat()],
+      fleet: fleet({
+        sessions: [
+          {
+            area: 'ideas',
+            title: 'ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — промт #477',
+            session_id: 'sess-1',
+            status: 'started',
+            since: 0,
+            kind: 'conversation',
+            worktree: 'D:\\valstan\\REPO\\biblio-mg2',
+            branch: 'feat/unified-threads'
+          }
+        ]
+      })
+    })
+    const row = rows[0]
+    expect(row.title).toBe('Идеи')
+    expect(row.area).toBe('ideas')
+    expect(row.task).toContain('#477')
+    expect(row.modeTitle).toBe('вкладка в «МиниГене»')
+    expect(row.state).toBe(STATE_WORKING)
+    expect(row.pid).toBe(4242)
+    expect(row.branch).toBe('feat/unified-threads')
+  })
+
+  it('состояние нитки — словами, как в таблице флота', () => {
+    const rows = threadRows({
+      chats: [],
+      fleet: fleet({
+        circle: [
+          {
+            section: 'trener',
+            area: 'trener',
+            priority: 1,
+            repo: 'Valstan/trener',
+            base_branch: 'origin/main',
+            auto_merge: false,
+            state: 'воркер жив, сессия закрыта',
+            worker_pid: 909
+          }
+        ]
+      })
+    })
+    expect(rows[0].state).toBe('воркер жив, сессия закрыта')
+    expect(rows[0].pid).toBe(909)
+    expect(rows[0].repo).toBe('Valstan/trener')
+  })
+})
+
+describe('(б) открытие нитки показывает историю, переоткрытие — ту же', () => {
+  it('у нитки внутри программы история — из хранилища чатов', () => {
+    const rows = threadRows({ chats: [chat()], fleet: fleet() })
+    const target = historyTarget(rows[0])
+    expect(target.kind).toBe('chat')
+    expect(target.chatKey).toBe('agent:ideas')
+  })
+
+  it('у нитки вне программы история — из сессии области', () => {
+    const rows = threadRows({
+      chats: [],
+      fleet: fleet({
+        sessions: [
+          {
+            area: 'trener',
+            title: 'задание круга',
+            session_id: 'sess-9',
+            status: 'started',
+            since: 0,
+            kind: 'conversation'
+          }
+        ]
+      })
+    })
+    const target = historyTarget(rows[0])
+    expect(target.kind).toBe('session')
+    expect(target.slug).toBe('trener')
+    expect(target.sessionId).toBe('sess-9')
+  })
+
+  it('переоткрытие нитки показывает ту же историю, а не пустой чат', async () => {
+    let calls = 0
+    const loader = async () => {
+      calls += 1
+      return threadMessages([
+        { role: 'user', text: 'сделай' },
+        { role: 'assistant', text: 'сделано' }
+      ])
+    }
+    const target = { kind: 'session' as const, chatKey: '', slug: 'trener', sessionId: 'sess-9' }
+    const first = await loadThreadHistory(target, loader)
+    const second = await loadThreadHistory(target, loader)
+    expect(first).toHaveLength(2)
+    expect(second).toEqual(first)
+    // ⚠️ Повторное открытие не должно заново дёргать мост.
+    expect(calls).toBe(1)
+    expect(historyCacheKey(target)).toBe('session:sess-9')
+    forgetThreadHistory(target)
+    const third = await loadThreadHistory(target, loader)
+    expect(calls).toBe(2)
+    expect(third).toEqual(first)
+  })
+
+  it('если истории нет — честная пустая лента с пояснением', () => {
+    const rows = threadRows({ chats: [], fleet: fleet() })
+    expect(emptyHistoryNote(null)).toContain('Выберите нитку')
+    const note = emptyHistoryNote(rows[0])
+    expect(note.length).toBeGreaterThan(10)
+  })
+})
+
+describe('(в) закрытие с ожидающим вопросом не теряет вопрос', () => {
+  it('закрытие отказывается с причиной, пока агент ждёт ответа', () => {
+    const rows = threadRows({
+      chats: [
+        chat({
+          pending: {
+            tool: 'write_file',
+            reason: 'подтвердите действие',
+            args: {},
+            call_id: 'call-1'
+          }
+        })
+      ],
+      fleet: fleet()
+    })
+    const row = rows[0]
+    expect(row.state).toBe(STATE_QUESTION)
+    const decision = closeDecision(row)
+    expect(decision.ok).toBe(false)
+    expect(decision.reason).toContain('ждёт вашего ответа')
+    // ⚠️ Строка остаётся в списке с пометкой «есть вопрос».
+    expect(row.pending).toBe(true)
+    expect(row.state).toBe(STATE_QUESTION)
+  })
+
+  it('без ожидающего вопроса закрыть можно', () => {
+    const rows = threadRows({ chats: [chat()], fleet: fleet() })
+    const decision = closeDecision(rows[0])
+    expect(decision.ok).toBe(true)
+    expect(decision.reason).toBe('')
+  })
+
+  it('в подтверждении сказано, что закрывается вместе с сессией', () => {
+    const rows = threadRows({
+      chats: [chat()],
+      fleet: fleet({
+        sessions: [
+          {
+            area: 'ideas',
+            title: 'задание',
+            session_id: 'sess-1',
+            status: 'started',
+            since: 0,
+            kind: 'conversation'
+          }
+        ]
+      })
+    })
+    const text = closeConfirmText(rows[0])
+    expect(text).toContain('Закрыть нитку')
+    expect(text).toContain('Переписка останется на диске')
+  })
+})
+
+describe('(г) поле ввода многострочное', () => {
+  it('Enter не отправляет — только переносит строку', () => {
+    expect(shouldSendOnKey('Enter')).toBe(false)
+    expect(shouldSendOnKey('Enter', false, false)).toBe(false)
+  })
+
+  it('Ctrl+Enter и Cmd+Enter отправляют', () => {
+    expect(shouldSendOnKey('Enter', true, false)).toBe(true)
+    expect(shouldSendOnKey('Enter', false, true)).toBe(true)
+  })
+
+  it('прочие клавиши не отправляют', () => {
+    expect(shouldSendOnKey('a', true, true)).toBe(false)
+    expect(shouldSendOnKey('Escape', true, true)).toBe(false)
+  })
+})
+
+describe('(д) две нитки одного репозитория в разных деревьях', () => {
+  it('видны раздельно: своё дерево и своя ветка', () => {
+    const rows = threadRows({
+      chats: [],
+      fleet: fleet({
+        sessions: [
+          {
+            area: 'rmz',
+            title: 'полоса 1',
+            session_id: 'sess-band1',
+            status: 'started',
+            since: 0,
+            kind: 'conversation',
+            worktree: 'D:\\valstan\\REPO\\biblio',
+            branch: 'feat/band-1'
+          },
+          {
+            area: 'rmz',
+            title: 'полоса 2',
+            session_id: 'sess-band2',
+            status: 'started',
+            since: 0,
+            kind: 'conversation',
+            worktree: 'D:\\valstan\\REPO\\biblio\\.claude\\worktrees\\m2',
+            branch: 'feat/band-2'
+          }
+        ]
+      })
+    })
+    expect(rows.length).toBe(2)
+    const bands = rows.map((row) => row.branch).sort()
+    expect(bands).toEqual(['feat/band-1', 'feat/band-2'])
+    const trees = rows.map((row) => row.worktree)
+    expect(new Set(trees).size).toBe(2)
+    // ⚠️ Одна область — одна сессия относится к **одному дереву**: две нитки
+    // в разных деревьях — разные строки, а не конфликт.
+    expect(rows[0].key).not.toBe(rows[1].key)
+  })
+
+  it('нитка круга и своя нитка программы в одной области — разные строки', () => {
+    const rows = threadRows({
+      chats: [chat(), fleetChat({ area: 'ideas', slug: 'fleet-ideas' })],
+      fleet: fleet()
+    })
+    expect(rows.length).toBe(2)
+    expect(rows.map((row) => row.key).sort()).toEqual(
+      ['agent:ideas', fleetKey('ideas')].sort()
+    )
+  })
+})
+
+describe('экран один: вкладок «Агенты» и «Флот» отдельно больше нет', () => {
+  it('в списке вкладок нет «Флота», «Агенты» — на месте', () => {
+    const ids = TABS.map((item) => item.id)
+    const labels = TABS.map((item) => item.label)
+    expect(ids).toContain('agents')
+    expect(labels).toContain('Агенты')
+    expect(ids).not.toContain('fleet')
+    expect(labels).not.toContain('Флот')
+  })
+})
+
+describe('честность списка', () => {
+  it('пустой снимок — пустой список, а не выдумка', () => {
+    const rows = threadRows({ chats: [], fleet: null })
+    expect(rows).toEqual([])
+  })
+
+  it('нитка без переписки и без сессии закрытию не подлежит — с причиной', () => {
+    const row: ThreadRow = {
+      key: 'x',
+      title: 'Нитка',
+      slug: '',
+      area: '',
+      task: '',
+      mode: '',
+      modeTitle: '—',
+      state: 'не запущена',
+      tone: 'muted',
+      pid: 0,
+      repo: '',
+      worktree: '',
+      branch: '',
+      chatKey: '',
+      foreign: false,
+      pending: false,
+      messages: 0,
+      history: 'none',
+      sessionId: '',
+      source: 'program'
+    }
+    const decision = closeDecision(row)
+    expect(decision.ok).toBe(false)
+    expect(decision.reason).toContain('нечего')
+  })
+})

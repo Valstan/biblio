@@ -75,12 +75,17 @@ function snapshot(over: Partial<FleetSnapshot> = {}): FleetSnapshot {
   }
 }
 
-describe('вкладка «Флот»', () => {
-  it('вкладка есть в окне и идёт после «Агентов»', () => {
+describe('данные флота', () => {
+  it('отдельной вкладки «Флот» больше нет — экран один (промт #477)', () => {
     const ids = TABS.map((item) => item.id)
-    expect(ids).toContain('fleet')
-    expect(TABS.map((item) => item.label)).toContain('Флот')
-    expect(ids.indexOf('fleet')).toBe(ids.indexOf('agents') + 1)
+    const labels = TABS.map((item) => item.label)
+    // ⚠️ Заказ владельца 01.12: «Агенты» и «Флот» — **одна** вкладка.
+    expect(ids).toContain('agents')
+    expect(labels).toContain('Агенты')
+    expect(ids).not.toContain('fleet')
+    expect(labels).not.toContain('Флот')
+    // Данные флота переехали в объединённый экран — функция не снята.
+    expect(ids.indexOf('review')).toBe(ids.indexOf('agents') + 1)
   })
 
   it('сводка говорит, сколько агентов живо и сколько мест свободно', () => {
