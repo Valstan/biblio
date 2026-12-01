@@ -86,6 +86,9 @@ class TabLaunchTest(unittest.TestCase):
         patch(core, "AGENT_CHATS_FILE", self.root / "agent-chats.json")
         patch(chat_store, "HISTORY_FILE", self.root / "chat-history.json")
         patch(pending_store, "PENDING_FILE", self.root / "chat-pending.json")
+        # ⚠️ Настройки программы — машинный файл: приёмка не должна зависеть
+        # от режима по умолчанию, который владелец меняет в окне.
+        patch(state, "SETTINGS_FILE", self.root / "settings.json")
         self._patch = patch
 
         # конфиг областей — во временный каталог. ⚠️ Модуль `minigen_core`
