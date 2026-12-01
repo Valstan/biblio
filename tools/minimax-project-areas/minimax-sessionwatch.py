@@ -85,6 +85,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import minigen_core as core  # noqa: E402
 import minigen_thread as thread  # noqa: E402
+import minigen_time as mtime  # noqa: E402 — общее время (Москва), не время зоны машины
 
 BALANCE_CODE = 50110
 # ⚠️ **Смена входа** (29.11, разбор чужого опыта про «бесшовную смену
@@ -493,7 +494,9 @@ def compacted_sessions(area_dir: Path, window_ms: int = COMPACT_WINDOW_MS) -> di
     `compaction_stats()`.
     """
     out = {}
-    now = core.now_ms()
+    # ⚠️ Общее время (Москва): «свежесть» сжатия считаем по нему же, а не по
+    # времени зоны машины (приёмка «демоны считают время по Москве»).
+    now = int(mtime.now().timestamp() * 1000)
     for sid, rec in compaction_stats(area_dir).items():
         at = int((rec or {}).get("last_at") or 0)
         if at and (now - at) <= window_ms:
