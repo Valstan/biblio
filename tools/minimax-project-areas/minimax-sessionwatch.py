@@ -1055,6 +1055,58 @@ def send_to_session(area: dict, sess: dict, text: str, background: bool = True,
     return {"ok": ok, "why": out[-400:]}
 
 
+#: Сколько ждать появления новой сессии в базе области после её открытия (сек).
+#: ⚠️ Живой случай 02.12.2026 (ротация Управляющего): паспорт в реестре остался
+#: со **старой** сессией ⇒ «новый session_id в паспорте» не подтверждался.
+#: Лечится перепривязкой паспорта на новую сессию, а её id рантайм пишет в базу
+#: области сразу после старта процесса.
+NEW_SESSION_LOOKUP_SEC = 60
+
+
+def find_rotated_session(area: dict, old_session_id: str, title_hint: str = "",
+                         timeout: int = NEW_SESSION_LOOKUP_SEC) -> dict:
+    """Сессия, только что открытая при переносе нитки (пусто — не нашли).
+
+    ⚠️ Ищем **по заголовку**: рантайм озаглавливает сессию первой строкой
+    запроса, а мы эту строку знаем — её отдали в `new_session()`. Заголовок
+    рантайм может обрезать ⇒ сравниваем по началу, в обе стороны.
+
+    ⚠️ Идти «просто по последней сессии» нельзя: в области живут и чужие
+    сессии — паспорт перепривязать к чужой ⇒ потерять нитку.
+    """
+    hint = ""
+    for line in str(title_hint or "").splitlines():
+        if line.strip():
+            hint = line.strip()[:60]
+            break
+    old_id = str(old_session_id or "")
+    deadline = time.time() + max(0, timeout)
+    while True:
+        matches = []
+        candidates = []
+        for s in sessions_of(area["dir"]):
+            sid = str(s.get("session_id") or "")
+            if not sid or sid == old_id or s.get("archived"):
+                continue
+            title = str(s.get("title") or "")
+            if hint and (title.startswith(hint) or hint.startswith(title)):
+                matches.append(s)
+                continue
+            candidates.append(s)
+        if matches:
+            # ⚠️ Заголовок может совпасть у нескольких сессий (перенос этой
+            # нитки делали раньше, архив не прошёл) ⇒ берём **самую свежую**.
+            matches.sort(key=lambda s: int(s.get("created_at_ms") or 0))
+            return matches[-1]
+        # ⚠️ Запасной путь — только когда заголовка нет вовсе: берём
+        # единственную новую сессию, если она одна.
+        if not hint and len(candidates) == 1:
+            return candidates[0]
+        if time.time() >= deadline:
+            return {}
+        time.sleep(2)
+
+
 def new_session(area: dict, prompt: str, force: bool = False,
                 folder: str = "", by_decision: bool = False) -> dict:
     """Открыть НОВУЮ сессию в области с начальной командой.
@@ -1756,6 +1808,23 @@ def apply_decision(area: dict, sess: dict, verdict: dict, decision: dict,
                              by_decision=by_decision)
         report["steps"].append({"new_session": opened})
         report["ok"] = bool(opened.get("ok"))
+        # ⚠️ Живой случай 02.12.2026: паспорт в реестре остался со **старой**
+        # сессией ⇒ «новый session_id в паспорте» не подтверждался, а
+        # восстановление нитки (`thread_passport.py`) указывало на **архивную**
+        # сессию. Причина — порядок: паспорт сохраняется **до** открытия новой
+        # сессии, и после переноса его никто не перезаписывает. Лечение:
+        # перепривязать паспорт к новой сессии (содержимое нитки — то же).
+        if report["ok"]:
+            new_sess = find_rotated_session(area, sess["session_id"], text)
+            new_sid = str((new_sess or {}).get("session_id") or "")
+            if new_sid:
+                thread.rebind_passport(passport, new_sid,
+                                       compaction_count_of(area, new_sid))
+                thread.save_passport(passport)
+                report["steps"].append({"passport_rebound": new_sid})
+                core.log("СЕССИИ: %s — паспорт %s перепривязан на новую сессию %s"
+                         % (sess["session_id"][:12],
+                            passport.get("thread_id") or "", new_sid[:12]))
         report["why"] = ("нитка перенесена в новую сессию с паспортом: %s"
                          % opened.get("why"))
         return report

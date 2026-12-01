@@ -117,3 +117,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_agent_task_queue.py
       - name: Приёмка «таймер не трогает живую нитку вкладкой» (промт #508)
         run: python3 tools/minimax-project-areas/test_carousel_tab_timer.py
+      - name: Приёмка «паспорт перепривязан на новую сессию» (живой случай 02.12)
+        run: python3 tools/minimax-project-areas/test_passport_rebind_on_rotate.py
