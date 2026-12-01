@@ -2228,6 +2228,10 @@ class Bridge:
                 "title": str(item.get("title") or slug),
                 "area": str(item.get("area") or ""),
                 "repo": str(item.get("repo") or ""),
+                # ⚠️ Промт КАРМАНА #472: чужой агент (круг флота, `agent:fleet-*`)
+                # — **не наш**: окно показывает его, но помечает, что это агент
+                # круга (управляет им круг, а не программа).
+                "foreign": agent_chats.is_foreign(key),
                 # ⚠️ Режим запуска агента (#283): свой десктоп / вкладка в
                 # «МиниГене» / вовсе без окна.
                 "mode": mode,
@@ -2285,11 +2289,17 @@ class Bridge:
         ⚠️ Промт КАРМАНА #283: остановка **по режиму** — вкладка закрывается,
         процесс без окна убивается, десктоп останавливается скриптом. Иначе
         прежний десктоп остался бы жить в фоне и есть память.
+
+        ⚠️ Промт КАРМАНА #472: **чужой** агент (круг флота, ключ `agent:fleet-*`)
+        — не наш: своей записью мы не управляем (снимать её — значит стереть
+        видимость чужой работы). Им управляет круг.
         """
         key = str(args.get("key") or "") or agent_chats.key_of(
             str(args.get("slug") or ""))
         if not key:
             return {"error": "нужен ключ чата"}
+        if agent_chats.is_foreign(key):
+            return {"error": "это агент круга флота (%s) — им управляет круг" % key}
         entry = agent_chats.get(key) or {}
         mode = agent_chats.mode_of(entry)
         slug = str(entry.get("slug") or agent_chats.slug_of(key))
@@ -2347,7 +2357,22 @@ class Bridge:
                     return key
             except Exception:  # noqa: BLE001 — не смогли проверить ⇒ считаем живым
                 return key
+            # ⚠️ Свой десктоп агента — тоже писатель в этом дереве (ADR-0011:
+            #    один писатель — одно дерево). Реестр его не считает живым
+            #    (`agent_run_live` про десктоп говорит False — десктоп видно по
+            #    процессам), поэтому смотрим процессы сами.
+            if agent_chats.mode_of(item) == agent_chats.MODE_DESKTOP \
+                    and self._desktop_in_area(area):
+                return key
         return ""
+
+    def _desktop_in_area(self, area: str) -> bool:
+        """Жив ли свой десктоп агента в области (два писателя в дереве — нельзя)."""
+        try:
+            mods = getattr(self, "mods", None) or {}
+            return bool(launch_mod.desktop_running(self.core, mods, str(area or "")))
+        except Exception:  # noqa: BLE001 — не смогли проверить ⇒ считаем, что нет
+            return False
 
     def process_agent_tasks(self, background: bool = True) -> list[dict[str, Any]]:
         """Поднять нитки по заданиям очереди. Возвращает разбор по заданиям.
@@ -2399,9 +2424,10 @@ class Bridge:
             except Exception:  # noqa: BLE001 — журнал не главное
                 pass
             return {"id": task_id, "ok": False, "error": why}
-        # ⚠️ Нитка поднята ⇒ статус `running`: круг по нему узнаёт, что вкладка
-        # открыта и ход пошёл. До этого момента задание «claimed» — круг ждёт.
-        agent_tasks.set_status(task_id, agent_tasks.STATUS_RUNNING)
+        # ⚠️ Статус «в работе» ставит **открытие вкладки** (см.
+        # `_raise_tab_thread`): пока вкладка не открыта — задание «принято», и
+        # круг ждёт. Иначе круг счёл бы нитку поднятой там, где программа её
+        # отказалась поднимать (живой случай 01.12 — молчаливый провал).
         try:
             result = self._raise_tab_thread(task)
         except Exception as exc:  # noqa: BLE001 — сбой хода — в статус
@@ -2417,36 +2443,67 @@ class Bridge:
         return {"id": task_id, "ok": ok, "key": result.get("key"),
                 "area": area, "slug": slug}
 
+    def _own_agent_for_area(self, area: str) -> dict[str, Any]:
+        """Свой агент программы для области: слаг и ключ его переписки.
+
+        ⚠️ Промт КАРМАНА #472: ключи `agent:fleet-*` — **чужие** (запись
+        агента круга флота). Программа открывает **своего** агента области —
+        по ключу `agent:<слаг>` — а запись круга не переписывает и не считает
+        своей (ADR-0011: один ключ — одна переписка, а два писателя в одном
+        дереве — нельзя).
+
+        Свой агент области — тот, что заведён в реестре программы; если такого
+        нет — область отвечает сама за себя (ключ по её имени).
+        """
+        slug = agents_mod.slug_for_area(area) or str(area or "").strip()
+        key = agent_chats.own_key_of(slug)
+        return {"slug": slug, "key": key}
+
     def _raise_tab_thread(self, task: dict[str, Any]) -> dict[str, Any]:
         """Открыть вкладку агента и отдать ему текст задания."""
-        slug = str(task.get("slug") or "").strip()
+        task_id = str(task.get("id") or "")
+        slug = str(task.get("slug") or "").strip()      # слаг агента круга
         area = str(task.get("area") or slug).strip()
         repo = str(task.get("repo") or "")
         title = str(task.get("title") or slug)
         text = str(task.get("text") or "").strip()
         if not text:
             return {"ok": False, "error": "в задании нет текста"}
-        # ⚠️ Ключ чата — `agent:<слаг>`: это агент, которому принадлежит
-        # переписка. У агента круга слаг свой (`fleet-<область>`) ⇒ его запись
-        # для программы **чужая**: свой реестр её не переписывает (ADR-0011:
-        # один ключ — одна переписка, а два агента в одной области — два
-        # писателя в одном дереве).
-        key = agent_chats.key_of(slug)
-        agent_chats.add_any(slug, title=title, area=area, repo=repo,
-                            mode=agent_chats.MODE_TAB)
+        # ⚠️ Ключ чата — `agent:<слаг>` **своего** агента программы (промт
+        #    КАРМАНА #472). У агента круга слаг свой (`fleet-<область>`) ⇒ его
+        #    запись для программы **чужая**: свой реестр её не переписывает, а
+        #    свои агенты открываются по `agent:<слаг>` (ADR-0011: один ключ —
+        #    одна переписка, а два агента в одной области — два писателя в
+        #    одном дереве).
+        own = self._own_agent_for_area(area)
+        own_slug = str(own.get("slug") or "")
+        key = str(own.get("key") or "")
+        if not own_slug or not key:
+            return {"ok": False,
+                    "error": "у области %s нет своего агента (нечем открыть нитку)"
+                             % (area or slug)}
+        agent_chats.add(own_slug, title=title, area=area, repo=repo,
+                        mode=agent_chats.MODE_TAB)
         chat = self._chat_state(key)
         try:
             self.core.log("Панель «МиниГен»: нитка круга поднята вкладкой — "
-                          "область %s, агент %s" % (area, slug))
+                          "область %s, агент %s" % (area, own_slug))
         except Exception:  # noqa: BLE001 — журнал не главное
             pass
+        # ⚠️ Нитка поднята ⇒ статус `running`: круг по нему узнаёт, что вкладка
+        #    открыта и агент живой. До этого момента задание «claimed» — круг
+        #    ждёт (иначе он счёл бы нитку поднятой там, где её нет).
+        agent_tasks.set_status(task_id, agent_tasks.STATUS_RUNNING,
+                               result={"key": key, "slug": own_slug,
+                                       "area": area, "repo": repo,
+                                       "circle_slug": slug})
         sent = self.cmd_chat_send({"chat": key, "text": text, "area": area})
         if str(sent.get("status") or "") == "unavailable":
             return {"ok": False, "key": key, "error": str(sent.get("error") or
                                                          "модель недоступна"),
                     "chat": sent}
-        return {"ok": True, "key": key, "area": area, "slug": slug,
-                "repo": repo, "title": title, "chat": sent}
+        return {"ok": True, "key": key, "area": area, "slug": own_slug,
+                "circle_slug": slug, "repo": repo, "title": title, "chat": sent}
 
     def start_agent_task_poll(self, every: float = AGENT_TASK_POLL_S) -> None:
         """Следить за очередью заданий — внешний вход круга флота (#471).

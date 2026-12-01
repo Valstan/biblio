@@ -779,9 +779,23 @@ def start_session(lane: dict, prompt_text: str, ls: dict = None) -> bool:
             if ls is not None:
                 ls["tab"] = {"task_id": str(res.get("task_id") or ""),
                              "key": str(res.get("key") or ""),
+                             "tab_key": str(res.get("tab_key") or ""),
                              "since": time.time(), "mode": "tab"}
             log("ПОЛОСА %d: нитка поднята вкладкой в «МиниГене» (область %s, "
-                "ключ %s)" % (lane["n"], lane["slug"], res.get("key") or "—"))
+                "вкладка %s)" % (lane["n"], lane["slug"],
+                                 res.get("tab_key") or res.get("key") or "—"))
+            return True
+        if res.get("claimed"):
+            # ⚠️ Программа задание **взяла**, но нитку ещё не подняла (промт
+            #    КАРМАНА #472). Вторую нитку в дереве не поднимаем — это два
+            #    писателя на одно дерево (ADR-0011) ⇒ ждём программу.
+            if ls is not None:
+                ls["tab"] = {"task_id": str(res.get("task_id") or ""),
+                             "key": "", "tab_key": "",
+                             "since": time.time(), "mode": "tab"}
+            log("ПОЛОСА %d: программа взяла задание, но нитку ещё не подняла (%s) — "
+                "жду её (вторую нитку не поднимаю)"
+                % (lane["n"], res.get("error") or "причина неизвестна"))
             return True
         log("ПОЛОСА %d: вкладка в «МиниГене» недоступна (%s) — откатываюсь "
             "на режим без окна" % (lane["n"], res.get("error") or "причина неизвестна"))
@@ -1200,10 +1214,18 @@ def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float) -> str:
     в очереди (`agent-tasks.json`), а не сессия в базе области. Пока ход идёт —
     полоса занята; когда ход закончился — полоса свободна, а выполнение
     промта проверяется как обычно (по PR, `finish_prompt`).
+
+    ⚠️ Промт КАРМАНА #472: нитка вкладкой закончилась (сделана или упала) ⇒
+    **промт проверяется** (`finish_prompt`): работа не выполнена — промт
+    возвращается в очередь (и круг попробует снова), работа выполнена — промт
+    зачтён. Без этой проверки полоса оставалась бы «занятой» навсегда: у
+    вкладки нет сессии в базе области, и обычный разбор полосы её не видел
+    (промт #471 — нитка вкладкой не доводилась до конца).
     """
     task_id = str(tab.get("task_id") or "")
     status = ""
     error = ""
+    read_ok = True
     if task_id:
         try:
             mod = _fleet_launch()
@@ -1213,9 +1235,18 @@ def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float) -> str:
         except Exception as exc:  # noqa: BLE001 — очередь не прочиталась
             status = ""
             error = str(exc)
-    if status in ("", "pending", "claimed", "running"):
-        # Ход ещё идёт (или программа не взяла задание — ждём).
+            read_ok = False
+    if status in ("pending", "claimed", "running"):
+        # Ход ещё идёт (или программа взяла задание, но нитку не подняла — ждём).
         return "busy"
+    if not status and not read_ok:
+        # очередь не прочиталась — молчаливого «нитка не будет» не делаем
+        return "busy"
+    if not status:
+        log("ПОЛОСА %d: задания %s нет в очереди программы — нитки не будет"
+            % (lane["n"], task_id[:12]))
+        status = "failed"
+        error = error or "задание пропало из очереди программы"
     if status == "failed":
         log("ПОЛОСА %d: нитка вкладкой упала (%s) — полоса свободна"
             % (lane["n"], error or "причина неизвестна"))
@@ -1232,6 +1263,10 @@ def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float) -> str:
     ls["tab"] = None
     ls["cur"] = None
     ls["dead_turn"] = ""
+    # ⚠️ Проверка выполнения промта: работа сделана — зачтём, не сделана —
+    #    промт вернётся в очередь (и круг попробует снова, уже с честным
+    #    откатом на режим без окна, если программа недоступна).
+    finish_prompt(lane, ls, int(ls.get("pending") or 0), now)
     return "free"
 
 

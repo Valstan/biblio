@@ -344,6 +344,27 @@ def work_repo_path(repo_slug: str) -> Path:
     return workspace_home() / name
 
 
+def slug_for_area(area: str) -> str:
+    """Слаг **своего** агента программы, который отвечает за область.
+
+    ⚠️ Промт КАРМАНА #472: программа открывает **своего** агента области —
+    по ключу `agent:<слаг>`. Ключи `agent:fleet-*` — **чужие** (агент круга
+    флота): программа их не переписывает и не считает своими (ADR-0011).
+
+    Пусто — своего агента за областью на этой машине нет (тогда программа
+    откроет область по её собственному имени).
+    """
+    want = str(area or "").strip()
+    if not want:
+        return ""
+    for item in list_agents():
+        if area_slug(item) == want:
+            slug = str(item.get("slug") or "").strip()
+            if slug:
+                return slug
+    return ""
+
+
 def init_work_repo(path: Path, repo_slug: str) -> dict[str, Any]:
     """Создать локальный репозиторий агента и привязать его к GitHub.
 

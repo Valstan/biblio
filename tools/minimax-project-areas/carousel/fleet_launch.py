@@ -370,6 +370,36 @@ def status_of(task_id: str) -> str:
     return str(item.get("status") or "").strip().lower()
 
 
+def fail_task(task_id: str, error: str) -> bool:
+    """Пометить задание **ошибкой** (круг отказался от нитки).
+
+    ⚠️ Промт КАРМАНА #472: задание, которое круг бросил, не должно потом
+    поднять программа: «принято» — значит круг ждёт, а «ошибка с причиной» —
+    значит нитка не поднята и поднимать её не надо (иначе программа поднимет
+    лишнюю нитку в дереве, где уже работает круг ⇒ два писателя, ADR-0011).
+    """
+    if not task_id:
+        return False
+    if not _lock_acquire():
+        return False
+    try:
+        items = load_tasks()
+        changed = False
+        for item in items:
+            if str(item.get("id") or "") != str(task_id or ""):
+                continue
+            item["status"] = STATUS_FAILED
+            item["error"] = str(error or "")
+            item["updated_at"] = int(time.time())
+            changed = True
+            break
+        if not changed:
+            return False
+        return save_tasks(items[-40:])
+    finally:
+        _lock_release()
+
+
 # ──────────────────────────────────────────────────────── подъём нитки
 
 def raise_tab(area: str, repo: str, title: str, text: str,
@@ -380,6 +410,18 @@ def raise_tab(area: str, repo: str, title: str, text: str,
     и открыла вкладку), а не когда ход закончился: ход идёт в программе и
     длится десятки секунд (совет специалистов + модель), а круг должен взять
     следующий проект, не ожидая конца хода.
+
+    ⚠️ **Честный откат** (промт КАРМАНА #472). Ответ тут — **три** случая, а
+    не два:
+
+    - `ok=True` — нитка поднята, программа работает;
+    - `ok=False, claimed=False` — программа **не взяла** задание (её нет или
+      она не читает очередь): кругу можно откатываться на режим без окна;
+    - `ok=False, claimed=True` — программа задание **взяла**, но нитку ещё не
+      подняла: второй писатель в дереве не поднимаем (ADR-0011) ⇒ ждём её.
+
+    ⚠️ Отказ круг **записывает в очередь** (`fail_task`): поднятая программой
+    лишняя нитка в дереве круга — это два писателя на одно дерево.
     """
     slug = agent_slug(area)
     if not slug:
@@ -396,10 +438,12 @@ def raise_tab(area: str, repo: str, title: str, text: str,
         status = status_of(task_id)
         if status == STATUS_RUNNING:
             return {"ok": True, "task_id": task_id, "key": chat_key(area),
-                    "slug": slug, "area": area, "mode": MODE_TAB}
+                    "tab_key": _tab_key_of(task_id), "slug": slug, "area": area,
+                    "mode": MODE_TAB}
         if status == STATUS_DONE:
             return {"ok": True, "task_id": task_id, "key": chat_key(area),
-                    "slug": slug, "area": area, "mode": MODE_TAB, "done": True}
+                    "tab_key": _tab_key_of(task_id), "slug": slug, "area": area,
+                    "mode": MODE_TAB, "done": True}
         if status == STATUS_FAILED:
             item = task_of(task_id)
             return {"ok": False, "task_id": task_id, "area": area,
@@ -407,5 +451,24 @@ def raise_tab(area: str, repo: str, title: str, text: str,
         time.sleep(CLAIM_POLL_S)
     # ⚠️ Честно: программа не взяла задание — окна нет (или программа занята
     # другим делом и не читает очередь). Нитка не поднята ⇒ откат.
-    return {"ok": False, "task_id": task_id, "area": area,
-            "error": "программа «МиниГен» не взяла задание (окна нет?)"}
+    status = status_of(task_id)
+    claimed = status == STATUS_CLAIMED
+    why = ("программа взяла задание, но нитку не подняла" if claimed else
+           "программа «МиниГен» не взяла задание (окна нет?)")
+    if not claimed:
+        # Задание круг бросил ⇒ помечаем ошибкой: программа не должна поднять
+        # его позже (в дереве уже работает круг ⇒ два писателя, ADR-0011).
+        fail_task(task_id, why)
+    return {"ok": False, "task_id": task_id, "area": area, "claimed": claimed,
+            "error": why}
+
+
+def _tab_key_of(task_id: str) -> str:
+    """Ключ вкладки, которую открыла программа (свой агент области).
+
+    ⚠️ Промт КАРМАНА #472: программа открывает **своего** агента области —
+    по ключу `agent:<слаг>`; ключ `agent:fleet-<область>` — чужой (круг).
+    """
+    item = task_of(task_id)
+    result = item.get("result") if isinstance(item.get("result"), dict) else {}
+    return str(result.get("key") or "")
