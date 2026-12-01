@@ -338,6 +338,7 @@ class Bridge:
         # замер стоит секунды, а тик бывает чаще.
         self._tick_stop = threading.Event()
         self._tick_thread: threading.Thread | None = None
+        self._tick_lock: Any = None
         self._tick_load_cache: dict[str, Any] = {"at": 0.0, "load": {}}
         self._tick_free_cache: dict[str, Any] = {"at": 0.0, "free": 0}
         self.handlers = self._build_handlers()
@@ -3079,9 +3080,26 @@ class Bridge:
         ⚠️ Служба **выключена по умолчанию** (настройка `tickEnabled`): решение
         владельца D-274 — сначала заработать, потом включить. Пока выключено,
         поток спит и ничего не трогает.
+
+        ⚠️ Будильник на машине — **один**. Программа поднимает мост в двух
+        экземплярах: окно (stdio) и фоновый режим (`--daemon`, автозапуск при
+        входе в Windows). Без блокировки оба вели бы свой будильник ⇒ двойные
+        посылки в одну нитку и два будильника одновременно (заказ владельца
+        01.12: «давай уже с нового тиктака запустимся» — вместо двух будильников
+        один). Кто взял блокировку — тот и будит; второй молчит, а в статусе
+        видно, кто будильник.
         """
         if self._tick_thread is not None:
             return
+        lock = tick_mod.alarm_lock()
+        if not lock.acquire():
+            try:
+                self.core.log("ТИК-ТАК: будильник ведёт другой экземпляр программы — "
+                              "этот молчит")
+            except Exception:  # noqa: BLE001 — журнал программы не главное
+                pass
+            return
+        self._tick_lock = lock
         self._tick_thread = threading.Thread(target=self._tick_loop,
                                              args=(self._tick_stop,), daemon=True)
         self._tick_thread.start()
@@ -3433,6 +3451,7 @@ class Bridge:
                 "enabled": bool(settings.get(tick_mod.SETTING_ENABLED)),
                 "adaptive": bool(settings.get(tick_mod.SETTING_ADAPTIVE, True)),
                 "service": service, "plan": plan,
+                "alarm": tick_mod.alarm_owner(),
                 "journal": journal, "experience": experience}
 
     def cmd_tick_experience(self, args: dict[str, Any]) -> dict[str, Any]:
