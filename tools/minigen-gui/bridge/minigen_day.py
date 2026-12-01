@@ -470,6 +470,19 @@ def service_of_area(lines: list[dict[str, Any]], events: list[dict[str, Any]],
                          % (text[:120], _stamp_text(_int(line.get("ts")))))
             break
     if not watcher_hit:
+        # Второй источник сторожа — «ящик отчётов»: там вид вид сессии с
+        # областью (`kind: session`, поле `area`).
+        for event in events:
+            if event.get("kind") != "session":
+                continue
+            if str(event.get("area") or "") != slug:
+                continue
+            watcher_hit = True
+            notes.append("сторож: видел сессию области — %s (ящик отчётов, %s)"
+                         % (str(event.get("text") or "")[:120],
+                            _stamp_text(_int(event.get("ts")))))
+            break
+    if not watcher_hit:
         verdict = _watcher_verdict(watcher, slug)
         if verdict:
             watcher_hit = True

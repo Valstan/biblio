@@ -258,6 +258,36 @@ def test_area_without_runtime_db_says_so():
     assert "не запускалась" in agent["reason"]
 
 
+def test_watcher_signal_from_report_inbox():
+    """⚠️ Сторож видел сессию области — по «ящику отчётов» (второй источник).
+
+    В журнале записи сторожа может не быть (журнал обнулён на рестарте
+    демона), а в «ящике отчётов» отчёт о сессии есть.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        area = _make_area(root, "trener", "Интер (тренер)", [
+            {"session_id": "mvs_1",
+             "title": "ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — промт КАРМАНА #424, "
+                      "полоса 1 «trener». План.",
+             "created_at_ms": BASE - HOUR, "updated_at_ms": BASE - HOUR},
+        ])
+        reports = root / "reports.jsonl"
+        _write(reports, [json.dumps({
+            "ts": BASE - HOUR, "level": "info", "kind": "session",
+            "area": "trener", "source": "agent",
+            "text": "trener: mvs_1 — команда закрытия уже уходила"})])
+        core = FakeCore(areas=[area], reports=reports)
+        snap = day.snapshot(core, hours=24, now_ms=BASE,
+                            sections={"trener": "trener"})
+
+    agent = snap["agents"][0]
+    assert agent["served"]["watcher"] is True
+    notes = agent["served"]["notes"]
+    assert any("ящик отчётов" in note for note in notes), \
+        "в заметках видно, откуда подтверждение"
+
+
 def test_missing_sources_say_no_data():
     """⚠️ Источник молчит — «нет данных» с причиной, а не пустота."""
     with tempfile.TemporaryDirectory() as tmp:
