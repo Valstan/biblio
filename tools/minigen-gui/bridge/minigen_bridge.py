@@ -74,6 +74,7 @@ import minigen_fleet_prompts as fleet_prompts_mod  # noqa: E402 — живые �
 import minigen_review as review_mod     # noqa: E402 — очередь готовых PR круга (30.11)
 import minigen_questions as questions_mod  # noqa: E402 — вопросы владельца (30.11)
 import minigen_machine as machine_mod   # noqa: E402 — нагрузка машины и стек Сарафана (30.11)
+import minigen_day as day_mod            # noqa: E402 — «Сутки»: кто работал и обслуживался (#432)
 from minigen_agent import Agent, ModelUnavailable  # noqa: E402
 import minigen_agent as agent_mod  # noqa: E402 — системный промпт по умолчанию
 
@@ -98,6 +99,17 @@ PROMPT_NOTE_EVERY = 6 * 3600
 #: (промт КАРМАНА #392: слитый PR ещё висел «сливается»). Двадцать секунд —
 #: компромисс между свежестью и нагрузкой на сеть.
 REVIEW_CACHE_TTL = 20
+
+#: Сколько живёт снимок сводки «суток» в памяти моста (секунды).
+#:
+#: ⚠️ Сбор читает журнал демонов, базы рантайма областей и — по сети —
+#: канал промтов КАРМАНА. Полминуты — компромисс между свежестью и
+#: нагрузкой на сеть (как у очереди PR).
+DAY_CACHE_TTL = 30
+
+#: Сколько живут прочитанные промты разделов (секунды). Они не зависят от
+#: окна, поэтому переиспользуются при его смене.
+DAY_PROMPTS_TTL = 60
 
 # ──────────────────────────────────── водитель сессий проекта (промт #174, #177)
 #: Значения переключателя «водитель проекта» — **как в ядре**
@@ -286,6 +298,17 @@ class Bridge:
         # Обновление снимка идёт **в фоне** (мост не должен висеть на сети).
         self._review_cache: dict[str, Any] = {"at": 0.0, "data": {}}
         self._review_refreshing = False
+        # ⚠️ Сводка «суток» (промт КАРМАНА #432) — **снимок в памяти**: сбор
+        # читает журнал демонов и базы рантайма областей, а канал промтов
+        # КАРМАНА — это сеть. Окно получает последний снимок сразу, а сбор
+        # идёт в фоне: мост обслуживает окно построчно и зависать не должен.
+        self._day_cache: dict[str, Any] = {"at": 0.0, "hours": 0, "data": {}}
+        self._day_refreshing = False
+        self._day_hours = day_mod.WINDOW_HOURS_DEFAULT
+        # ⚠️ Живые промты разделов — **отдельно** от снимка: они не зависят
+        # от окна, поэтому при смене окна переиспользуются (переключение
+        # остаётся мгновенным, и названия заданий не пропадают).
+        self._day_prompts_cache: dict[str, Any] = {"at": 0.0, "prompts": {}}
         self._daemon_stop = threading.Event()
         self._daemon_thread: threading.Thread | None = None
         self._prompt_stop = threading.Event()
@@ -622,6 +645,9 @@ class Bridge:
             # агенты (заказ владельца 30.11: «в МиниГене бардак… где искать
             # правду непонятно… кто чем грузит комп»)
             "machine.status": self.cmd_machine_status,
+            # «Сутки»: кто работал и обслуживался за прошедшие сутки, а кто
+            # молчал (промт КАРМАНА #432) — только чтение
+            "day.summary": self.cmd_day_summary,
         }
 
     # Команды, чей вызов **не** отчитывается в «ящик отчётов»: иначе
@@ -645,7 +671,7 @@ class Bridge:
     NO_REPORT_CMDS = ("chat.", "reports.", "update.status",
                      "agents.list", "karman.status", "prompts.list",
                      "fleet.status", "review.queue", "machine.status",
-                     "questions.list", "questions.answer")
+                     "questions.list", "questions.answer", "day.summary")
 
     def dispatch(self, cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         handler = self.handlers.get(cmd)
@@ -2587,6 +2613,182 @@ class Bridge:
             last = max(verdicts,
                        key=lambda v: int(v.get("updated_at_ms") or 0))
             out[area] = str(last.get("verdict") or "")
+        return out
+
+    # ─────────────────────────────────────────────────────────── сутки
+    def cmd_day_summary(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Сводка «за прошедшие сутки»: кто работал, а кто молчал.
+
+        Заказ владельца (промт КАРМАНА #432): «какие агенты запускались и
+        обслуживались за прошедшие сутки, с какого по какое время они
+        работали, что примерно делали, а какие агенты не работали и какие
+        проекты не обслуживались».
+
+        ⚠️ **Только чтение**: ни один демон отсюда не перезапускается и не
+        лечится — вкладка читает их состояние и журналы.
+
+        ⚠️ Мост обслуживает окно **построчно**: сбор (а канал промтов
+        КАРМАНА — это сеть) заморозил бы всё окно. Поэтому окно получает
+        последний снимок сразу, а обновление идёт в фоне — как у очереди PR.
+        """
+        try:
+            span = int(args.get("hours") or 0)
+        except (TypeError, ValueError):
+            span = day_mod.WINDOW_HOURS_DEFAULT
+        if span not in day_mod.WINDOW_HOURS_CHOICES:
+            span = day_mod.WINDOW_HOURS_DEFAULT
+        force = bool(args.get("force"))
+        now = time.time()
+        cached = self._day_cache or {}
+        data = cached.get("data") or {}
+        at = float(cached.get("at") or 0.0)
+        if day_mod.rebuild_now(cached, span):
+            # Первая сборка **или смена окна**: местная часть (быстро, без
+            # сети) считается сейчас — иначе вкладка показывала бы чужое
+            # окно, а смена окна выглядела бы как «не сработала». Канал
+            # КАРМАНА — в фоне.
+            try:
+                data = self._day_snapshot(span, with_prompts=False)
+            except Exception as exc:  # noqa: BLE001 — сбор не роняет мост
+                data = {"error": "сводку не собрали: %s" % exc}
+            at = now
+            self._day_cache = {"at": at, "hours": span, "data": data}
+            self._start_day_refresh(span)
+        elif (force or (now - at) >= DAY_CACHE_TTL) and not self._day_refreshing:
+            self._start_day_refresh(span)
+        out = dict(data)
+        out["hours"] = span
+        out["ageSeconds"] = int(now - at) if at else 0
+        out["refreshing"] = bool(self._day_refreshing)
+        return out
+
+    def _start_day_refresh(self, hours: int) -> None:
+        """Запустить фоновый сбор сводки (мост не должен висеть на сети)."""
+        if self._day_refreshing:
+            return
+        self._day_refreshing = True
+        threading.Thread(target=self._refresh_day, args=(hours,),
+                         daemon=True).start()
+
+    def _refresh_day(self, hours: int) -> None:
+        """Фоновый сбор сводки «суток» (с каналом КАРМАНА)."""
+        try:
+            data = self._day_snapshot(hours, with_prompts=True)
+        except Exception as exc:  # noqa: BLE001 — сбор не роняет мост
+            try:
+                self.core.log("СУТКИ: сводку не собрали: %s" % exc)
+            except Exception:  # noqa: BLE001
+                pass
+            data = None
+        finally:
+            self._day_refreshing = False
+        if data:
+            self._day_cache = {"at": time.time(), "data": data}
+
+    def _day_snapshot(self, hours: int, with_prompts: bool = False
+                      ) -> dict[str, Any]:
+        """Собрать сводку «суток» из существующих механизмов.
+
+        ⚠️ Разделы областей — **канонические имена разделов КАРМАНА**
+        (`MiniGen`, а не слаг `minigen`): по слагу сервис отвечает «пусто»,
+        а это молчание вместо правды (живой случай 26.11).
+        """
+        settings = state.read_settings()
+        try:
+            store = prompts_mod.store_for(settings)
+        except Exception:  # noqa: BLE001 — канал недоступен
+            store = None
+        try:
+            areas = list(self.core.areas() or [])
+        except Exception:  # noqa: BLE001 — области не прочитались
+            areas = []
+        sections: dict[str, str] = {}
+        for area in areas:
+            slug = str(area.get("slug") or "")
+            name = self._day_section(area, store)
+            if slug and name:
+                sections[slug] = name
+        registry = fleet_mod.read_json(fleet_mod.registry_path(), None,
+                                       "Реестр круга")
+        prompts: dict[str, Any] = {}
+        if with_prompts:
+            prompts = self._day_prompts(store, sections, registry)
+            self._day_prompts_cache = {"at": time.time(), "prompts": prompts}
+        else:
+            # ⚠️ Живые промты разделов **не зависят от окна** ⇒ при смене окна
+            # они переиспользуются, а не читаются заново: переключение окна
+            # остаётся мгновенным, и названия заданий не пропадают.
+            cached = self._day_prompts_cache or {}
+            if time.time() - float(cached.get("at") or 0) < DAY_PROMPTS_TTL:
+                prompts = cached.get("prompts") or {}
+        return day_mod.snapshot(self.core, hours=hours, prompts=prompts,
+                                registry=registry, sections=sections)
+
+    def _day_section(self, area: dict[str, Any], store: Any) -> str:
+        """Раздел КАРМАНА для области — **каноническим именем**.
+
+        ⚠️ Имя раздела в библиотеке каноническое (`MatricaRMZ`), а у области —
+        слаг (`matricarmz2`). По слагу сервис отвечает «раздела нет» — а это
+        молчание вместо правды (живой случай 26.11: по «minigen» приходило 0
+        записей, по «MiniGen» — 11).
+
+        ⚠️ У области бывает несколько кандидатов (слаг и поле `karman`):
+        берём **первый, который есть в библиотеке**.
+        """
+        try:
+            candidates = prompts_mod.area_sections(area, store)
+        except Exception:  # noqa: BLE001 — канал недоступен
+            candidates = []
+        for name in candidates:
+            clean = str(name or "").strip()
+            if not clean:
+                continue
+            if store is None:
+                return clean
+            try:
+                canonical = str(store.canonical_section(clean) or "")
+            except Exception:  # noqa: BLE001 — список разделов недоступен
+                canonical = ""
+            if canonical:
+                return canonical
+        return ""
+
+    def _day_prompts(self, store: Any, sections: dict[str, str],
+                     registry: dict[str, Any]) -> dict[str, Any]:
+        """Живые промты разделов — из канала КАРМАНА.
+
+        ⚠️ Канал может не ответить (нет токена, нет сети, раздел неизвестен)
+        — тогда у раздела пустой список и **человеческое пояснение**: молчать
+        тут нельзя, иначе «не обслуживался» выглядел бы как правда.
+        """
+        names: list[str] = []
+        for project in (registry.get("projects") or []):
+            if isinstance(project, dict):
+                name = str(project.get("section") or "").strip()
+                if name and name not in names:
+                    names.append(name)
+        for name in sections.values():
+            if name and name not in names:
+                names.append(name)
+        out: dict[str, Any] = {}
+        for name in names:
+            try:
+                items = store.list_prompts(name)
+            except Exception as exc:  # noqa: BLE001 — канал не ответил
+                out[name] = {"prompts": [], "error": str(exc)}
+                continue
+            prompts: list[dict[str, Any]] = []
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    pid = int(item.get("id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if pid:
+                    prompts.append({"id": pid,
+                                    "title": str(item.get("title") or "")})
+            out[name] = {"prompts": prompts, "error": ""}
         return out
 
     def _review_ready(self) -> int | None:
