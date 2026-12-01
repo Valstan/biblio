@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react'
 import type { TickSettings, TickStatus, TickTarget } from '@shared/types'
 import { api } from '../api'
 import {
-  actionTone,
   enabledCount,
   experienceRows,
   journalRows,
