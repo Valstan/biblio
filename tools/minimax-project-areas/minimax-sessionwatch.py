@@ -1644,19 +1644,34 @@ def apply_decision(area: dict, sess: dict, verdict: dict, decision: dict,
         # Перенос нитки: паспорт → завершение → архив → новая сессия.
         thread.save_passport(passport)
         report["steps"].append({"passport": "сохранён"})
+        closed = False
         if already_done:
             report["steps"].append({"close_command": "не нужна: работа уже завершена"})
+            closed = wait_closed(area, sess["session_id"])
+            report["steps"].append({"closed": closed})
         else:
             res = send_to_session(area, sess, CLOSE_COMMAND, background=True,
                                   tag="закрытие:%s" % situation_token(verdict),
                                   why="команда закрытия перед переносом нитки",
                                   is_close=True)
             report["steps"].append({"close_command": res})
-            if not res.get("ok"):
+            # ⚠️ Живой случай 01.12.2026 (ночная смена): сессия Управляющего
+            # сжата 19 раз, её ход завершился — и стража «сессия уже закрыта»
+            # не отправила команду закрытия. Прежний код на этом ответе
+            # **ронял весь перенос**: ни архива, ни новой сессии ⇒ «пора
+            # перезапустить» не исполнялось никогда, а будильник ТИК-ТАК её
+            # не будит (в его списке вердиктов только «управляющий»).
+            # Сессия уже закрыта — это ровно то состояние, к которому перенос
+            # ведёт ⇒ продолжаем: архив → новая сессия с паспортом.
+            if res.get("closed"):
+                report["steps"].append({"closed": "уже закрыта"})
+                closed = True
+            elif not res.get("ok"):
                 report["why"] = "команду закрытия не приняли: %s" % res.get("why")
                 return report
-        closed = wait_closed(area, sess["session_id"])
-        report["steps"].append({"closed": closed})
+            else:
+                closed = wait_closed(area, sess["session_id"])
+                report["steps"].append({"closed": closed})
         if not closed:
             report["why"] = "сессия не закрылась за отведённое время"
             return report
