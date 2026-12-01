@@ -23,6 +23,17 @@
 ⚠️ **Где источник молчит — говорится словами.** Нет данных ⇒ «нет данных» с
 причиной («область не запускалась», «журнал обнулён на рестарте демона»,
 «токена раздела нет»), а не пустота и не выдумка.
+
+⚠️ **Молчание сторожа тоже называется** (промт КАРМАНА #444). В флотных
+областях сторож сессий **не действует по правилу** — нитками круга ведёт
+Управляющий флотом (запрет второй водителя, D-249) ⇒ такая область **не
+обслуживается сторожем, и это штатно**, а не «сторож проглядел область».
+Признак флотной области берётся **у ядра** (`core.fleet_circle_areas()`) —
+свой список заводить нельзя, иначе вкладка и сторож разойдутся.
+
+⚠️ **«Не следили» ≠ «не обслужили».** Разделы, за которыми **никто не следит**
+(ни смены, ни круга флота), вынесены в **отдельный** список: там лежат
+невзятые задания, которые ждут владельца, — это не брак обслуживания.
 """
 
 from __future__ import annotations
@@ -77,6 +88,18 @@ _HEAL_WATCH_TAG = "МиниГен-автолечение"
 _NET_TAG = "СЕТЬ"
 #: Тег журнала, под которым работает сторож сессий.
 _WATCH_TAG = "СЕССИИ"
+
+#: Решение владельца о запрете второго водителя (D-249): нитками флотного круга
+#: ведит Управляющий флотом, сторож сессий в флотных областях **не действует**.
+#:
+#: ⚠️ Это **не** наш текст про наш промт: ссылка на решение владельца, а не на
+#: номер промта КАРМАНА — правило остаётся в силе и после того, как промт
+#: закроют.
+FLEET_WATCHER_REASON = (
+    "сторож: в флотной области не действует — нитками круга ведёт Управляющий "
+    "флотом (запрет второй водителя, D-249): область не просматривается "
+    "сторожем по правилу, а не по ошибке"
+)
 
 
 # ─────────────────────────────────────────────────── мелкие помощники
@@ -410,10 +433,143 @@ def _watched_slugs(lines: list[dict[str, Any]]) -> set[str]:
     return out
 
 
+def fleet_areas(core: Any, registry: dict[str, Any] | None = None
+               ) -> tuple[set[str], str]:
+    """Флотные области — **по правилу ядра** (`core.fleet_circle_areas`).
+
+    Возвращает `(слаг без префикса «p-», причина)`.
+
+    ⚠️ **Свой список флотных областей заводить нельзя** (G795: вкладка и
+    сторож разойдутся — а это ровно тот класс расхождения, который стоил нам
+    ночи). Признак берётся у ядра — тем же способом, каким его берёт сторож
+    сессий.
+
+    ⚠️ Ядро на машине может быть **старше** этого правила ⇒ тогда флотные
+    области берутся из **канона круга** (`fleet.json`, §16.4) — тот же
+    единственный источник состава круга, а не своя таблица. Причина говорится
+    словами: вкладка не врёт молча.
+    """
+    fn = getattr(core, "fleet_circle_areas", None)
+    if callable(fn):
+        try:
+            raw = {str(item) for item in (fn() or set())}
+        except Exception:  # noqa: BLE001 — правило не прочиталось
+            raw = set()
+        out = {item[2:] if item.startswith("p-") else item for item in raw}
+        if out:
+            return out, ""
+        # Ядро ответило пустым множеством: либо круг пуст, либо реестр не
+        # прочитан. Различаем по канону: если в нём есть проекты — круг не
+        # пуст, а ядро не справилось.
+        if registry and registry.get("projects"):
+            return _fleet_areas_of_registry(registry), (
+                "ядро без правила флота (обновите демоны) — состав круга взят "
+                "из реестра (fleet.json)"
+            )
+        return out, ""
+    out = _fleet_areas_of_registry(registry or {})
+    if out:
+        return out, ("ядро без правила флота (обновите демоны) — состав круга "
+                     "взят из реестра (fleet.json)")
+    return out, "состав круга не прочитан — флотные области не определены"
+
+
+def _fleet_areas_of_registry(registry: dict[str, Any]) -> set[str]:
+    """Флотные области из канона круга (`fleet.json`, §16.4)."""
+    out: set[str] = set()
+    for project in (registry or {}).get("projects") or []:
+        if not isinstance(project, dict):
+            continue
+        slug = str(project.get("area") or "").strip()
+        if slug:
+            out.add(slug)
+    return out
+
+
+def shift_sections(core: Any, sections: dict[str, str]) -> set[str]:
+    """Разделы, за которыми стоит **смена** (её карусели).
+
+    Источник — **собственное состояние каруселей смены**
+    (`*-carousel-state.json` рядом с журналом демонов): в нём полосы (области),
+    а раздел полосы известен из карты «область → раздел».
+
+    ⚠️ Это не «список смены», заведённый здесь: читаются состояния тех
+    каруселей, что реально работают на машине. Полосы круга флота лежат там
+    же (`fleet-carousel-<раздел>-state.json`) — они и есть круг.
+    """
+    out: set[str] = set()
+    raw_local = str(getattr(core, "LOCAL", "") or "").strip()
+    if not raw_local:
+        return out
+    local = Path(raw_local)
+    if not local.is_dir():
+        return out
+    for path in sorted(local.glob("*-carousel-state.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for slug in (data.get("lanes") or {}):
+            name = str((sections or {}).get(str(slug)) or "").strip()
+            if name:
+                out.add(name)
+    return out
+
+
+def watched_sections(core: Any, registry: dict[str, Any] | None,
+                     sections: dict[str, str],
+                     fleet: dict[str, Any] | None = None
+                     ) -> tuple[set[str], bool]:
+    """Разделы, за которыми **есть надзор**: круг флота **или** смена.
+
+    Возвращает `(разделы под надзором, картина надзора известна)`.
+
+    ⚠️ Порядок истины — тот же, что у круга: состав — из канона
+    (`fleet.json`, §16.4), смена — из состояний её каруселей.
+
+    ⚠️ Источников три, а не один — иначе надзор терялся бы там, где какая-то
+    из частей механизма не прочиталась, и раздел уезжал бы в «не под
+    надзором» **не по правде**:
+    - канон круга (`fleet.json`) — состав проектов круга;
+    - состояние круга (`fleet-state.json`) — разделы, которым круг публиковал
+      задания и которых держит воркер;
+    - состояния каруселей смены — полосы смены.
+
+    ⚠️ **Второе значение — честность**: если надзор **не удалось разглядеть**
+    (ни канона круга, ни состояния круга, ни полос смены — всё пусто или не
+    прочиталось), утверждать «за разделом никто не следит» нельзя: это было бы
+    враньём в другую сторону. Тогда список не разделяется, а причина говорится
+    словами.
+    """
+    out: set[str] = set()
+    known = False
+    for project in (registry or {}).get("projects") or []:
+        if not isinstance(project, dict):
+            continue
+        name = str(project.get("section") or "").strip()
+        if name:
+            out.add(name)
+            known = True
+    for key in ("maintenance", "workers"):
+        for name in ((fleet or {}).get(key) or {}):
+            clean = str(name).strip()
+            if clean:
+                out.add(clean)
+                known = True
+    shift = shift_sections(core, sections)
+    if shift:
+        known = True
+    out |= shift
+    return out, known
+
+
 def service_of_area(lines: list[dict[str, Any]], events: list[dict[str, Any]],
                     area: dict[str, Any], watched_slugs: set[str],
                     watcher: dict[str, Any], worked: bool,
-                    net_events: int) -> dict[str, Any]:
+                    net_events: int, is_fleet: bool = False,
+                    fleet_why: str = "") -> dict[str, Any]:
     """Обслуживание области за окно: вход, сеть, сторож — и чем подтверждено.
 
     ⚠️ **Значение «обслуживался» — по факту из журнала и состояния**, а не по
@@ -426,6 +582,12 @@ def service_of_area(lines: list[dict[str, Any]], events: list[dict[str, Any]],
     - **сторож** — сторож сессий видел сессию области (строка «СЕССИИ:» с
       названием области, отчёт о сессии в «ящике отчётов» или вердикт
       сторожа по её сессии).
+
+    ⚠️ **Молчание сторожа тоже называется** (промт КАРМАНА #444). В
+    флотной области сторож сессий **не действует по правилу** — нитками
+    круга ведёт Управляющий флотом (запрет второй водителя, D-249) ⇒
+    молчание там **штатное**, а не «сторож проглядел область». Поэтому у
+    такой области в строке про сторожа стоит причина, а не пустота.
     """
     slug = str((area or {}).get("slug") or "")
     title = str((area or {}).get("title") or "")
@@ -489,11 +651,30 @@ def service_of_area(lines: list[dict[str, Any]], events: list[dict[str, Any]],
             watcher_hit = True
             notes.append("сторож: последний вердикт по области — «%s» "
                          "(состояние сторожа)" % verdict)
+    if is_fleet:
+        # ⚠️ Молчание сторожа **названо**: в флотной области сторож сессий
+        # не действует по правилу (D-249) — нитками круга ведёт Управляющий
+        # флотом. Без этой строки владелец читал молчание как «сторож
+        # забыл» (промт КАРМАНА #444).
+        #
+        # ⚠️ Строка ставится **всегда**, а не только при молчании: у флотной
+        # области сторож действует по правилу «не действует» — и когда он
+        # нашёл сессию, и когда не нашёл. Иначе одна и та же область
+        # выглядела бы то «обслуживался», то «по правилу» — по случайности
+        # того, нашлась ли сессия.
+        notes.append(FLEET_WATCHER_REASON)
+    # ⚠️ У прочих областей строка про сторожа остаётся **прежней**: доказательство
+    # (журнал / ящик отчётов / вердикт сторожа) — то же, что и раньше. Молчание
+    # тут не «по правилу», значит, и называть его нечем: пустота честнее
+    # выдумки (проверка «прежние доказательства остались»).
 
     return {
         "login": login,
         "network": network,
         "watcher": watcher_hit,
+        # ⚠️ Флаг «сторож не действует по правилу» — окну не надо гадать по
+        # словам заметки: правило одно, и оно **из ядра**.
+        "watcherRule": bool(is_fleet),
         "notes": notes,
     }
 
@@ -581,7 +762,8 @@ def build_agent(core: Any, area: dict[str, Any], sessions: list[dict[str, Any]],
                 events: list[dict[str, Any]], watched_slugs: set[str],
                 watcher: dict[str, Any], section: str,
                 title_by_prompt: dict[int, str], net_events: int,
-                why: str) -> dict[str, Any]:
+                why: str, is_fleet: bool = False,
+                fleet_why: str = "") -> dict[str, Any]:
     """Строка агента (области) в сводке за окно."""
     slug = str(area.get("slug") or "")
     tasks: list[dict[str, Any]] = []
@@ -613,7 +795,8 @@ def build_agent(core: Any, area: dict[str, Any], sessions: list[dict[str, Any]],
         "live": any(str(s.get("session_id") or "") in live for s in sessions),
         "tasks": tasks,
         "served": service_of_area(lines, events, area, watched_slugs, watcher,
-                                  worked, net_events),
+                                  worked, net_events, is_fleet=is_fleet,
+                                  fleet_why=fleet_why),
         "source": "база рантайма области",
         "reason": reason,
     }
@@ -621,8 +804,13 @@ def build_agent(core: Any, area: dict[str, Any], sessions: list[dict[str, Any]],
 
 def _unserved_rows(agents: list[dict[str, Any]], prompts: dict[str, Any],
                    fleet: dict[str, Any], sections: list[str],
-                   from_ms: int, to_ms: int) -> list[dict[str, Any]]:
-    """«Не обслуживались»: **одна строка на проект** (раздел КАРМАНА).
+                   from_ms: int, to_ms: int,
+                   watched: set[str] | None = None,
+                   watch_known: bool = True
+                   ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """«Не обслуживались» и «не под надзором»: **одна строка на проект**.
+
+    Возвращает **два** списка: `(не обслуживались, не под надзором)`.
 
     ⚠️ Причина у каждой строки — словами:
 
@@ -638,13 +826,21 @@ def _unserved_rows(agents: list[dict[str, Any]], prompts: dict[str, Any],
     лежать десятки невзятых промтов, и список из сотни строк владельцу ничего
     не объясняет. Поэтому в строке — проект и **одна** причина; остальные
     невзятые — их число.
+
+    ⚠️ **«Не следили» ≠ «не обслужили»** (промт КАРМАНА #444). Раздел, за
+    которым **никто не следит** (ни смены, ни круга флота), уходит в
+    **отдельный** список: там лежат невзятые задания, которые ждут
+    владельца, — это не брак обслуживания. Ни одна строка не теряется: она
+    либо в «не обслуживались» (есть надзор), либо в «не под надзором».
     """
     out: list[dict[str, Any]] = []
+    unwatched: list[dict[str, Any]] = []
     if not prompts:
         # ⚠️ Канал промтов **не прочитан**: сказать «проект не обслуживался»
         # нельзя — это было бы враньём в другую сторону. Список пуст, а
         # причину сборщик пишет в заметки.
-        return out
+        return out, unwatched
+    watched = watched or set()
     taken: dict[str, set[int]] = {}
     worked: dict[str, bool] = {}
     for agent in agents:
@@ -665,21 +861,15 @@ def _unserved_rows(agents: list[dict[str, Any]], prompts: dict[str, Any],
             # ⚠️ Раздела **нет** в прочитанных промтах (канал не прочитан или
             # раздел появился после чтения) — молчать нельзя: «не
             # обслуживался» выглядел бы как правда.
-            out.append({
-                "section": name,
-                "title": name,
-                "reason": "нет данных: канал промтов не прочитан",
-                "source": "канал промтов КАРМАНА",
-            })
+            _append_row(out, unwatched, name, name, watched,
+                        "нет данных: канал промтов не прочитан",
+                        "канал промтов КАРМАНА", watch_known)
             continue
         error = str(bucket.get("error") or "")
         if error:
-            out.append({
-                "section": name,
-                "title": name,
-                "reason": "нет данных: %s" % error,
-                "source": "канал промтов КАРМАНА",
-            })
+            _append_row(out, unwatched, name, name, watched,
+                        "нет данных: %s" % error,
+                        "канал промтов КАРМАНА", watch_known)
             continue
         untaken: list[dict[str, Any]] = []
         for item in bucket.get("prompts") or []:
@@ -729,13 +919,33 @@ def _unserved_rows(agents: list[dict[str, Any]], prompts: dict[str, Any],
             # Раздел обслужен: задания взяты — в списке «не обслуживались»
             # ему не место.
             continue
-        out.append({
-            "section": name,
-            "title": title,
-            "reason": reason,
-            "source": source,
-        })
-    return out
+        _append_row(out, unwatched, name, title, watched, reason, source,
+                    watch_known)
+    return out, unwatched
+
+
+def _append_row(out: list[dict[str, Any]], unwatched: list[dict[str, Any]],
+                section: str, title: str, watched: set[str],
+                reason: str, source: str, watch_known: bool = True) -> None:
+    """Положить строку в свой список: под надзором — «не обслуживались»,
+    без надзора — «не под надзором» (причина прежняя, надзор назван).
+
+    ⚠️ Если картину надзора **разглядеть не удалось** (`watch_known` — нет),
+    строка остаётся в «не обслуживались» с прежней причиной: утверждать «за
+    разделом никто не следит» без основания — враньё в другую сторону.
+    """
+    row = {
+        "section": section,
+        "title": title,
+        "reason": reason,
+        "source": source,
+    }
+    if not watch_known or section in watched:
+        out.append(row)
+        return
+    row["reason"] = ("не под надзором (ни смены, ни круга флота) — %s" % reason)
+    row["source"] = "%s; надзор: реестр круга и состояния каруселей смены" % source
+    unwatched.append(row)
 
 
 def snapshot(core: Any, hours: int = WINDOW_HOURS_DEFAULT,
@@ -802,6 +1012,11 @@ def snapshot(core: Any, hours: int = WINDOW_HOURS_DEFAULT,
         fleet_why = ""
     _source("fleet", "реестр флотного круга", fleet_why)
 
+    # ── флотные области (признак — у ядра, не свой список) ───────────
+    fleet_slugs, fleet_why = fleet_areas(core, registry)
+    if fleet_why:
+        notes.append("флотные области: %s" % fleet_why)
+
     # ── области ───────────────────────────────────────────────────────
     try:
         areas = list(core.areas() or [])
@@ -833,7 +1048,8 @@ def snapshot(core: Any, hours: int = WINDOW_HOURS_DEFAULT,
         live = live_ids_of_area(core, area)
         agent = build_agent(core, area, sessions, live, lines, events,
                             watched_slugs, watcher, section, title_by_prompt,
-                            net_events, why)
+                            net_events, why, is_fleet=slug in fleet_slugs,
+                            fleet_why=fleet_why)
         agents.append(agent)
         if not agent["worked"]:
             silent.append({
@@ -856,16 +1072,25 @@ def snapshot(core: Any, hours: int = WINDOW_HOURS_DEFAULT,
         if name and name not in wanted:
             wanted.append(name)
 
-    unserved = _unserved_rows(agents, prompts, fleet, wanted, from_ms, to_ms)
+    # ── «не следили» и «не обслужили» — разные списки ───────────────
+    watched, watch_known = watched_sections(core, registry, sections, fleet=fleet)
+    unserved, unwatched = _unserved_rows(agents, prompts, fleet, wanted,
+                                          from_ms, to_ms, watched=watched,
+                                          watch_known=watch_known)
     if not prompts:
         notes.append("канал промтов КАРМАНА не прочитан — список «проекты не "
                      "обслуживались» пуст не потому, что всё обслужено")
+    if not watch_known:
+        notes.append("надзор разделов не определён (реестр круга и состояния "
+                     "каруселей смены не прочитались) — разделы без надзора "
+                     "не отделены, список полный")
 
     return {
         "window": {"fromMs": from_ms, "toMs": to_ms, "hours": hours},
         "agents": agents,
         "silent": silent,
         "unserved": unserved,
+        "unwatched": unwatched,
         "notes": notes,
         "takenAtMs": to_ms,
         "sources": sources,
