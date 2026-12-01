@@ -18,6 +18,7 @@ import GenesTab from './tabs/GenesTab'
 import CuttingsTab from './tabs/CuttingsTab'
 import ThreadsTab from './tabs/ThreadsTab'
 import DayTab from './tabs/DayTab'
+import TickTakTab from './tabs/TickTakTab'
 import ReviewTab from './tabs/ReviewTab'
 import QuestionsTab from './tabs/QuestionsTab'
 import PromptsTab from './tabs/PromptsTab'
@@ -440,6 +441,9 @@ export default function App() {
         {/* ⚠️ «Сутки» (промт КАРМАНА #432): кто работал и обслуживался за
             прошедшие сутки, а кто молчал; какие проекты не обслуживались. */}
         {tab === 'day' && <DayTab />}
+        {/* ⚠️ «ТИК-ТАК» (решение D-274): круглосуточный планировщик работы
+            агентов — цели, промты, состояние службы и журнал тиков. */}
+        {tab === 'tiktak' && <TickTakTab />}
         {/* ⚠️ «На проверку» (заказ владельца 30.11): очередь открытых PR
             круга. Кнопка «Слить» есть, но нажимает её **владелец**. */}
         {tab === 'review' && <ReviewTab />}

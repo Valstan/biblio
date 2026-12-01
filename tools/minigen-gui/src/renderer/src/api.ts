@@ -43,6 +43,9 @@ import type {
   Settings,
   Snapshot,
   Stats,
+  TickRunResult,
+  TickSettings,
+  TickStatus,
   UpdateAvailable,
   UpdateState
 } from '@shared/types'
@@ -278,6 +281,41 @@ export const api = {
    */
   daySummary: (hours = 24, force = false) =>
     call<DaySnapshot>('day.summary', { hours, force }),
+  // ── ТИК-ТАК: круглосуточный планировщик работы агентов (решение D-274) ──
+  /** Настройки планировщика: цели, промты, интервалы, пороги адаптации. */
+  tickGet: () => call<TickSettings>('tick.get'),
+  /**
+   * Поменять планировщика: промт цели, её интервал, вкл/выкл цели, режим
+   * адаптации и пороги.
+   *
+   * ⚠️ Главный переключатель службы — **решение владельца**: он живёт в
+   * отдельной команде `tick.enable`, и отсюда недоступен.
+   */
+  tickSet: (patch: {
+    target?: string
+    message?: string
+    interval?: string
+    targetEnabled?: boolean
+    adaptive?: boolean
+    intervalSec?: number
+    cpuHigh?: number
+    ramLowMb?: number
+    minFreePlaces?: number
+  }) => call<TickSettings>('tick.set', patch),
+  /** Включить или выключить саму службу (решение владельца). */
+  tickEnable: (on: boolean) => call<TickSettings>('tick.enable', { on }),
+  /** Проход планировщика сейчас (кнопка «Проход сейчас»). */
+  tickRun: () => call<TickRunResult>('tick.run', {}),
+  /** Состояние службы: пульс, решение адаптации, журнал тиков, опыт. */
+  tickStatus: () => call<TickStatus>('tick.status'),
+  /** Записать заметку об опыте (что сработало, а что нет). */
+  tickExperienceAdd: (text: string, target = '', outcome = '') =>
+    call<{ ok?: boolean; error?: string }>('tick.experience', {
+      action: 'add',
+      text,
+      target,
+      outcome
+    }),
   // ── «Хранилище промтов» (вкладка «Промты», 25.11) ────────────────────────
   promptsList: (project?: string, view?: PromptsView) =>
     call<PromptsSnapshot>('prompts.list', {

@@ -1747,3 +1747,136 @@ export interface DaySnapshot {
   /** сколько секунд снимку (для подписи «обновлено N с назад») */
   ageSeconds?: number
 }
+
+/**
+ * ТИК-ТАК — круглосуточный планировщик работы агентов (решение D-274).
+ *
+ * ⚠️ Цели и промты — в **настройках программы** (`tickTargets`), а не в
+ * базе: их правка — дело живого планировщика, и она должна быть видна
+ * сразу. Журнал тиков — в базе программы новым видом (`kind`).
+ */
+
+/** Одна цель планировщика: область + интервал + промт. */
+export interface TickTarget {
+  /** имя цели — как её называют в журнале и в инструментах */
+  name: string
+  /** область (слаг), чьи сессии будит цель */
+  area: string
+  /** интервал словами: «10m», «1h», «1d» */
+  interval: string
+  /** интервал в секундах */
+  intervalSec: number
+  /** подпись интервала для окна */
+  intervalLabel: string
+  /** включена ли цель */
+  enabled: boolean
+  /** промт: что агент получает, когда его будит */
+  message: string
+  /** тихие часы («02:00-06:00») — пусто, если их нет */
+  quietHours?: string
+  /** лимит вызовов в час */
+  maxPerHour?: number
+  /** джиттер (секунды) */
+  jitterSec?: number
+}
+
+/** Настройки ТИК-ТАК — ответ моста `tick.get`. */
+export interface TickSettings {
+  ok?: boolean
+  error?: string
+  /** включена ли сама служба */
+  enabled: boolean
+  /** подстраивает ли планировщик частоту под нагрузку */
+  adaptive: boolean
+  /** как часто планировщик делает проход (секунды) */
+  intervalSec: number
+  /** цели */
+  targets: TickTarget[]
+  /** пороги адаптации */
+  thresholds: {
+    /** % CPU, выше — будим реже */
+    cpuHigh: number
+    /** свободная память (МБ), ниже — будим реже */
+    ramLowMb: number
+    /** свободные места флота, ниже — будим реже */
+    minFreePlaces: number
+  }
+}
+
+/** Пульс службы: жив планировщик или молчит. */
+export interface TickService {
+  /** «жив» / «молчит» / «не работал» */
+  state: string
+  alive: boolean
+  /** когда был пульс (словами) */
+  at: string
+  /** сколько секунд назад был пульс */
+  ageSeconds: number
+  pid: number
+  /** цели, которые были в пульсе */
+  targets: string[]
+}
+
+/** План адаптации: чем служба подстроилась под нагрузку. */
+export interface TickPlan {
+  /** «обычный» / «осторожный» */
+  mode: string
+  /** во сколько раз реже будим */
+  factor: number
+  /** сколько целей за проход (0 — без ограничения) */
+  maxTargets: number
+  /** причина словами: «частота снижена: мало памяти» */
+  why: string
+  cpu?: number
+  ramFreeMb?: number
+  free?: number
+}
+
+/** Запись журнала тиков (вид `tick` в базе программы). */
+export interface TickJournalEntry {
+  key: string
+  at: string
+  target: string
+  area: string
+  /** «sent» / «skipped» / «error» */
+  action: string
+  why: string
+  sent: boolean
+  plan?: string
+  planWhy?: string
+}
+
+/** Заметка накопленного опыта (вид `tick-experience` в базе программы). */
+export interface TickExperienceNote {
+  key: string
+  at: string
+  text: string
+  target: string
+  /** «сработало» / «не сработало» */
+  outcome: string
+}
+
+/** Состояние службы — ответ моста `tick.status`. */
+export interface TickStatus {
+  ok?: boolean
+  error?: string
+  enabled: boolean
+  adaptive: boolean
+  service: TickService
+  plan: TickPlan
+  journal: TickJournalEntry[]
+  experience: TickExperienceNote[]
+}
+
+/** Разбор одного прохода — ответ моста `tick.run`. */
+export interface TickRunResult {
+  ok?: boolean
+  error?: string
+  /** кого разбудили */
+  sent: string[]
+  /** кого не разбудили и почему */
+  skipped: string[][]
+  errors: number
+  plan?: TickPlan
+  why?: string
+}
