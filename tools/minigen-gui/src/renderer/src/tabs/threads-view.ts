@@ -290,8 +290,15 @@ export function threadRows(input: ThreadInput): ThreadRow[] {
     })
     // ⚠️ Нитка круга, поднятая **внутри программы** (вкладкой), — её
     // переписка в хранилище чатов; нитка вне программы — в сессии области.
-    if (!row.chatKey) row.history = 'session'
-    else if (Number(chat.messages || 0) > 0 || chat.open) row.history = 'chat'
+    //
+    // ⚠️ Решает **не** сам факт записи в реестре, а где лежит переписка:
+    // в хранилище чатов (реплики уже есть или чат открыт в окне) — значит
+    // нитка внутри программы; иначе — в сессии области.
+    const sessionId = (chat.session_id || '').trim()
+    const hasLetters = Number(chat.messages || 0) > 0 || Boolean(chat.open)
+    if (hasLetters) row.history = 'chat'
+    else if (sessionId) row.history = 'session'
+    else row.history = 'none'
     if (row.sessionId) bySession.set(row.sessionId, row)
   }
 
@@ -343,7 +350,10 @@ export function threadRows(input: ThreadInput): ThreadRow[] {
     }
     // ⚠️ Нитка вне программы: переписка лежит в сессии области, а не в
     // хранилище чатов программы.
-    if (!row.chatKey) row.history = 'session'
+    //
+    // ⚠️ Но если переписка **уже в окне** (реплики есть или чат открыт) —
+    // она в хранилище чатов: тогда показываем её оттуда, а не из сессии.
+    if (row.history !== 'chat') row.history = 'session'
   }
 
   // ── (5) Честное состояние ниток программы ─────────────────────────────────
@@ -415,6 +425,77 @@ export function closeDecision(row: ThreadRow | null | undefined): CloseDecision 
     }
   }
   return { ok: true, reason: '' }
+}
+
+/**
+ * Что именно делает кнопка «Закрыть нитку».
+ *
+ * - `stop-agent` — своя нитка программы: останавливаем агента (по его
+ *   режиму) и убираем чат из списка чатов окна;
+ * - `close-session` — нитка круга: закрываем **сессию** (беседа закрывается
+ *   вместе с ней), а чат убираем из списка чатов окна;
+ * - `refuse` — закрывать нельзя, и сказано **почему**.
+ */
+export type CloseAction = 'stop-agent' | 'close-session' | 'refuse'
+
+/** План закрытия нитки. */
+export interface ClosePlan {
+  /** Что делаем. */
+  action: CloseAction
+  /** Почему отказ (пусто — отказа нет). */
+  reason: string
+  /** Ключ чата, который уходит из списка чатов окна (пусто — нечего). */
+  chatKey: string
+  /** Слаг агента (для остановки). */
+  slug: string
+  /** Область (для закрытия сессии). */
+  area: string
+  /** id сессии (для закрытия сессии). */
+  sessionId: string
+}
+
+/**
+ * План закрытия нитки — **чистое решение**, без сети и без окна.
+ *
+ * ⚠️ Промт КАРМАНА #477, п. 4: «закрытие = остановить нитку и убрать
+ * переписку из списка», но **ожидающий вопрос теряться не должен** — с
+ * ожидающим вопросом закрытие **отказывается с причиной**, а строка остаётся
+ * в списке с пометкой «есть вопрос».
+ *
+ * ⚠️ Нитку круга программа не останавливает: ею управляет круг (мост
+ * отказывает в `agents.chat.stop` для чужих ключей) — такую нитку можно
+ * только **закрыть вместе с сессией**.
+ */
+export function closePlan(row: ThreadRow | null | undefined): ClosePlan {
+  const decision = closeDecision(row)
+  if (!row || !decision.ok) {
+    return {
+      action: 'refuse',
+      reason: decision.reason,
+      chatKey: row?.chatKey ?? '',
+      slug: '',
+      area: '',
+      sessionId: ''
+    }
+  }
+  const chatKey = row.chatKey
+  const slug = (row.slug || row.key.replace(/^agent:/, '')).trim()
+  if (!row.foreign) {
+    return { action: 'stop-agent', reason: '', chatKey, slug, area: row.area, sessionId: row.sessionId }
+  }
+  if (row.sessionId) {
+    return { action: 'close-session', reason: '', chatKey, slug, area: row.area, sessionId: row.sessionId }
+  }
+  return {
+    action: 'refuse',
+    reason:
+      `нитку круга «${row.title}» останавливает круг, а не программа — ` +
+      'живой сессии у неё нет',
+    chatKey,
+    slug,
+    area: row.area,
+    sessionId: ''
+  }
 }
 
 /**

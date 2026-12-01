@@ -3,6 +3,7 @@ import type { AgentChat, FleetSnapshot } from '../src/shared/types'
 import {
   closeConfirmText,
   closeDecision,
+  closePlan,
   emptyHistoryNote,
   fleetKey,
   historyTarget,
@@ -229,6 +230,48 @@ describe('(б) открытие нитки показывает историю, 
     const note = emptyHistoryNote(rows[0])
     expect(note.length).toBeGreaterThan(10)
   })
+
+  it('нитка без переписки и без сессии — история «нет», а не чужой чат', () => {
+    // ⚠️ Такая нитка (проект круга, который не пошёл) не должна открывать
+    // чат «Управляющего»: оттуда можно отправить не туда.
+    const rows = threadRows({
+      chats: [],
+      fleet: fleet({
+        circle: [
+          {
+            section: 'trener',
+            area: 'trener',
+            priority: 1,
+            repo: 'Valstan/trener',
+            base_branch: 'origin/main',
+            auto_merge: false,
+            state: 'готов',
+            worker_pid: 0
+          }
+        ]
+      })
+    })
+    const target = historyTarget(rows[0])
+    expect(target.kind).toBe('none')
+    expect(target.chatKey).toBe('')
+    expect(emptyHistoryNote(rows[0])).toContain('нет ни переписки')
+  })
+
+  it('нитка круга с репликами в окне — история из хранилища чатов', () => {
+    const rows = threadRows({
+      chats: [fleetChat({ messages: 4, open: true })],
+      fleet: fleet()
+    })
+    expect(historyTarget(rows[0]).kind).toBe('chat')
+  })
+
+  it('нитка круга без реплик, но с живой сессией — история из сессии области', () => {
+    const rows = threadRows({
+      chats: [fleetChat({ messages: 0, open: false })],
+      fleet: fleet()
+    })
+    expect(historyTarget(rows[0]).kind).toBe('session')
+  })
 })
 
 describe('(в) закрытие с ожидающим вопросом не теряет вопрос', () => {
@@ -282,6 +325,55 @@ describe('(в) закрытие с ожидающим вопросом не те
     const text = closeConfirmText(rows[0])
     expect(text).toContain('Закрыть нитку')
     expect(text).toContain('Переписка останется на диске')
+  })
+
+  it('своя нитка закрывается остановкой агента, и её чат уходит из списка', () => {
+    const rows = threadRows({ chats: [chat()], fleet: fleet() })
+    const plan = closePlan(rows[0])
+    expect(plan.action).toBe('stop-agent')
+    expect(plan.slug).toBe('ideas')
+    // ⚠️ Чат уходит из списка чатов окна — иначе «закрытие» ничего бы не
+    // убрало из списка.
+    expect(plan.chatKey).toBe('agent:ideas')
+  })
+
+  it('нитка круга закрывается вместе с сессией, а не остановкой агента', () => {
+    const rows = threadRows({ chats: [fleetChat()], fleet: fleet() })
+    const plan = closePlan(rows[0])
+    // ⚠️ Ниткой круга управляет круг: программа закрывает **сессию**.
+    expect(plan.action).toBe('close-session')
+    expect(plan.area).toBe('trener')
+    expect(plan.sessionId).toBe('sess-9')
+    expect(plan.chatKey).toBe('agent:fleet-trener')
+  })
+
+  it('нитка круга без живой сессии — честный отказ', () => {
+    const rows = threadRows({
+      chats: [fleetChat({ session_id: '' })],
+      fleet: fleet()
+    })
+    const plan = closePlan(rows[0])
+    expect(plan.action).toBe('refuse')
+    expect(plan.reason).toContain('круг')
+  })
+
+  it('с ожидающим вопросом закрытие отказывается — вопрос не теряется', () => {
+    const rows = threadRows({
+      chats: [
+        chat({
+          pending: {
+            tool: 'write_file',
+            reason: 'подтвердите действие',
+            args: {},
+            call_id: 'call-1'
+          }
+        })
+      ],
+      fleet: fleet()
+    })
+    const plan = closePlan(rows[0])
+    expect(plan.action).toBe('refuse')
+    expect(plan.reason).toContain('ждёт вашего ответа')
   })
 })
 

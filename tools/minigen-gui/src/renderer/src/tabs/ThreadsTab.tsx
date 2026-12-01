@@ -6,7 +6,7 @@ import FleetPanel from './FleetPanel'
 import ThreadChat from './ThreadChat'
 import {
   closeConfirmText,
-  closeDecision,
+  closePlan,
   threadRows,
   type ThreadRow
 } from './threads-view'
@@ -139,23 +139,26 @@ export default function ThreadsTab({
    * «есть вопрос» (вопрос лежит на диске и виден в списке).
    */
   const closeThread = async (row: ThreadRow) => {
-    const decision = closeDecision(row)
-    if (!decision.ok) {
-      setNote(decision.reason)
+    const plan = closePlan(row)
+    if (plan.action === 'refuse') {
+      setNote(plan.reason)
       return
     }
     if (!window.confirm(closeConfirmText(row))) return
     setClosing(true)
     setNote('')
     try {
-      if (row.chatKey && !row.foreign) {
+      if (plan.action === 'stop-agent') {
         // Своя нитка программы: останавливаем агента по его режиму
         // (вкладка / без окна / десктоп), переписка остаётся на диске.
-        const res = await api.agentsChatStop(row.slug || row.key.replace(/^agent:/, ''))
+        const res = await api.agentsChatStop(plan.slug)
         if (res.error) {
           setNote(res.error)
           return
         }
+        // ⚠️ Чат уходит из списка чатов окна — иначе «закрытие» было бы
+        // только остановкой процесса, а переписка так и висела бы в списке.
+        if (plan.chatKey) onCloseChat(plan.chatKey)
         setNote(`нитка «${row.title}» остановлена, переписка убрана из списка`)
         setSelected('')
         onRefreshChats?.()
@@ -164,15 +167,17 @@ export default function ThreadsTab({
       }
       // Нитка вне программы: закрываем **сессию** — беседа закрывается вместе
       // с ней (переписка остаётся на диске, её можно открыть снова).
-      if (!row.sessionId) {
+      if (!plan.sessionId) {
         setNote(`у нитки «${row.title}» нет живой сессии — закрывать нечего`)
         return
       }
-      const res = await api.sessionsClose(row.area, row.sessionId)
+      const res = await api.sessionsClose(plan.area, plan.sessionId)
       if (res?.error) {
         setNote(`сессию не закрыли: ${res.error}`)
         return
       }
+      // ⚠️ Чат вкладки круга (если он открыт в окне) тоже уходит из списка.
+      if (plan.chatKey) onCloseChat(plan.chatKey)
       setNote(`сессия нитки «${row.title}» закрыта, переписка убрана из списка`)
       setSelected('')
       await load()

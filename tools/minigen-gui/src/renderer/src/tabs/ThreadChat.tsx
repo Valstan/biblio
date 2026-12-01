@@ -45,7 +45,19 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
   // ⚠️ Цель — **по ссылке**: иначе загрузчик истории пересоздаётся на каждой
   // отрисовке, и эффект чтения истории крутит окно по кругу.
   const target = useMemo(() => (row ? historyTarget(row) : null), [row])
-  const sessionKind = target?.kind === 'session'
+  /**
+   * Откуда переписка — **три случая**, а не два:
+   * - `chat` — чат внутри программы (хранилище чатов);
+   * - `session` — нитка вне программы (сессия области), только для чтения;
+   * - `none` — истории нет: честная пустая лента.
+   *
+   * ⚠️ Третий случай важен: без него нитка без переписки и без сессии
+   * показала бы **чат «Управляющего»** с живым полем ввода — то есть
+   * отправить можно было бы не туда.
+   */
+  const kind = target?.kind ?? 'none'
+  const sessionKind = kind === 'session'
+  const chatKind = kind === 'chat'
   const slug = target?.slug ?? ''
   const sessionId = target?.sessionId ?? ''
 
@@ -145,8 +157,20 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
             нельзя — это делает круг.
           </p>
         </>
-      ) : (
+      ) : chatKind ? (
         <ChatTab chat={row.chatKey} agentTitle={row.title} title={row.title} />
+      ) : (
+        <>
+          {/* ⚠️ Истории нет — честная пустая лента с пояснением, а не тишина
+              и не чужой чат «Управляющего» с живым полем ввода. */}
+          <div className="chat-log">
+            <div className="bubble system muted">{emptyHistoryNote(row)}</div>
+          </div>
+          <p className="muted small">
+            У этой нитки нет ни переписки, ни живой сессии — написать ей пока
+            нечем. Когда нитка начнёт работать, переписка появится здесь.
+          </p>
+        </>
       )}
     </div>
   )
