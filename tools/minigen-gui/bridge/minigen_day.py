@@ -424,7 +424,8 @@ def service_of_area(lines: list[dict[str, Any]], events: list[dict[str, Any]],
     - **сеть** — сетевой сторож обслуживал путь на машине, пока область
       работала (сеть у нас общая на машину, отдельной сети у области нет);
     - **сторож** — сторож сессий видел сессию области (строка «СЕССИИ:» с
-      названием области или вердикт сторожа по её сессии).
+      названием области, отчёт о сессии в «ящике отчётов» или вердикт
+      сторожа по её сессии).
     """
     slug = str((area or {}).get("slug") or "")
     title = str((area or {}).get("title") or "")
@@ -470,8 +471,8 @@ def service_of_area(lines: list[dict[str, Any]], events: list[dict[str, Any]],
                          % (text[:120], _stamp_text(_int(line.get("ts")))))
             break
     if not watcher_hit:
-        # Второй источник сторожа — «ящик отчётов»: там вид вид сессии с
-        # областью (`kind: session`, поле `area`).
+        # Второй источник сторожа — «ящик отчётов»: там лежит отчёт о
+        # сессии с областью (`kind: session`, поле `area`).
         for event in events:
             if event.get("kind") != "session":
                 continue
