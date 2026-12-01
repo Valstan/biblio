@@ -641,18 +641,33 @@ LIVE_PROBE_TOKEN_WAIT_S = 420.0
 
 
 def _busy_areas() -> set:
-    """Области, где уже идёт работа: десктопы + агенты в реестре.
+    """Области, где уже идёт работа: десктопы + агенты в реестре + сессии.
 
-    ⚠️ Считаем **по факту** (`core.running_areas()` — десктопы по процессам ∪
-    агенты без десктопа по реестру), а не по списку: иначе проба залезла бы в
-    область, где работает круг или владелец (ADR-0011: один писатель — одно
-    дерево).
+    ⚠️ Считаем **по факту**, а не по списку: иначе проба залезла бы в область,
+    где работает круг или владелец (ADR-0011: один писатель — одно дерево).
+
+    ⚠️ Три источника, и это не одно и то же:
+    - `core.running_areas()` — десктопы по процессам ∪ агенты без десктопа по
+      реестру (правило #283);
+    - `core.live_sessions(area)` — живые сессии в базе области: так видны агенты
+      **без окна** каруселей смены (в реестр программы они не пишутся, а
+      `running_areas()` их не видит — живой случай 01.12: проба залезла в три
+      области смены);
+    - `core.agent_runs()` — записи реестра (даже протухшие: там видно, чья это
+      область).
     """
     busy: set = set()
     try:
         for name in (core.running_areas() or set()):
             busy.add(str(name)[2:] if str(name).startswith("p-") else str(name))
     except Exception:  # noqa: BLE001 — перечисление не вышло
+        pass
+    try:
+        for area in core.areas():
+            slug = str(area.get("slug") or "")
+            if core.live_sessions(area):
+                busy.add(slug)
+    except Exception:  # noqa: BLE001 — базы не прочитались
         pass
     try:
         for item in core.agent_runs():
@@ -685,6 +700,13 @@ def _free_areas(count: int, wanted: list[str] | None = None,
         slug = str(area.get("slug") or "")
         if not slug or slug in skip:
             continue
+        # ⚠️ Область без каталога данных — не область: там нет ни входа, ни
+        # сессий (например, «Матрица 4» и «РМЗ» на этой машине).
+        try:
+            if not Path(str(area.get("dir") or "")).is_dir():
+                continue
+        except OSError:
+            continue
         out.append(slug)
         if len(out) >= count:
             break
@@ -692,7 +714,12 @@ def _free_areas(count: int, wanted: list[str] | None = None,
 
 
 def _cleanup_probe_entries() -> int:
-    """Убрать записи пробы из реестра программы (ключи `agent:probe-*`)."""
+    """Убрать записи пробы из реестра программы.
+
+    ⚠️ Записи пробы помечены заголовком «проба #471» (и ключом
+    `agent:probe-*`) — по ним и убираем: иначе окно показывало бы умерших
+    агентов как живых, а лечащий — смотрел бы пустые области.
+    """
     path = core.AGENT_CHATS_FILE
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -700,7 +727,13 @@ def _cleanup_probe_entries() -> int:
         return 0
     items = data.get("chats") if isinstance(data, dict) else data
     items = [i for i in (items or []) if isinstance(i, dict)]
-    rest = [i for i in items if not str(i.get("key") or "").startswith("agent:probe-")]
+
+    def is_probe(item) -> bool:
+        key = str(item.get("key") or "")
+        title = str(item.get("title") or "")
+        return key.startswith("agent:probe-") or title.startswith("проба #471")
+
+    rest = [i for i in items if not is_probe(i)]
     if len(rest) == len(items):
         return 0
     tmp = path.with_suffix(".probe.tmp")
@@ -729,11 +762,17 @@ def live_probe(count: int, wanted: list[str] | None = None,
     Область — настоящая (её вход и её токен): ход идёт от её имени.
     """
     areas = _free_areas(count, wanted, exclude)
-    if len(areas) < count:
+    if not areas:
         return {"ok": False,
-                "error": "областей с входом не хватило: нужно %d, есть %d"
-                         % (count, len(areas)),
+                "error": "свободных областей не нашлось (все заняты работой)",
                 "areas": areas}
+    note = ""
+    if len(areas) < count:
+        # ⚠️ Честно: свободных областей меньше, чем просил владелец замера.
+        # Память потолком не является (десяток агентов — это десятки мегабайт),
+        # а вот **областей с живым входом** на этой машине столько, сколько есть.
+        note = ("свободных областей не хватило: нужно %d, есть %d "
+                "(остальные заняты работой круга и смены)" % (count, len(areas)))
     scratch = Path(tempfile.mkdtemp(prefix="mgprobe-"))
     before = meminfo()
     started = time.time()
@@ -769,6 +808,8 @@ def live_probe(count: int, wanted: list[str] | None = None,
         "free_total_mb": before.get("total_mb"),
         "areas": areas,
     })
+    if note:
+        data["note"] = note
     return data
 
 
@@ -914,6 +955,20 @@ for area in areas:
     keys.append(slug)
     agent_chats.add(slug, title="проба #471 — %s" % (area.get("title") or slug),
                     area=str(area.get("slug") or ""), repo=repo, mode="tab")
+
+
+def pulse():
+    """Пульс реестра: без него запись пробы протухает, и лечащий перестаёт
+    смотреть область (правило живости — 180 с)."""
+    while True:
+        time.sleep(30)
+        try:
+            agent_chats.touch()
+        except Exception:
+            pass
+
+
+threading.Thread(target=pulse, daemon=True).start()
 
 
 def cleanup():
