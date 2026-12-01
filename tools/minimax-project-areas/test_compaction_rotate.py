@@ -122,6 +122,24 @@ def main() -> int:
             got = int(counts[s2].get("count") or 0)
             check(got == 1, "счётчик второй сессии: ожидалось 1, получено %d" % got)
 
+        # ── (а2) журнал перезаписан файлом ТОГО ЖЕ размера ────────────────────
+        #    Кэш счётчика не должен отдать устаревшие события: живой случай
+        #    01.12.2026 (CI, Linux) — сессия теряла своё сжатие и получала
+        #    вердикт «брошена» вместо «скомпактилась».
+        area2 = make_area(tmp, [event_line(s1, "turn-1")])
+        core.compaction_counts(area2)          # кэш наполнен
+        area2b = area2
+        logs = area2b / "v2" / "observability" / "logs"
+        logs.joinpath("runtime-2026120121.log").write_text(
+            event_line(s2, "turn-7"), encoding="utf-8")   # тот же размер, другая сессия
+        again = core.compaction_counts(area2)
+        check(s2 in again,
+              "после перезаписи журнала счётчик не обновился: %s"
+              % sorted(again.keys()))
+        if s2 in again:
+            check(int(again[s2].get("count") or 0) == 1,
+                  "после перезаписи счётчик второй сессии: %r" % again[s2])
+
         # ── (б) порог: по умолчанию и из настроек области ────────────────────
         default_limit = int(getattr(core, "COMPACT_ROTATE_LIMIT", 0) or 0)
         check(default_limit == 2,

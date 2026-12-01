@@ -1091,7 +1091,11 @@ def compaction_counts(area_dir: Path) -> dict:
             stat = path.stat()
         except OSError:
             continue
-        signature = (stat.st_size, int(stat.st_mtime))
+        # ⚠️ Метка изменения — **в наносекундах**, не в секундах: журнал могут
+        #    перезаписать файлом ТОГО ЖЕ размера в ту же секунду (счётчик сжатий
+        #    тогда остался бы старым - живой случай 01.12.2026, CI: сессия
+        #    «sess-b» теряла своё сжатие и получала вердикт «брошена»).
+        signature = (stat.st_size, getattr(stat, "st_mtime_ns", None) or int(stat.st_mtime * 1e9))
         old = known.get(path.name)
         if old and old[0] == signature:
             files[path.name] = old
