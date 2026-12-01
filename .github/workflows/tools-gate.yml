@@ -10,10 +10,17 @@ on:
   pull_request:
     paths:
       - 'tools/minimax-project-areas/**'
+      # ⚠️ Приёмка системы мозга (`test_brain_system.py`) читает **передачу
+      # смены** и линзу ⇒ правка этих документов обязана запускать гейт.
+      # Без этого правка записи о смене уходила в master без гейта (01.12).
+      - 'docs/SESSION_HANDOFF.md'
+      - 'docs/brain/**'
   push:
     branches: [master]
     paths:
       - 'tools/minimax-project-areas/**'
+      - 'docs/SESSION_HANDOFF.md'
+      - 'docs/brain/**'
 
 jobs:
   panel:
