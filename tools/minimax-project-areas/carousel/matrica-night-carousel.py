@@ -659,6 +659,41 @@ def lane_snapshot(lane: dict) -> dict:
 #: Модуль счётчика слотов (грузим один раз).
 _SLOTS = None
 
+#: Режим запуска нитки по умолчанию для каруселей смены (промт #471).
+#:
+#: ⚠️ Переключатель — **машинный** (поле `launch` в конфиге областей): режим
+#: области объявляет владелец (в окне), а не код. Пока область своего режима
+#: не объявила — карусель работает как раньше (нитка без окна): старый режим
+#: остаётся, и «функциональность не убывает».
+LAUNCH_MODE_DEFAULT = "headless"
+
+#: Модуль подъёма нитки (круг флота и карусели смены — один способ, #471).
+fleet_launch = None
+
+
+def _fleet_launch():
+    """Модуль `fleet_launch.py` рядом с каркасом (может отсутствовать — не беда)."""
+    global fleet_launch
+    if fleet_launch is None:
+        spec = importlib.util.spec_from_file_location(
+            "fleet_launch", str(Path(__file__).resolve().parent / "fleet_launch.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fleet_launch = mod
+    return fleet_launch
+
+
+def launch_mode_of(area: str) -> str:
+    """Режим запуска нитки в области (переключатель — машинный)."""
+    try:
+        mod = _fleet_launch()
+    except Exception:  # noqa: BLE001 — нет модуля ⇒ работаем как раньше
+        return LAUNCH_MODE_DEFAULT
+    try:
+        return mod.mode_for_area(area, default=LAUNCH_MODE_DEFAULT)
+    except Exception:  # noqa: BLE001
+        return LAUNCH_MODE_DEFAULT
+
 
 def _slots_module():
     """`fleet_slots.py` рядом с каркасом (может отсутствовать — не беда)."""
@@ -698,8 +733,30 @@ def _release_slot(lane: dict) -> None:
         pass
 
 
-def start_session(lane: dict, prompt_text: str) -> bool:
-    """Новая сессия в области с заданным текстом (текст идёт через stdin)."""
+def _tab_title(lane: dict, prompt_text: str) -> str:
+    """Заголовок вкладки агента: проект и номер промта."""
+    title = str(lane.get("title") or lane.get("slug") or "")
+    pid = ""
+    try:
+        mod = _fleet_launch()
+        pid = mod.prompt_id(prompt_text)
+    except Exception:  # noqa: BLE001 — номер промта не обязателен
+        pid = ""
+    return "%s%s" % (title, (" — промт #%s" % pid) if pid else "")
+
+
+def start_session(lane: dict, prompt_text: str, ls: dict = None) -> bool:
+    """Новая нитка в области с заданным текстом.
+
+    ⚠️ **Режим — переключателем** (промт КАРМАНА #471): либо «вкладка в
+    «МиниГене»» (нитка работает **внутри окна программы**: ход агента идёт её
+    инструментами, в его области и его репозитории, а переписка видна в чате),
+    либо «без окна» (`mcode exec` — как было).
+
+    ⚠️ **Честный откат**: если вкладка недоступна (нет окна программы, нет
+    входа области) — пишем причину в журнал и откатываемся на режим без окна.
+    Молча пропавший агент хуже явного «не вышло».
+    """
     # ⚠️ ПОТОЛОК МАШИНЫ (D-267, §16.3): живая сессия уже шестая — седьмую
     #    не поднимаем. Место берётся под блокировкой, чтобы две карусели
     #    не выдали его одновременно.
@@ -708,6 +765,28 @@ def start_session(lane: dict, prompt_text: str) -> bool:
         log("ПОЛОСА %d: место не выдано (потолок живых агентов на машине) — жду"
             % lane["n"])
         return False
+
+    # ── вкладка в «МиниГене» (дешёвый режим: нитка живёт в окне программы)
+    if launch_mode_of(lane["slug"]) == "tab":
+        try:
+            res = _fleet_launch().raise_tab(area=lane["slug"],
+                                            repo=lane.get("folder") or "",
+                                            title=_tab_title(lane, prompt_text),
+                                            text=prompt_text)
+        except Exception as exc:  # noqa: BLE001 — откат, а не падение карусели
+            res = {"ok": False, "error": str(exc)}
+        if res.get("ok"):
+            if ls is not None:
+                ls["tab"] = {"task_id": str(res.get("task_id") or ""),
+                             "key": str(res.get("key") or ""),
+                             "since": time.time(), "mode": "tab"}
+            log("ПОЛОСА %d: нитка поднята вкладкой в «МиниГене» (область %s, "
+                "ключ %s)" % (lane["n"], lane["slug"], res.get("key") or "—"))
+            return True
+        log("ПОЛОСА %d: вкладка в «МиниГене» недоступна (%s) — откатываюсь "
+            "на режим без окна" % (lane["n"], res.get("error") or "причина неизвестна"))
+
+    # ── без окна: `mcode exec` из командной строки (текст идёт через stdin)
     env = core.area_env(area_dir(lane))
     cmd = [str(core.MCODE), "exec", "--cwd", lane["folder"], "--input", "-"]
     try:
@@ -730,6 +809,15 @@ def start_session(lane: dict, prompt_text: str) -> bool:
         pass
     log("ПОЛОСА %d: запущена сессия (pid %s), папка %s"
         % (lane["n"], proc.pid, lane["folder"]))
+    # ⚠️ Видимость (заказ владельца 01.12): внешний агент пишет себя в реестр
+    # агентских чатов программы ⇒ владелец видит в окне, кто где работает.
+    # Ключ — `agent:fleet-<область>`: для программы такая запись чужая.
+    try:
+        _fleet_launch().register(lane["slug"], title=_tab_title(lane, prompt_text),
+                                 repo=lane.get("folder") or "",
+                                 mode="headless", pid=proc.pid)
+    except Exception:  # noqa: BLE001 — видимость не главное
+        pass
     return True
 
 
@@ -925,6 +1013,12 @@ def foreign_live_in_tree(lane: dict, ls: dict) -> str:
 
 def handle_lane(lane: dict, ls: dict, snap: dict, now: float) -> str:
     """Разбор состояния полосы. Возвращает: 'busy' | 'free'."""
+    # ⚠️ НИТКА ВКЛАДКОЙ (промт #471): ход идёт **внутри окна программы**, и в
+    #    базе рантайма области сессии нет ⇒ обычный разбор полосы её не увидит.
+    #    Поэтому своя ветка: следим за статусом задания в очереди программы.
+    tab = ls.get("tab") or {}
+    if tab:
+        return _handle_tab_lane(lane, ls, tab, now)
     if snap["status"] == "no_db":
         log("ПОЛОСА %d: нет базы рантайма области" % lane["n"])
         return "busy"
@@ -1097,6 +1191,48 @@ def handle_lane(lane: dict, ls: dict, snap: dict, now: float) -> str:
     cur["since"] = now
     close_session(lane, cur["sid"], done_prompts=ls.get("done") or [])
     return "busy"
+
+
+def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float) -> str:
+    """Полоса, нитка которой поднята **вкладкой в «МиниГене»**.
+
+    ⚠️ Ход агента идёт в программе, поэтому его состояние — **статус задания**
+    в очереди (`agent-tasks.json`), а не сессия в базе области. Пока ход идёт —
+    полоса занята; когда ход закончился — полоса свободна, а выполнение
+    промта проверяется как обычно (по PR, `finish_prompt`).
+    """
+    task_id = str(tab.get("task_id") or "")
+    status = ""
+    error = ""
+    if task_id:
+        try:
+            mod = _fleet_launch()
+            status = mod.status_of(task_id)
+            item = mod.task_of(task_id)
+            error = str(item.get("error") or "")
+        except Exception as exc:  # noqa: BLE001 — очередь не прочиталась
+            status = ""
+            error = str(exc)
+    if status in ("", "pending", "claimed", "running"):
+        # Ход ещё идёт (или программа не взяла задание — ждём).
+        return "busy"
+    if status == "failed":
+        log("ПОЛОСА %d: нитка вкладкой упала (%s) — полоса свободна"
+            % (lane["n"], error or "причина неизвестна"))
+    else:
+        log("ПОЛОСА %d: нитка вкладкой отработала — полоса свободна"
+            % lane["n"])
+    # ⚠️ Агент закончил ⇒ убираем его запись из реестра программы (иначе окно
+    # показывало бы умершего агента как живого, а программа не смогла бы
+    # поднять в области следующую нитку — «одна область — одна нитка»).
+    try:
+        _fleet_launch().unregister(lane["slug"])
+    except Exception:  # noqa: BLE001 — реестр не главное
+        pass
+    ls["tab"] = None
+    ls["cur"] = None
+    ls["dead_turn"] = ""
+    return "free"
 
 
 def finish_prompt(lane: dict, ls: dict, prompt_id: int, now: float, st: dict = None) -> None:
@@ -1371,7 +1507,7 @@ def tick(st: dict) -> None:
         if rework_note:
             log("ПОЛОСА %d: промт #%d — ДОРАБОТКА (старый PR не зачёт, ждём новый)"
                 % (lane["n"], pick))
-        if start_session(lane, text):
+        if start_session(lane, text, ls):
             if source == "queue":
                 queue.remove(pick)
                 ls["queue"] = queue

@@ -36,6 +36,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -284,6 +285,60 @@ def _has_auth(area: dict[str, Any]) -> bool:
     return auth.is_file()
 
 
+#: Модуль сторожа (из него берём чтение стора токенов).
+_SWITCH = None
+
+
+def _switch_module():
+    """`minimax-switch.py` — из боевого каталога (или из репозитория)."""
+    global _SWITCH
+    if _SWITCH is not None:
+        return _SWITCH
+    import importlib.util
+    for path in (core.BIN / "minimax-switch.py",
+                 HERE / "minimax-switch.py"):
+        if not path.is_file():
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("minimax_switch_probe",
+                                                          str(path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _SWITCH = mod
+            return _SWITCH
+        except Exception:  # noqa: BLE001 — пробуем следующий
+            continue
+    return None
+
+
+def _token_live(area: dict[str, Any]) -> bool:
+    """Живой ли вход области (токен есть и не протух).
+
+    ⚠️ Токен протухает за 8 часов, и обновляет его лечащий — но только у
+    областей, которые **работают**. У спящей области токен может быть мёртв
+    ⇒ ход отдаст «вендор ответил 401: invalid access token», и замер посчитал
+    бы неудачу вместо памяти.
+    """
+    switch = _switch_module()
+    if switch is None:
+        return _has_auth(area)
+    try:
+        store = switch.read_store(area["dir"])
+        records = store.get("records") or {}
+        alive = [rec for rec in records.values()
+                 if isinstance(rec, dict) and rec.get("accessToken")]
+    except Exception:  # noqa: BLE001 — не прочитали ⇒ считаем, что входа нет
+        return False
+    if not alive:
+        return False
+    now_ms = int(time.time() * 1000)
+    for rec in alive:
+        expires = int(rec.get("expiresAtMs") or 0)
+        if not expires or expires > now_ms:
+            return True
+    return False
+
+
 def _children(rows: list[dict[str, Any]], pid: int) -> list[dict[str, Any]]:
     """Прямые потомки процесса (по родителю)."""
     return [row for row in rows if int(row.get("parent") or 0) == int(pid)]
@@ -470,6 +525,10 @@ def rss_mb():
     `psapi.GetProcessMemoryInfo`, `kernel32.K32GetProcessMemoryInfo` и
     `Get-Process` в PowerShell. Пробуем по очереди — иначе проба молча
     возвращала бы нули.
+
+    ⚠️ Структура — **ровно** `PROCESS_MEMORY_COUNTERS` (10 полей): с обрезанным
+    набором полей вызов проходит, а счётчик читается не с того места ⇒ проба
+    возвращала нули (живой случай 01.12.2026).
     """
     import ctypes
     import os
@@ -572,6 +631,374 @@ print(json.dumps({
 '''
 
 
+# ────────────────────────────────────────────── проба: живые агенты вкладкой
+
+#: Пробная задача для нитки (одна строка — ход короткий, но настоящий).
+LIVE_PROBE_PROMPT = "Ответь одним словом: работа."
+
+#: Сколько ждём, пока лечащий поднимёт вход у областей (секунды).
+LIVE_PROBE_TOKEN_WAIT_S = 420.0
+
+
+def _busy_areas() -> set:
+    """Области, где уже идёт работа: десктопы + агенты в реестре.
+
+    ⚠️ Считаем **по факту** (`core.running_areas()` — десктопы по процессам ∪
+    агенты без десктопа по реестру), а не по списку: иначе проба залезла бы в
+    область, где работает круг или владелец (ADR-0011: один писатель — одно
+    дерево).
+    """
+    busy: set = set()
+    try:
+        for name in (core.running_areas() or set()):
+            busy.add(str(name)[2:] if str(name).startswith("p-") else str(name))
+    except Exception:  # noqa: BLE001 — перечисление не вышло
+        pass
+    try:
+        for item in core.agent_runs():
+            area = str(item.get("area") or "").strip()
+            if area:
+                busy.add(area)
+    except Exception:  # noqa: BLE001 — реестр не прочитался
+        pass
+    return busy
+
+
+def _free_areas(count: int, wanted: list[str] | None = None,
+                exclude: list[str] | None = None) -> list[str]:
+    """Области для живой пробы: свободные (в них никого нет)."""
+    skip = set(exclude or []) | _busy_areas()
+    out: list[str] = []
+    areas = core.areas()
+    if wanted:
+        for slug in wanted:
+            if slug in skip:
+                continue
+            area = next((a for a in areas if a.get("slug") == slug), None)
+            if area is None:
+                continue
+            out.append(slug)
+            if len(out) >= count:
+                break
+        return out
+    for area in areas:
+        slug = str(area.get("slug") or "")
+        if not slug or slug in skip:
+            continue
+        out.append(slug)
+        if len(out) >= count:
+            break
+    return out
+
+
+def _cleanup_probe_entries() -> int:
+    """Убрать записи пробы из реестра программы (ключи `agent:probe-*`)."""
+    path = core.AGENT_CHATS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    items = data.get("chats") if isinstance(data, dict) else data
+    items = [i for i in (items or []) if isinstance(i, dict)]
+    rest = [i for i in items if not str(i.get("key") or "").startswith("agent:probe-")]
+    if len(rest) == len(items):
+        return 0
+    tmp = path.with_suffix(".probe.tmp")
+    try:
+        tmp.write_text(json.dumps({"version": 1, "updated_at": int(time.time() * 1000),
+                                   "chats": rest}, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except OSError:
+        return 0
+    return len(items) - len(rest)
+
+
+def live_probe(count: int, wanted: list[str] | None = None,
+               exclude: list[str] | None = None,
+               prompt: str = LIVE_PROBE_PROMPT,
+               timeout: int = 900) -> dict[str, Any]:
+    """Поднять N **живых** агентов в режиме вкладки и измерить память.
+
+    ⚠️ Это **не** замер сессий моста (как было в #283): здесь агенты **делают
+    ход** — зовут модель и отвечают. То есть это настоящие живые агенты, а
+    не пустые записи реестра.
+
+    ⚠️ Репозиторий у пробы — **черновой** (пустая папка): агент не должен
+    трогать чужие деревья, а память от содержимого репозитория не зависит.
+    Область — настоящая (её вход и её токен): ход идёт от её имени.
+    """
+    areas = _free_areas(count, wanted, exclude)
+    if len(areas) < count:
+        return {"ok": False,
+                "error": "областей с входом не хватило: нужно %d, есть %d"
+                         % (count, len(areas)),
+                "areas": areas}
+    scratch = Path(tempfile.mkdtemp(prefix="mgprobe-"))
+    before = meminfo()
+    started = time.time()
+    data = _run_probe_script(LIVE_PROBE_SCRIPT, {
+        "MINIMAX_PROBE_AREAS": json.dumps(
+            [{"slug": slug,
+              "title": next((a.get("title") for a in core.areas()
+                             if a.get("slug") == slug), slug),
+              "dir": str(next((a.get("dir") for a in core.areas()
+                               if a.get("slug") == slug), ""))}
+             for slug in areas], ensure_ascii=False),
+        "MINIMAX_PROBE_PROMPT": prompt,
+        "MINIMAX_PROBE_REPO": str(scratch),
+        "MINIMAX_PROBE_TOKEN_WAIT": str(int(LIVE_PROBE_TOKEN_WAIT_S)),
+    }, timeout=timeout)
+    elapsed = time.time() - started
+    after = meminfo()
+    # ⚠️ Уборка за собой: записи пробы не должны остаться в реестре программы
+    # (иначе окно показывало бы умерших агентов как живых, а лечащий — смотрел
+    # бы пустые области).
+    _cleanup_probe_entries()
+    if not data.get("ok"):
+        data.update({"elapsed_s": round(elapsed, 1),
+                     "free_before_mb": before.get("free_mb"),
+                     "free_after_mb": after.get("free_mb"),
+                     "areas": areas})
+        return data
+    data.update({
+        "mode": "tab",
+        "elapsed_s": round(elapsed, 1),
+        "free_before_mb": before.get("free_mb"),
+        "free_after_mb": after.get("free_mb"),
+        "free_total_mb": before.get("total_mb"),
+        "areas": areas,
+    })
+    return data
+
+
+def _run_probe_script(script: str, env_extra: dict[str, str],
+                       timeout: int = 300) -> dict[str, Any]:
+    """Запустить пробный скрипт моста и прочитать его ответ (JSON)."""
+    bridge = REPO / "tools" / "minigen-gui" / "bridge"
+    if not (bridge / "minigen_bridge.py").is_file():
+        return {"ok": False, "error": "не найден мост: %s" % bridge}
+    path = HERE / "_memprobe_live.py"
+    path.write_text(script, encoding="utf-8")
+    env = dict(os.environ)
+    env["MINIGEN_DAEMON_DIR"] = str(HERE)
+    env.update(env_extra)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run([sys.executable, str(path)], capture_output=True,
+                              text=True, timeout=timeout, env=env,
+                              stdin=subprocess.DEVNULL, creationflags=flags)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "мост не ответил за %d с" % timeout}
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    try:
+        return json.loads((proc.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"ok": False, "error": "мост не ответил: %s"
+                % (proc.stderr or "")[-300:]}
+
+
+LIVE_PROBE_SCRIPT = '''# -*- coding: utf-8 -*-
+"""Проба: N живых агентов в режиме вкладки в «МиниГене» (промт #471).
+
+⚠️ Агенты **делают ход** (зовут модель), а не просто висят в реестре: это
+замер живых агентов, а не сессий моста (как в #283).
+
+⚠️ Реестр — **настоящий**: иначе лечащий не видел бы область как работающую
+и не поднял бы её вход ⇒ ход отдавал бы «вендор ответил 401». Записи пробы
+помечены ключом `agent:probe-<область>` и **снимаются** в конце пробы.
+"""
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+BRIDGE = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                       "..", "minigen-gui", "bridge"))
+sys.path.insert(0, BRIDGE)
+
+import minigen_agent_chats as agent_chats  # noqa: E402
+import minigen_chat_store as chat_store     # noqa: E402
+import minigen_bridge as mb                 # noqa: E402
+
+SWITCH = r"C:\\Users\\valstan\\bin\\minimax-switch.py"
+
+
+def rss_mb():
+    """Сколько мегабайт занимает этот процесс (рабочее множество).
+
+    ⚠️ Структура — **ровно** `PROCESS_MEMORY_COUNTERS` (10 полей): с обрезанным
+    набором полей вызов проходит, а счётчик читается не с того места ⇒ проба
+    возвращала нули (живой случай 01.12.2026).
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    handle = ctypes.windll.kernel32.GetCurrentProcess()
+    counters = PROCESS_MEMORY_COUNTERS()
+    counters.cb = ctypes.sizeof(counters)
+    for source, name in ((ctypes.windll.psapi, "GetProcessMemoryInfo"),
+                         (ctypes.windll.kernel32, "K32GetProcessMemoryInfo"),
+                         (ctypes.windll.kernel32, "GetProcessMemoryInfo")):
+        func = getattr(source, name, None)
+        if func is None:
+            continue
+        try:
+            func.restype = wintypes.BOOL
+            func.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+                             wintypes.DWORD]
+            if func(handle, ctypes.byref(counters), counters.cb) and counters.WorkingSetSize:
+                return round(counters.WorkingSetSize / 1048576.0, 2)
+        except Exception:
+            continue
+    return 0.0
+
+
+def token_live(area_dir):
+    """Живой ли вход области (лечащий его обновляет, раз область работает)."""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sw_probe", SWITCH)
+        sw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sw)
+        store = sw.read_store(area_dir)
+        records = store.get("records") or {}
+        alive = [r for r in records.values()
+                 if isinstance(r, dict) and r.get("accessToken")]
+        if not alive:
+            return False
+        now = int(time.time() * 1000)
+        alive.sort(key=lambda r: int(r.get("expiresAtMs") or 0), reverse=True)
+        best = alive[0]
+        expires = int(best.get("expiresAtMs") or 0)
+        return (not expires or expires > now)
+    except Exception:
+        return False
+
+
+areas = json.loads(os.environ.get("MINIMAX_PROBE_AREAS") or "[]")
+prompt = os.environ.get("MINIMAX_PROBE_PROMPT") or "Ответь одним словом: работа."
+repo = os.environ.get("MINIMAX_PROBE_REPO") or ""
+token_wait = float(os.environ.get("MINIMAX_PROBE_TOKEN_WAIT") or "420")
+
+# переписка — во временный каталог (переписку владельца не мутим),
+# а реестр — настоящий: лечащий должен видеть область как работающую.
+tmp = tempfile.mkdtemp(prefix="mgprobe-live-")
+chat_store.HISTORY_FILE = Path(tmp) / "chat-history.json"
+
+bridge = mb.Bridge()
+before = rss_mb()
+
+keys = []
+for area in areas:
+    slug = "probe-%s" % str(area.get("slug") or "")
+    keys.append(slug)
+    agent_chats.add(slug, title="проба #471 — %s" % (area.get("title") or slug),
+                    area=str(area.get("slug") or ""), repo=repo, mode="tab")
+
+
+def cleanup():
+    for slug in keys:
+        try:
+            agent_chats.remove(agent_chats.key_of(slug))
+        except Exception:
+            pass
+
+
+lock = threading.Lock()
+state = {"live": 0, "max_live": 0}
+results = []
+
+
+def run(index, area):
+    slug = "probe-%s" % str(area.get("slug") or "")
+    key = agent_chats.key_of(slug)
+    started = time.time()
+    try:
+        res = bridge.cmd_chat_send({"chat": key, "text": prompt,
+                                    "area": str(area.get("slug") or "")})
+        status = str(res.get("status") or "")
+        error = str(res.get("error") or "")
+        text = str(res.get("text") or "")[:120]
+    except Exception as exc:
+        status, error, text = "error", str(exc), ""
+    with lock:
+        results.append({"slug": slug, "area": area.get("slug"),
+                        "status": status, "error": error, "text": text,
+                        "seconds": round(time.time() - started, 1)})
+
+
+try:
+    # 1) ждём живого входа: область зарегистрирована ⇒ лечащий её лечит
+    deadline = time.time() + token_wait
+    ready = {}
+    while time.time() < deadline:
+        ready = {}
+        for area in areas:
+            slug = str(area.get("slug") or "")
+            ready[slug] = token_live(Path(str(area.get("dir") or "")))
+        if all(ready.values()):
+            break
+        time.sleep(15)
+
+    # 2) поднимаем нитки — **одновременно**
+    threads = []
+    for index, area in enumerate(areas):
+        if not ready.get(str(area.get("slug") or "")):
+            continue
+        thread = threading.Thread(target=run, args=(index, area), daemon=True)
+        threads.append(thread)
+    peak = before
+    for thread in threads:
+        thread.start()
+    while any(thread.is_alive() for thread in threads):
+        peak = max(peak, rss_mb())
+        with lock:
+            state["max_live"] = max(state["max_live"], len(threads) - sum(
+                1 for t in threads if not t.is_alive()))
+        time.sleep(0.5)
+    for thread in threads:
+        thread.join(timeout=60)
+    peak = max(peak, rss_mb())
+    after = rss_mb()
+finally:
+    cleanup()
+
+done = [item for item in results if item.get("status") == "done"]
+print(json.dumps({
+    "ok": bool(done),
+    "count": len(results),
+    "done": len(done),
+    "max_live": state["max_live"],
+    "before_mb": before,
+    "peak_mb": peak,
+    "after_mb": after,
+    "delta_mb": round(peak - before, 2),
+    "per_agent_mb": round((peak - before) / max(1, len(results)), 3),
+    "agents": results,
+}, ensure_ascii=False))
+'''
+
+
 # ──────────────────────────────────────────────── проба: свой десктоп
 
 def desktop_probe(count: int, slugs: list[str] | None = None) -> dict[str, Any]:
@@ -646,6 +1073,15 @@ def main() -> int:
     desk = sub.add_parser("desktop", help="проба: свои десктопы")
     desk.add_argument("--count", type=int, default=2)
     desk.add_argument("--area", action="append", default=[])
+    live = sub.add_parser("live", help="проба: живые агенты вкладкой в «МиниГене»")
+    live.add_argument("--count", type=int, default=10)
+    live.add_argument("--areas", action="append", default=[],
+                      help="область для пробы (можно указать несколько раз)")
+    live.add_argument("--exclude", action="append", default=[],
+                      help="область, которую не трогать")
+    live.add_argument("--prompt", default=LIVE_PROBE_PROMPT,
+                      help="текст задания для нитки")
+    sub.add_parser("cleanup", help="убрать записи пробы из реестра программы")
     args = parser.parse_args()
 
     command = args.command or "report"
@@ -655,6 +1091,12 @@ def main() -> int:
         data = headless_probe(args.count, keep=args.keep, wanted=args.areas or None)
     elif command == "tab":
         data = tab_probe(args.count, args.history_kb)
+    elif command == "live":
+        data = live_probe(args.count, wanted=args.areas or None,
+                          exclude=args.exclude or None, prompt=args.prompt)
+    elif command == "cleanup":
+        data = {"ok": True, "removed": _cleanup_probe_entries(),
+                "busy": sorted(_busy_areas())}
     else:
         data = desktop_probe(args.count, args.area or None)
     print(json.dumps(data, ensure_ascii=False, indent=2))

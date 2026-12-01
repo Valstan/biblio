@@ -1,0 +1,411 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Подъём нитки агента: **один** способ на круг флота и карусели смены.
+
+Заказ владельца (01.12.2026, 13:20): «давай останови потихоньку всех агентов и
+перезапусти их работу **тут в этом десктопе** в новой сессии, чтобы я видел
+где что работает…». Промт КАРМАНА #471: круг и карусели смены умеют поднимать
+нитку **в режиме вкладки** («вкладка в «МиниГене»»), а если режим недоступен —
+честно пишут об этом в журнал и откатываются на режим без окна.
+
+Почему нужен отдельный вход. Мост программы «МиниГен» говорит через
+stdin/stdout: write-end трубы держит родитель-электрон, поэтому внешний
+процесс **не может** вызвать `agents.chat.open` или `chat.send` (живой случай
+01.12.2026). Значит «поднять нитку вкладкой» без нового входа в программу
+нерешаема. Вход — **файл-очередь** (`%LOCALAPPDATA%\\minigen-gui\\agent-tasks.json`):
+круг пишет задание, программа читает его, открывает вкладку, отдаёт текст
+агенту и пишет статус назад.
+
+⚠️ **Формат файла — формат программы** (`bridge/minigen_agent_tasks.py`): там
+же читает и пишет сам «МиниГен». Здесь — только запись задания и чтение
+статуса; приёмка (`test_tab_launch_for_circle.py`) сверяет обе стороны, чтобы
+форматы не разъехались.
+
+⚠️ **Ключ агента круга — свой**: `agent:fleet-<область>`. У программы есть
+свои агенты, и область «ideas» общая (встроенный агент «Идеи» и проект круга
+«ideas»). Один ключ — одна переписка, а два агента в одной области — два
+писателя в одном дереве (ADR-0011). Поэтому у круга ключ свой, а `area`
+остаётся настоящим: лечащий тогда видит область как рабочую.
+
+⚠️ **Режим — переключателем, а не правкой кода**: режим области лежит в
+машинном конфиге областей (`mcode-project-areas.json`, поле `launch`), и его
+меняют в окне. Старый режим («свой десктоп») и режим «без окна» остаются на
+месте — круг просто их уважает.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+#: Стор программы «МиниГен» на машине (реестр агентов, очередь заданий).
+LOCAL = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui"
+#: Файл очереди заданий — **тот же**, что читает программа.
+TASKS_FILE = LOCAL / "agent-tasks.json"
+#: Файл блокировки (круг и программа пишут в один файл).
+LOCK_FILE = LOCAL / "agent-tasks.lock"
+
+#: Режимы запуска нитки — те же значения, что знает программа.
+MODE_DESKTOP = "desktop"
+MODE_TAB = "tab"
+MODE_HEADLESS = "headless"
+MODES = (MODE_DESKTOP, MODE_TAB, MODE_HEADLESS)
+
+#: Префикс слага агента круга (см. ADR-0011 в шапке модуля).
+FOREIGN_PREFIX = "fleet-"
+
+#: Статусы задания — те же, что у программы.
+STATUS_PENDING = "pending"
+STATUS_CLAIMED = "claimed"
+STATUS_RUNNING = "running"
+STATUS_DONE = "done"
+STATUS_FAILED = "failed"
+
+#: Сколько ждём, пока программа возьмёт задание (секунды).
+CLAIM_WAIT_S = 25.0
+#: Как часто смотрим статус задания (секунды).
+CLAIM_POLL_S = 0.4
+#: Зависшая блокировка (процесс убили) — забираем через столько.
+LOCK_STALE_S = 30.0
+
+
+# ──────────────────────────────────────────────────────── где живёт программа
+
+#: Ядро «МиниГена» — загружается один раз (как и в остальных модулях круга).
+_CORE = None
+
+
+def core():
+    """Ядро «МиниГена» — из этого же дерева (источник истины)."""
+    global _CORE
+    if _CORE is not None:
+        return _CORE
+    import importlib.util
+    tools = Path(__file__).resolve().parent.parent
+    if str(tools) not in sys.path:
+        sys.path.insert(0, str(tools))
+    spec = importlib.util.spec_from_file_location(
+        "minigen_core_fleet_launch", str(tools / "minigen_core.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _CORE = mod
+    return mod
+
+
+# ──────────────────────────────────────────────────────────── режим нитки
+
+def mode_for_area(area: str, default: str = MODE_HEADLESS) -> str:
+    """Режим запуска нитки в области: её собственный, иначе заданный.
+
+    ⚠️ Переключатель — **машинный** (поле `launch` в конфиге областей): его
+    меняют в окне, а не правкой кода. Если область своего режима не объявила —
+    берётся `default` (круг по умолчанию поднимает нитку **вкладкой**,
+    карусели смены — по-прежнему без окна, пока владелец не переключит).
+    """
+    slug = str(area or "").strip()
+    if not slug:
+        return default
+    try:
+        for item in core().areas():
+            if str(item.get("slug") or "") != slug:
+                continue
+            own = str(item.get("launch") or "").strip().lower()
+            return own if own in MODES else default
+    except Exception:  # noqa: BLE001 — конфиг не прочитан ⇒ режим по умолчанию
+        return default
+    return default
+
+
+def agent_slug(area: str) -> str:
+    """Слаг агента круга в области (`fleet-<область>`)."""
+    slug = str(area or "").strip()
+    if not slug:
+        return ""
+    return slug if slug.startswith(FOREIGN_PREFIX) else FOREIGN_PREFIX + slug
+
+
+def chat_key(area: str) -> str:
+    """Ключ переписки агента круга в области."""
+    slug = agent_slug(area)
+    return ("agent:%s" % slug) if slug else ""
+
+
+def prompt_id(text: str) -> str:
+    """Номер промта из текста задания («Промт КАРМАНА #464» → «464»)."""
+    import re
+    match = re.search(r"(?i)промт\s+кармана\s*#(\d{2,4})", str(text or ""))
+    return match.group(1) if match else ""
+
+
+# ────────────────────────────────────── реестр агентов программы (видимость)
+
+#: Реестр агентских чатов программы «МиниГен» (на машине, не в репозитории).
+AGENT_CHATS_FILE = LOCAL / "agent-chats.json"
+
+
+def _agent_chats_module():
+    """Модуль реестра программы (если программа установлена на машине)."""
+    import importlib.util
+    app = (Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+           / "Programs" / "МиниГен" / "app" / "bridge" / "minigen_agent_chats.py")
+    if not app.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("minigen_agent_chats_fleet",
+                                                      str(app))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001 — нет модуля ⇒ пишем сами, формат тот же
+        return None
+
+
+def _write_agent_entry(slug: str, title: str, area: str, repo: str,
+                       pid: int, mode: str) -> dict[str, Any]:
+    """Запасной путь: запись в реестр напрямую (тот же формат записи)."""
+    key = "agent:%s" % slug
+    items: list[dict[str, Any]] = []
+    try:
+        data = json.loads(AGENT_CHATS_FILE.read_text(encoding="utf-8"))
+        raw = data.get("chats") if isinstance(data, dict) else data
+        items = [i for i in (raw or []) if isinstance(i, dict)]
+    except (OSError, ValueError, TypeError):
+        items = []
+    entry = next((i for i in items if str(i.get("key") or "") == key), None)
+    if entry is None:
+        entry = {"key": key, "slug": slug, "started_at": int(time.time() * 1000)}
+        items.append(entry)
+    entry["title"] = title
+    entry["area"] = area
+    entry["repo"] = repo
+    entry["mode"] = mode
+    entry["pid"] = int(pid or 0)
+    entry["seen_at"] = int(time.time() * 1000)
+    try:
+        AGENT_CHATS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = AGENT_CHATS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": 1, "updated_at": int(time.time() * 1000),
+                                   "chats": items}, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        os.replace(str(tmp), str(AGENT_CHATS_FILE))
+    except OSError:
+        return {}
+    return entry
+
+
+def register(area: str, title: str = "", repo: str = "",
+             mode: str = MODE_HEADLESS, pid: int = 0) -> dict[str, Any]:
+    """Записать внешнего агента в реестр программы — его увидит владелец.
+
+    ⚠️ Ключ — `agent:fleet-<область>`: для программы такая запись **чужая**,
+    и её не переписывает никто, кроме круга (см. `minigen_agent_chats.py`).
+    """
+    slug = agent_slug(area)
+    if not slug:
+        return {}
+    mod = _agent_chats_module()
+    if mod is not None:
+        try:
+            if hasattr(mod, "add_foreign"):
+                entry = mod.add_foreign(slug, title=title, area=area, repo=repo,
+                                        mode=mode)
+            else:
+                entry = mod.add(slug, title=title, area=area, repo=repo, mode=mode)
+            if pid:
+                mod.set_runtime(slug, pid=pid)
+            return entry
+        except Exception:  # noqa: BLE001 — пишем сами, формат тот же
+            pass
+    return _write_agent_entry(slug, title, area, repo, pid, mode)
+
+
+def unregister(area: str) -> None:
+    """Убрать внешнего агента из реестра (работа закончилась)."""
+    slug = agent_slug(area)
+    if not slug:
+        return
+    mod = _agent_chats_module()
+    if mod is not None:
+        try:
+            mod.remove(mod.key_of(slug))
+            return
+        except Exception:  # noqa: BLE001 — убираем сами
+            pass
+    try:
+        data = json.loads(AGENT_CHATS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return
+    raw = data.get("chats") if isinstance(data, dict) else data
+    items = [i for i in (raw or []) if isinstance(i, dict)
+             and str(i.get("key") or "") != "agent:%s" % slug]
+    try:
+        AGENT_CHATS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = AGENT_CHATS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": 1, "updated_at": int(time.time() * 1000),
+                                   "chats": items}, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        os.replace(str(tmp), str(AGENT_CHATS_FILE))
+    except OSError:
+        pass
+
+
+# ────────────────────────────────────────────────────── очередь заданий
+
+def _lock_acquire(timeout: float = 5.0) -> bool:
+    """Взять блокировку файлом (O_EXCL) — как в программе."""
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        try:
+            LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+        try:
+            if LOCK_FILE.exists() and (time.time() - LOCK_FILE.stat().st_mtime) > LOCK_STALE_S:
+                LOCK_FILE.unlink()
+        except OSError:
+            pass
+        try:
+            fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except OSError:
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.05)
+            continue
+        try:
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return True
+
+
+def _lock_release() -> None:
+    try:
+        LOCK_FILE.unlink()
+    except OSError:
+        pass
+
+
+def load_tasks() -> list[dict[str, Any]]:
+    """Задания из очереди (пусто — файла нет или он битый)."""
+    try:
+        data = json.loads(TASKS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    items = data.get("tasks") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)
+            and str(item.get("id") or "")]
+
+
+def save_tasks(items: list[dict[str, Any]]) -> bool:
+    """Записать задания (атомарно)."""
+    payload = {"version": 1, "updated_at": int(time.time()), "tasks": list(items or [])}
+    tmp = TASKS_FILE.with_suffix(".tmp")
+    try:
+        TASKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(TASKS_FILE))
+        return True
+    except OSError:
+        try:
+            if tmp.is_file():
+                tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def enqueue(slug: str, area: str, repo: str, title: str, text: str,
+            key: str = "") -> dict[str, Any]:
+    """Положить задание в очередь программы (нитка вкладкой)."""
+    now = int(time.time())
+    task = {
+        "id": "%d-%s" % (now, uuid.uuid4().hex[:8]),
+        "slug": str(slug or "").strip(),
+        "area": str(area or slug or "").strip(),
+        "repo": str(repo or ""),
+        "title": str(title or slug or ""),
+        "text": str(text or ""),
+        "key": str(key or ""),
+        "mode": MODE_TAB,
+        "status": STATUS_PENDING,
+        "error": "",
+        "result": {},
+        "created_at": now,
+        "updated_at": now,
+    }
+    if not _lock_acquire():
+        return dict(task, status=STATUS_FAILED,
+                    error="очередь занята (запись занята другим процессом)")
+    try:
+        items = load_tasks()
+        items.append(task)
+        if not save_tasks(items[-40:]):
+            return dict(task, status=STATUS_FAILED, error="очередь не записана")
+    finally:
+        _lock_release()
+    return task
+
+
+def task_of(task_id: str) -> dict[str, Any]:
+    """Задание по id (пусто — нет)."""
+    for item in load_tasks():
+        if str(item.get("id") or "") == str(task_id or ""):
+            return item
+    return {}
+
+
+def status_of(task_id: str) -> str:
+    """Статус задания (пусто — задания нет)."""
+    item = task_of(task_id)
+    return str(item.get("status") or "").strip().lower()
+
+
+# ──────────────────────────────────────────────────────── подъём нитки
+
+def raise_tab(area: str, repo: str, title: str, text: str,
+              wait: float = CLAIM_WAIT_S) -> dict[str, Any]:
+    """Поднять нитку **вкладкой в «МиниГене»** (через очередь программы).
+
+    ⚠️ Возвращает `ok=True`, когда **нитка поднята** (программа взяла задание
+    и открыла вкладку), а не когда ход закончился: ход идёт в программе и
+    длится десятки секунд (совет специалистов + модель), а круг должен взять
+    следующий проект, не ожидая конца хода.
+    """
+    slug = agent_slug(area)
+    if not slug:
+        return {"ok": False, "error": "не указана область"}
+    if not str(text or "").strip():
+        return {"ok": False, "error": "в нитке нет текста задания"}
+    task = enqueue(slug, str(area or slug), str(repo or ""), str(title or slug),
+                   str(text), key=chat_key(area))
+    task_id = str(task.get("id") or "")
+    if not task_id:
+        return {"ok": False, "error": "задание не записано"}
+    deadline = time.time() + max(1.0, float(wait))
+    while time.time() < deadline:
+        status = status_of(task_id)
+        if status == STATUS_RUNNING:
+            return {"ok": True, "task_id": task_id, "key": chat_key(area),
+                    "slug": slug, "area": area, "mode": MODE_TAB}
+        if status == STATUS_DONE:
+            return {"ok": True, "task_id": task_id, "key": chat_key(area),
+                    "slug": slug, "area": area, "mode": MODE_TAB, "done": True}
+        if status == STATUS_FAILED:
+            item = task_of(task_id)
+            return {"ok": False, "task_id": task_id, "area": area,
+                    "error": str(item.get("error") or "программа не подняла нитку")}
+        time.sleep(CLAIM_POLL_S)
+    # ⚠️ Честно: программа не взяла задание — окна нет (или программа занята
+    # другим делом и не читает очередь). Нитка не поднята ⇒ откат.
+    return {"ok": False, "task_id": task_id, "area": area,
+            "error": "программа «МиниГен» не взяла задание (окна нет?)"}

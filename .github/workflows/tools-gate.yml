@@ -104,3 +104,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_rollout_check.py
       - name: Приёмка «переключатель режима запуска агента» (промт #283)
         run: python3 tools/minimax-project-areas/test_launch_modes.py
+      - name: Приёмка «нитка вкладкой в «МиниГене»» (промт #471)
+        run: python3 tools/minimax-project-areas/test_tab_launch_for_circle.py
