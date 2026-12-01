@@ -392,6 +392,28 @@ def _journal_facts(local: pathlib.Path) -> list:
     return facts
 
 
+def _latest_task_by_area(tasks: dict) -> dict:
+    """Живая очередь: последнее задание нитки вкладкой по каждой области."""
+    latest: dict = {}
+    for task in tasks.values():
+        area = str(task.get("area") or "")
+        if not area or str(task.get("mode") or "") != "tab":
+            continue
+        key = int(task.get("updated_at") or task.get("created_at") or 0)
+        if area not in latest or key > latest[area][0]:
+            latest[area] = (key, task)
+    return {area: item[1] for area, item in latest.items()}
+
+
+def _prompt_id_of_task(task: dict) -> int:
+    """Номер промта из заголовка задания («GONBA — промт #486»)."""
+    text = str(task.get("title") or "") + " " + str(task.get("text") or "")[:400]
+    for chunk in text.replace("#", " #").split():
+        if chunk.startswith("#") and chunk[1:].isdigit():
+            return int(chunk[1:])
+    return 0
+
+
 def live_check() -> int:
     """Живая проверка на машине: реальные состояния полос и реальная очередь.
 
@@ -488,8 +510,54 @@ def live_check() -> int:
                 print("      (в журнале нет записи о пропуске таймера — нитка ещё "
                       "не дожила до таймаута)")
 
-    # ── 3) что живой журнал уже записал сегодня ──
-    print("\n3) живой журнал за сегодня (нитка поднята вкладкой / промт возвращён "
+    # ── 3) завершившаяся нитка вкладкой: что делает код из репозитория ──
+    print("\n3) завершившаяся нитка вкладкой (живые задания из очереди программы):")
+    projects = {}
+    for cfg_path in sorted((fleet / "projects").glob("*.json")):
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        projects[str(cfg.get("area") or "")] = cfg
+    for area, task in sorted(_latest_task_by_area(tasks).items()):
+        status = str(task.get("status") or "")
+        if status not in ("done", "failed"):
+            continue
+        pid = _prompt_id_of_task(task)
+        cfg = projects.get(area) or {}
+        car.REPO = str(cfg.get("repo") or car.REPO)
+        car.PROJECT = str(cfg.get("section") or area)
+        car.LANES = [{"n": 1, "slug": area, "title": area,
+                      "folder": str(tmp), "queue": []}]
+        car.LOCAL = tmp
+        car.LOG = tmp / ("done-%s.log" % area)
+        car.fleet_launch = _ReadOnlyLaunch(car._fleet_launch())
+        # ⚠️ Проба **не архивирует** промты в КАРМАНе: архив — это запись во
+        # внешний канал, а проверка читает. Зачёт подтверждаем слитым PR.
+        car.karman_archive = lambda pid: False
+        ls = {"pending": pid, "queue": [], "done": [], "failed": [], "tries": {},
+              "cur": None, "dead_turn": "",
+              "tab": {"task_id": str(task.get("id") or ""), "key": "",
+                      "tab_key": "", "since": 0, "mode": "tab"}}
+        state = car.handle_lane(car.LANES[0], ls,
+                                {"status": "ok", "sessions": []}, time.time())
+        queue = [int(x) for x in (ls.get("queue") or [])]
+        done = [int(x) for x in (ls.get("done") or [])]
+        print("   %-10s задание %s, статус «%s», промт #%s ⇒ полоса: %s; "
+              "промт: %s; в очереди: %s"
+              % (area, str(task.get("id") or "")[:12], status, pid, state,
+                 "зачтён" if pid in done else "не зачтён", queue))
+        text = (tmp / ("done-%s.log" % area)).read_text(encoding="utf-8") \
+            if (tmp / ("done-%s.log" % area)).exists() else ""
+        why = [l for l in text.splitlines() if "не выполнен" in l or "выполнен" in l]
+        for line in why[-1:]:
+            print("      журнал: %s" % line.split("  ", 1)[-1])
+        if pid and queue.count(pid) > 1:
+            problems.append("область %s: промт #%d в очереди %d раз"
+                            % (area, pid, queue.count(pid)))
+
+    # ── 4) что живой журнал уже записал сегодня ──
+    print("\n4) живой журнал за сегодня (нитка поднята вкладкой / промт возвращён "
           "таймером):")
     for name, raised, reaped in _journal_facts(local):
         print("   %-16s поднято: %2d, возвращено таймером: %2d" % (name, raised, reaped))
