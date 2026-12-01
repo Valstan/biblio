@@ -1,4 +1,4 @@
-﻿"""МиниГен — сторож сессий: понимает, что с сессиями происходит, и оживляет те,
+"""МиниГен — сторож сессий: понимает, что с сессиями происходит, и оживляет те,
 которые встали. Плюс — ротация сессии, когда её контекст забит.
 
 Задача (заказ владельца 21.11.2026), дословно:
@@ -145,7 +145,7 @@ CONTEXT_ROTATE = 60      # backstop: НИЖЕ минимальной наблю�
                           #  страховка. Основной триггер — СОБЫТИЕ компактизации
                           #  (context_compaction_checkpoint_generated), процент — только
                           #  страховка снизу [G680].
-COMPACT_MARK = "context_compaction_checkpoint_generated"   # событие рантайма о сжатии
+COMPACT_MARK = core.COMPACT_MARK   # событие рантайма о сжатии
 COMPACT_WINDOW_MS = 6 * 3600 * 1000   # окно, в котором сжатие считается свежим
 CLOSE_TIMEOUT = 900       # сколько ждём корректного закрытия сессии, сек
 # ⚠️ Сброс сессии НА МЕСТЕ (заказ владельца 24.11): не открываем новую
@@ -217,20 +217,42 @@ def sessions_of(area_dir: Path) -> list:
         return []
     out = []
     try:
-        for r in core.rows(con, "select session_id, status, archived, session_kind, title, "
-                                  "workspace_dir, created_at_ms, updated_at_ms, error_code, "
-                                  "error_message, extra_data_json from local_runtime_sessions "
-                                  "order by updated_at_ms desc"):
+        for r in _session_rows(con):
             out.append({
                 "session_id": r[0], "status": r[1], "archived": bool(r[2]),
                 "kind": r[3], "title": r[4] or "", "workspace_dir": r[5] or "",
                 "created_at_ms": r[6] or 0, "updated_at_ms": r[7] or 0,
                 "error_code": r[8], "error_message": r[9] or "",
                 "extra": json.loads(r[10] or "{}"),
+                # ⚠️ Кто сессия: сессия Управляющего Мозга лежит как
+                # `session_kind='cron'`, `purpose='cron:mavis:…'` — по одному
+                # заголовку её не узнать (живой случай 01.12.2026).
+                "purpose": r[11] or "", "agent_name": r[12] or "",
             })
     finally:
         con.close()
     return out
+
+
+def _session_rows(con) -> list:
+    """Строки сессий области (с «кто сессия» — `purpose` и агент).
+
+    ⚠️ На старом рантайме (и в тестовых базах) колонок `purpose`/`agent_name`
+    нет ⇒ читаем прежний набор и подставляем пустые значения: сторож не
+    должен падать из-за отсутствующей колонки.
+    """
+    wide = ("select session_id, status, archived, session_kind, title, "
+            "workspace_dir, created_at_ms, updated_at_ms, error_code, "
+            "error_message, extra_data_json, purpose, agent_name "
+            "from local_runtime_sessions order by updated_at_ms desc")
+    narrow = ("select session_id, status, archived, session_kind, title, "
+              "workspace_dir, created_at_ms, updated_at_ms, error_code, "
+              "error_message, extra_data_json from local_runtime_sessions "
+              "order by updated_at_ms desc")
+    try:
+        return core.rows(con, wide)
+    except sqlite3.Error:
+        return [tuple(list(r) + ["", ""]) for r in core.rows(con, narrow)]
 
 
 def last_turn(con, session_id: str) -> dict:
@@ -426,52 +448,41 @@ def situation_token(verdict: dict) -> str:
 
 # ────────────────────────────────────────────────────────── вердикт
 
+def compaction_stats(area_dir: Path) -> dict:
+    """Счётчик сжатий по сессиям области.
+
+    Возвращает `{session_id: {"count": N, "turns": [...], "last_at": мс}}`:
+    сколько раз рантайм сжал контекст сессии (число **разных** `turn_id`).
+
+    ⚠️ Читает **всю** доступную историю часовых журналов (не три последних
+    файла и не окно в 6 часов): «сжимали уже много раз» должно быть видно и
+    на длинной истории. Разбор живёт в ядре (`core.compaction_counts`) —
+    его переиспользуют и сторож, и мост окна.
+    """
+    return core.compaction_counts(Path(str(area_dir or "")))
+
+
 def compacted_sessions(area_dir: Path, window_ms: int = COMPACT_WINDOW_MS) -> dict:
     """Сессии, которые рантайм недавно СЖАЛ (компактизация контекста).
 
     Источник — журнал рантайма области (`v2/observability/logs/runtime-*.log`):
-    `context_compaction_checkpoint_generated` и `beforeLlmCall replaced context
-    messages`.
+    `context_compaction_checkpoint_generated`.
 
     Почему это важно: после сжатия метрика заполнения падает до ~10 %, и сторож
     по «последнему ходу» никогда не увидит переполнения ⇒ сессия остаётся
     затушенной (а в замере 22.11 сводки не осталось вовсе: `summary_length: 0`).
     Сжатие надо ловить **событием**, а не процентом.
+
+    Форма прежняя: `{session_id: время последнего события}` — только сжатия
+    **свежие** (окно `window_ms`). Сколько всего сжатий было — считает
+    `compaction_stats()`.
     """
     out = {}
-    log_dir = area_dir / "v2" / "observability" / "logs"
-    if not log_dir.is_dir():
-        return out
-    try:
-        files = sorted(log_dir.glob("runtime-*.log"))[-3:]
-    except OSError:
-        return out
-    for f in files:
-        try:
-            raw = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for line in raw.splitlines():
-            if COMPACT_MARK not in line:
-                continue
-            m = re.search(r'"session_id":\s*"([^"]+)"', line)
-            ts = re.search(r"\[(\d\d):(\d\d):(\d\d)", line)
-            if not m:
-                continue
-            at = 0
-            if ts:
-                try:
-                    import datetime as _dt
-                    hh, mm, ss = (int(x) for x in ts.groups())
-                    now = core.now()
-                    at = int(now.replace(hour=hh, minute=mm, second=ss,
-                                         microsecond=0).timestamp() * 1000)
-                except Exception:  # noqa: BLE001
-                    at = 0
-            sid = m.group(1)
-            if at and (core.now_ms() - at) > window_ms:
-                continue
-            out[sid] = max(out.get(sid, 0), at)
+    now = core.now_ms()
+    for sid, rec in compaction_stats(area_dir).items():
+        at = int((rec or {}).get("last_at") or 0)
+        if at and (now - at) <= window_ms:
+            out[sid] = at
     return out
 
 
@@ -547,7 +558,8 @@ def revive_confirmation(verdict: dict, pending: dict) -> str:
 def classify(area: dict, sess: dict, con, compacted: dict = None) -> dict:
     """Вердикт по сессии: что с ней и надо ли что-то делать."""
     sid = sess["session_id"]
-    compacted = compacted or {}
+    compacted = (compacted if compacted is not None
+                 else compaction_stats(area.get("dir") or ""))
     turn = last_turn(con, sid)
     outcome = terminal_outcome(con, sid)
     last_msg = last_message(con, sid)
@@ -577,6 +589,9 @@ def classify(area: dict, sess: dict, con, compacted: dict = None) -> dict:
         "session_id": sid, "title": sess["title"][:70], "status": sess["status"],
         "archived": sess["archived"], "kind": sess["kind"], "verdict": "непонятно",
         "reason": "", "fill": fill.get("fill"), "turn_status": turn.get("status"),
+        # ⚠️ Кто сессия — нужно дальше по цепочке (паспорт надзора для
+        # Управляющего): по одному заголовку её не узнать.
+        "purpose": sess.get("purpose") or "", "agent_name": sess.get("agent_name") or "",
         "updated_at_ms": sess["updated_at_ms"], "broken_kids": len(kids),
         "last_text": (last_msg.get("text") or "")[:400],
         # ⚠️ ПРОМТ КАРМАНА #184, п. 4: управляющий должен видеть **текст
@@ -607,19 +622,55 @@ def classify(area: dict, sess: dict, con, compacted: dict = None) -> dict:
         v["verdict"] = "готова"
         v["reason"] = "сессия архивирована (работа закрыта)"
         return v
+    # ⚠️ Счётчик сжатий (заказ владельца 01.12.2026): сколько раз рантайм
+    # сжал контекст сессии — по **всей** истории журналов (не по трём
+    # последним файлам). Считаем **разные** `turn_id`: одно сжатие журнал
+    # пишет дважды (фазы `initial` и `iteration` при одном `turn_id`).
+    stat = compacted.get(sid) or {}
+    if isinstance(stat, int):
+        stat = {"count": 1, "turns": [], "last_at": stat}
+    count = int(stat.get("count") or 0)
+    last_at = int(stat.get("last_at") or 0)
+    limit = core.compact_limit_of(area)
+    v["compaction_count"] = count
+    v["compact_limit"] = limit
+    #: порог превышен ⇒ сессию пора переносить в новую (правило владельца).
+    over = bool(limit and count >= limit)
+    v["compact_overflow"] = over
+    if count:
+        v["compaction"] = {"count": count,
+                           "turns": list(stat.get("turns") or [])[:20],
+                           "event_at": last_at, "last_at": last_at,
+                           "marker": COMPACT_MARK}
+    # ⚠️ Сессия «Управляющего»: автомат её не оживляет, не сбрасывает и не
+    # ротирует (промт #174). Но **порог сжатий** — правило владельца
+    # (01.12.2026): скомпактизированную много раз сессию Управляющего тоже
+    # надо перезапустить, иначе в ней копится мусор старых сжатий.
+    manager = core.is_manager_session(sess)
+    if manager:
+        v["is_manager"] = True
+        if over:
+            if turn.get("status") == "accepted" and not turn.get("completed_at_ms"):
+                v["verdict"] = "работает"
+                v["reason"] = ("сессия Управляющего сжата %d раз (порог %d), но ход "
+                               "ещё идёт — перезапуск после его конца"
+                               % (count, limit))
+            else:
+                v["verdict"] = "скомпактилась"
+                v["reason"] = ("сессия Управляющего скомпактизировалась %d раз "
+                               "(порог %d) — её пора перезапустить: в старом "
+                               "контексте копится мусор сжатых сессий"
+                               % (count, limit))
+            return v
     if sess["kind"] != "conversation":
         return v                      # задачи и субагенты — не наши разговоры
     if is_probe(con, sess):
         v["verdict"] = "проба"
         v["reason"] = "служебная сессия-проба лечащего"
         return v
-    # ⚠️ ПРОМТ #174 (п. 4): сессия «Управляющего» (заголовок вида
-    # «ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — …») — автомат её не оживляет, не сбрасывает
-    # и не ротирует. Отдельный вердикт — видно и в окне, и в отчёте.
-    if core.is_manager_title(sess.get("title") or ""):
+    if manager:
         v["verdict"] = "управляющий"
         v["reason"] = "сессия Управляющего — автомат её не трогает"
-        v["is_manager"] = True
         return v
 
     # 1) Отказ провайдера по очкам — лечит лечащий, мы не лезем.
@@ -689,11 +740,19 @@ def classify(area: dict, sess: dict, con, compacted: dict = None) -> dict:
 
     # 4) Ход завершён — смотрим, закончена ли работа.
     if turn.get("status") == "completed" or outcome == "completed":
+        # ⚠️ Порог сжатий (правило владельца 01.12.2026): скомпактизировались
+        # много раз ⇒ сессию завершаем и открываем новую, продолжив нитку.
+        if over:
+            v["verdict"] = "скомпактилась"
+            v["reason"] = ("рантайм сжал контекст %d раз (порог %d) — сессия дальше "
+                           "«тупеет», пора перенести нитку в новую сессию"
+                           % (count, limit))
+            return v
         if compacted.get(sid):
             v["verdict"] = "скомпактилась"
-            v["reason"] = ("рантайм сжал контекст (%s) — сессия дальше «тупеет», "
-                           "нужно корректно закрыть и открыть новую" % COMPACT_MARK)
-            v["compaction"] = {"event_at": compacted.get(sid), "marker": COMPACT_MARK}
+            v["reason"] = ("рантайм сжал контекст (%s, сжатий: %d) — сессия дальше "
+                           "«тупеет», нужно корректно закрыть и открыть новую"
+                           % (COMPACT_MARK, count))
             return v
         peak = context_peak(con, sid)
         # Окно контекста — из context_fill() (там оно и считается);
@@ -1280,6 +1339,29 @@ def first_user_message(con, session_id: str) -> str:
     return (data.get("msg_content") or "").strip()
 
 
+def area_threads(con, limit: int = 20) -> list:
+    """Нити области (разговорные сессии) — круг надзора Управляющего.
+
+    ⚠️ Только **неархивные** разговорные сессии: задачи, субагенты и
+    пробы — не нити, за которыми следит Управляющий.
+    """
+    if con is None:
+        return []
+    out = []
+    try:
+        rows = core.rows(con, "select session_id, status, title, updated_at_ms "
+                               "from local_runtime_sessions "
+                               "where coalesce(archived,0)=0 "
+                               "and coalesce(session_kind,'conversation')='conversation' "
+                               "order by updated_at_ms desc limit ?", (limit,))
+    except sqlite3.Error:
+        return out
+    for r in rows:
+        out.append({"session_id": (r[0] or "")[:12], "status": r[1] or "",
+                    "title": (r[2] or "")[:70], "updated_at_ms": r[3] or 0})
+    return out
+
+
 def session_context(con, sess: dict, folder: str) -> dict:
     """Что известно о нитке из рантайма: задание, сводка, handoff."""
     sid = sess.get("session_id") or ""
@@ -1291,7 +1373,15 @@ def session_context(con, sess: dict, folder: str) -> dict:
         "handoff_path": path,
         "handoff": text,
         "area_brief": area_brief_of(folder),
+        # круг надзора (для сессии Управляющего): нити области
+        "threads": area_threads(con),
     }
+
+
+def compaction_count_of(area: dict, session_id: str) -> int:
+    """Сколько раз рантайм сжал контекст этой сессии (по всей истории)."""
+    stats = compaction_stats(area.get("dir") or "")
+    return int((stats.get(session_id) or {}).get("count") or 0)
 
 
 def thread_passport(area: dict, sess: dict, save: bool = False) -> dict:
@@ -1300,6 +1390,11 @@ def thread_passport(area: dict, sess: dict, save: bool = False) -> dict:
     Паспорт собирается из рантайма (задание, сводка, handoff) и из git
     (репозиторий, ветка, worktree, файлы нитки, открытые PR). Лежит **на
     диске машины, вне репозитория** (D-038) и переживает перезапуск окна.
+
+    ⚠️ Для сессии **Управляющего** паспорт другой — **надзора** (область,
+    круг, что сделано, что дальше): паспорт нитки репозитория для него не
+    годится (заказ владельца 01.12.2026 — «сессию Управляющего тоже надо
+    обновлять и перезапускать»).
     """
     folder = str(sess.get("workspace_dir") or area.get("folder") or "")
     con = core.connect(core.area_db(area["dir"]))
@@ -1309,7 +1404,11 @@ def thread_passport(area: dict, sess: dict, save: bool = False) -> dict:
     finally:
         if con:
             con.close()
-    passport = thread.build_passport(area, sess, context)
+    if core.is_manager_session(sess):
+        context["compaction_count"] = compaction_count_of(area, sess.get("session_id"))
+        passport = thread.build_supervision_passport(area, sess, context)
+    else:
+        passport = thread.build_passport(area, sess, context)
     if context.get("area_brief"):
         passport["area_brief"] = context["area_brief"]
     if save:
@@ -1395,6 +1494,11 @@ def treatment_facts(area: dict, sess: dict, verdict: dict, passport: dict,
         "last_output": (verdict.get("last_output") or "")[:4000],
         "session_closed": bool(verdict.get("closed")),
         "compaction": verdict.get("compaction") or {},
+        # ⚠️ Счётчик сжатий — правило владельца (01.12.2026): решение
+        # «новая_сессия» принимается **осознанно** (модель видит, сколько раз
+        # рантайм сжимал контекст, и какой порог задан).
+        "compaction_count": int(verdict.get("compaction_count") or 0),
+        "compact_limit": int(verdict.get("compact_limit") or 0),
         "context": verdict.get("context") or {"fill": verdict.get("fill"),
                                               "peak_fill": verdict.get("peak_fill")},
         "last_turn": verdict.get("last_turn") or {},
@@ -1582,7 +1686,13 @@ def apply_decision(area: dict, sess: dict, verdict: dict, decision: dict,
         # выше уже закрыта и архивирована, то есть порядок «архив старой →
         # новая» соблюдён. Право на исключение есть только у решения
         # «Управляющего» (правило-фолбэк перенос нитки не выбирает).
-        by_decision = str(decision.get("source") or "") == "Управляющий"
+        #
+        # ⚠️ Исключение — **правило владельца о пороге сжатий** (01.12.2026):
+        # перенос по этому правилу — тоже санкционированное действие (старая
+        # сессия уже архивирована), иначе «пора перезапустить» никогда бы не
+        # исполнилось.
+        by_decision = (str(decision.get("source") or "") == "Управляющий"
+                       or bool(decision.get("forced")))
         # ⚠️ ПРОМТ КАРМАНА #177 (п. 6): нитка должна **продвигаться**. Если с
         # прошлого переноса нового «сделано» не появилось (та же сводка) —
         # новая сессия не поднимается: иначе нитка крутится вхолостую (сессия
@@ -1652,7 +1762,12 @@ def treat_session(area: dict, sess: dict, verdict: dict, state: dict,
                            "source": decision.get("source"),
                            "reason": decision.get("reason"),
                            "instruction": decision.get("instruction"),
-                           "model_why": decision.get("model_why", "")}
+                           "model_why": decision.get("model_why", ""),
+                           # ⚠️ Правило порога сжатий (заказ владельца
+                           # 01.12.2026): «принудительно» — видно, что решение
+                           # приняло правило, а не воля модели.
+                           "forced": bool(decision.get("forced")),
+                           "model_action": decision.get("model_action", "")}
     # ⚠️ Промт #184, п. 2: кто принял решение и кто исполнил — словами.
     source = str(decision.get("source") or "")
     report["decided_by"] = ROLE_MANAGER if source == ROLE_MANAGER else ROLE_RULE
@@ -1712,10 +1827,14 @@ def survey(area: dict, state: dict) -> list:
     if not con:
         return []
     out = []
-    compacted = compacted_sessions(area["dir"])
+    compacted = compaction_stats(area["dir"])
     try:
         for sess in sessions_of(area["dir"]):
-            if sess["kind"] != "conversation":
+            # ⚠️ Сессия Управляющего видна сторожу **всегда** — даже когда её
+            # вид в базе «cron» (живой случай 01.12.2026: сессия Управляющего
+            # Мозга лежит как `session_kind='cron'`). Раньше она выпадала из
+            # разбора, и её сжатия не считал никто.
+            if sess["kind"] != "conversation" and not core.is_manager_session(sess):
                 continue
             if sess["updated_at_ms"] and core.now_ms() - sess["updated_at_ms"] < 5 * 60 * 1000:
                 pass  # свежая сессия — всё равно показываем, но не трогаем
@@ -1842,6 +1961,10 @@ def act(area: dict, verdicts: list, state: dict, dry_run: bool = False) -> list:
                                 "action": "работа завершена — решение «Управляющего» (сухой прогон)"})
                 continue
             sess = {"session_id": v["session_id"], "title": v["title"],
+                    "kind": v.get("kind") or "",
+                    "purpose": v.get("purpose") or "",
+                    "agent_name": v.get("agent_name") or "",
+                    "is_manager": bool(v.get("is_manager")),
                     "workspace_dir": v.get("workspace_dir") or area.get("folder", "")}
             rep = treat_session(area, sess, v, state)
             state["decision"][v["session_id"]] = {"at": int(time.time()), "sig": sig}
@@ -1901,6 +2024,10 @@ def act(area: dict, verdicts: list, state: dict, dry_run: bool = False) -> list:
             last = (state.get("decision") or {}).get(v["session_id"]) or {}
             prev = last.get("decision") if isinstance(last, dict) else None
             sess = {"session_id": v["session_id"], "title": v["title"],
+                    "kind": v.get("kind") or "",
+                    "purpose": v.get("purpose") or "",
+                    "agent_name": v.get("agent_name") or "",
+                    "is_manager": bool(v.get("is_manager")),
                     "workspace_dir": v.get("workspace_dir") or area.get("folder", "")}
             if prev and prev.get("action") == thread.CONTINUE:
                 rep = treat_session(area, sess, v, state, decision=prev)
@@ -1994,6 +2121,10 @@ def act(area: dict, verdicts: list, state: dict, dry_run: bool = False) -> list:
                                           "изменилась — не трогаем"})
                 continue
             sess = {"session_id": v["session_id"], "title": v["title"],
+                    "kind": v.get("kind") or "",
+                    "purpose": v.get("purpose") or "",
+                    "agent_name": v.get("agent_name") or "",
+                    "is_manager": bool(v.get("is_manager")),
                     "workspace_dir": v.get("workspace_dir") or area.get("folder", "")}
             rep = treat_session(area, sess, v, state)
             state.setdefault("decision", {})[v["session_id"]] = {"at": int(time.time()),

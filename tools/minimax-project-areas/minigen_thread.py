@@ -170,6 +170,8 @@ def passport_pointer(passport: dict[str, Any], path: str = "") -> str:
     по себе достаточным, чтобы нитка не потерялась (имя нитки, где тело,
     где работать, что делать).
     """
+    if (passport or {}).get("kind") == "supervision":
+        return supervision_pointer(passport, path)
     thread_id = str(passport.get("thread_id") or "") or "нитка"
     work = str(passport.get("worktree") or "")
     branch = str(passport.get("branch") or "")
@@ -458,7 +460,14 @@ def work_fingerprint(passport: dict[str, Any]) -> str:
 
     Пустой отпечаток — сравнивать нечего (репозитория нет) ⇒ кружение не
     блокируем.
+
+    ⚠️ Для сессии Управляющего отпечаток **свой** (`fingerprint` в паспорте
+    надзора): у надзора нет нитки (ветки, коммитов), и перенос Управляющего
+    не должен упираться в проверку «продвинулась ли работа».
     """
+    custom = str((passport or {}).get("fingerprint") or "")
+    if custom:
+        return custom
     commits = [str(c or "") for c in (passport.get("commits") or [])][:8]
     prs = sorted(str((p or {}).get("number") or "")
                  for p in (passport.get("prs") or []) if isinstance(p, dict))
@@ -571,6 +580,117 @@ def enrich_with_prs(passport: dict[str, Any]) -> dict[str, Any]:
     return passport
 
 
+def build_supervision_passport(area: dict[str, Any], sess: dict[str, Any],
+                               context: dict[str, Any]) -> dict[str, Any]:
+    """Паспорт **надзора** — для сессии Управляющего.
+
+    ⚠️ Паспорт нитки (репозиторий, ветка, worktree, PR) для Управляющего
+    **не годится**: Управляющий не ведёт нитку в репозитории, он надзирает
+    за областью. Поэтому у него другой паспорт: **область, круг надзора,
+    что сделано, что дальше**.
+
+    Перенёс его — заказ владельца 01.12.2026: «сессию Управляющего тоже надо
+    обновлять и перезапускать для очистки от старого мусора скомпактизированных
+    сессий».
+    """
+    slug = str(area.get("slug") or "")
+    folder = str(area.get("folder") or "")
+    done = str(context.get("last_final") or "").strip()
+    return {
+        "version": 1,
+        "kind": "supervision",
+        "thread_id": "manager::%s" % slug,
+        "session_id": str(sess.get("session_id") or ""),
+        "area": slug,
+        "area_title": str(area.get("title") or slug),
+        "created_at": _now(),
+        "updated_at": _now(),
+        # Управляющий работает в папке области, а не в чужом worktree.
+        "repo": folder,
+        "branch": "",
+        "worktree": folder,
+        "worktrees": [],
+        "files": [],
+        "commits": [],
+        "prs": [],
+        "done": redact(done)[:4000],
+        "left": redact(str(context.get("left") or ""))[:4000],
+        "criteria": redact(str(context.get("criteria") or ""))[:4000],
+        "task": redact(str(context.get("task") or ""))[:4000],
+        # круг надзора: бриф области + нити, которые под надзором
+        "scope": redact(str(context.get("area_brief") or ""))[:4000],
+        "threads": context.get("threads") or [],
+        "handoff_path": str(context.get("handoff_path") or ""),
+        # сколько раз прежняя сессия сжала контекст — ради этого её перезапустили
+        "compaction_count": int(context.get("compaction_count") or 0),
+        "merged": False,
+        "branch_exists": False,
+        "ahead": 0,
+        "behind": 0,
+        "rule": FOREIGN_TREES_RULE,
+        # ⚠️ Отпечаток «продвижения работы» для надзора: нитки (git) тут нет,
+        # а перенос Управляющего не должен упираться в проверку «продвинулась
+        # ли нитка» — новый надзор начинается с нуля.
+        "fingerprint": "manager:%s:%s:%s" % (slug, sess.get("session_id") or "",
+                                             context.get("compaction_count") or 0),
+    }
+
+
+def supervision_pointer(passport: dict[str, Any], path: str = "") -> str:
+    """Первая строка переноса надзора — **одна строка**.
+
+    ⚠️ Она начинается с маркера «ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО» — по нему рантайм
+    озаглавливает новую сессию, и она снова узнаётся как сессия Управляющего
+    (иначе новая сессия была бы обычной ниткой, а её снова нечем было бы
+    перезапустить).
+    """
+    slug = str(passport.get("area") or "") or "область"
+    parts = ["ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — надзор за областью %s "
+             "(перенос сессии после сжатий контекста)" % slug]
+    if path:
+        parts.append("— тело паспорта в файле: %s" % path)
+    else:
+        parts.append("— тело паспорта в живой базе: %s" % passport_path())
+    parts.append("— прочитай тело и продолжи надзор, не начинай новую тему")
+    return " ".join(parts)
+
+
+def supervision_passport_text(passport: dict[str, Any], instruction: str = "",
+                               pointer: str = "") -> str:
+    """Паспорт надзора — текстом (его получает новая сессия Управляющего)."""
+    parts = [pointer or ("ПАСПОРТ НАДЗОРА (перенос сессии Управляющего): область %s"
+                         % (passport.get("area") or "—")), ""]
+    parts += ["Область: %s (%s)" % (passport.get("area_title") or "—",
+                                    passport.get("area") or "—"),
+              "Рабочая папка: %s" % (passport.get("worktree") or "—")]
+    if int(passport.get("compaction_count") or 0):
+        parts.append("Сжатий контекста у прежней сессии: %d — её перезапустили, "
+                     "чтобы убрать старый мусор сжатий."
+                     % int(passport.get("compaction_count") or 0))
+    if passport.get("scope"):
+        parts += ["", "Круг надзора (бриф области):", str(passport.get("scope"))]
+    threads = passport.get("threads") or []
+    if threads:
+        parts += ["", "Нити области (что под надзором):"]
+        for item in threads:
+            if not isinstance(item, dict):
+                continue
+            parts.append("- %s (%s) — %s" % (item.get("title") or "—",
+                                             item.get("session_id") or "",
+                                             item.get("status") or ""))
+    if passport.get("done"):
+        parts += ["", "Что сделано (вывод прежней сессии):",
+                  str(passport.get("done"))]
+    if passport.get("left"):
+        parts += ["", "Что дальше:", str(passport.get("left"))]
+    if passport.get("criteria"):
+        parts += ["", "Критерии приёмки:", str(passport.get("criteria"))]
+    parts += ["", "ПРАВИЛО: " + FOREIGN_TREES_RULE]
+    if instruction:
+        parts += ["", "РЕШЕНИЕ «УПРАВЛЯЮЩЕГО»: %s" % instruction]
+    return "\n".join(parts)
+
+
 def passport_text(passport: dict[str, Any], instruction: str = "",
                   pointer: str = "") -> str:
     """Паспорт нитки — текстом (его получает новая сессия).
@@ -578,6 +698,9 @@ def passport_text(passport: dict[str, Any], instruction: str = "",
     `pointer` — первая строка: адрес тела паспорта (одна строка ⇒ переживает
     обрезку cmd.exe). Если её не дали — начинаем со старого заголовка.
     """
+    if (passport or {}).get("kind") == "supervision":
+        return supervision_passport_text(passport, instruction=instruction,
+                                         pointer=pointer)
     parts = [pointer or "ПАСПОРТ НИТКИ (перенос сессии):", ""]
     parts += ["Репозиторий: %s" % (passport.get("repo") or "—"),
               "Ветка: %s" % (passport.get("branch") or "—"),
@@ -689,6 +812,7 @@ def fallback_decision(facts: dict[str, Any]) -> dict[str, Any]:
 
     ⚠️ Правило **не требует завершать сессию без отчёта о выполнении** —
     это главное требование промта #172:
+    - **порог сжатий превышен** ⇒ перенос нитки (правило владельца 01.12.2026);
     - есть отчёт о выполнении ⇒ работа закончена ⇒ «завершать»;
     - отчёта нет ⇒ «продолжать» (продолжить работу по нитке). Перенос нитки
       без решения «Управляющего» не делаем: это большее действие, чем может
@@ -700,6 +824,17 @@ def fallback_decision(facts: dict[str, Any]) -> dict[str, Any]:
     дольше этого без отчёта, переносится правилом (паспорт → архив → новая
     сессия) — то есть нитка не стоит вечно. 0 = предел выключен.
     """
+    over, why = compaction_overflow(facts)
+    if over:
+        count = int((facts or {}).get("compaction_count") or 0)
+        limit = int((facts or {}).get("compact_limit") or 0)
+        return {"ok": True, "action": NEW_SESSION,
+                "instruction": ("Контекст сжимали %d раз (порог %d) — переноси нитку: "
+                                "паспорт, архив, новая сессия в своей ветке."
+                                % (count, limit)),
+                "reason": ("правило владельца: %s — переносим нитку" % why),
+                "forced": True,
+                "source": "правило"}
     has_report = bool((facts or {}).get("has_report"))
     if has_report:
         return {"ok": True, "action": FINISH, "instruction":
@@ -725,6 +860,51 @@ def fallback_decision(facts: dict[str, Any]) -> dict[str, Any]:
             "source": "правило"}
 
 
+def compaction_overflow(facts: dict[str, Any]) -> tuple[bool, str]:
+    """Превышен ли порог сжатий контекста: (да/нет, «сжатий N (порог M)»).
+
+    ⚠️ Это **правило владельца** (заказ 01.12.2026): «сессия уже пару раз
+    компактизировалась и наверно пора уже эту сессию завершать и открывать
+    новую и продолжать нитку разработки или управления». Правило — не совет
+    модели: даже если модель ответит «продолжать», порог reached ⇒ сессия
+    переносится (а факт «сжатий: N» модель всё равно видит — решение
+    принимается осознанно).
+    """
+    count = int((facts or {}).get("compaction_count") or 0)
+    limit = int((facts or {}).get("compact_limit") or 0)
+    why = "сжатий %d (порог %d)" % (count, limit)
+    if limit > 0 and count >= limit:
+        return True, why
+    return False, why
+
+
+def force_compaction_rule(out: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
+    """Правило порога сжатий поверх решения модели (если модель решила иначе).
+
+    Возвращает то же решение, но с действием «новая_сессия» — и с честной
+    пометкой, что решение было **принудительным** (в отчёте видно и что
+    решила модель, и что порог всё равно сработал).
+    """
+    over, why = compaction_overflow(facts)
+    if not over or out.get("action") == NEW_SESSION:
+        return out
+    count = int((facts or {}).get("compaction_count") or 0)
+    limit = int((facts or {}).get("compact_limit") or 0)
+    model_action = str(out.get("action") or "")
+    model_reason = str(out.get("reason") or "")
+    out["model_action"] = model_action
+    out["action"] = NEW_SESSION
+    out["forced"] = True
+    out["reason"] = ("правило владельца: %s — сессию переносим в новую "
+                     "(решение модели было «%s»%s)"
+                     % (why, model_action,
+                        (": " + model_reason) if model_reason else ""))
+    out["instruction"] = ("Контекст сжимали %d раз (порог %d) — перенеси нитку: "
+                          "паспорт, архив старой сессии, новая сессия с паспортом."
+                          % (count, limit))
+    return out
+
+
 def decide(facts: dict[str, Any], area: str = "",
            allow_model: bool = True) -> dict[str, Any]:
     """Решение о лечении: сначала «Управляющий», потом правило-фолбэк."""
@@ -733,7 +913,7 @@ def decide(facts: dict[str, Any], area: str = "",
         if answer.get("ok") and answer.get("action") in ACTIONS:
             out = dict(answer)
             out["source"] = "Управляющий"
-            return out
+            return force_compaction_rule(out, facts)
         reason = str(answer.get("why") or "ответ не по схеме")
         fallback = fallback_decision(facts)
         fallback["model_why"] = reason

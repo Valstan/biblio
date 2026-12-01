@@ -529,6 +529,16 @@ def net_config() -> dict:
     }
 
 
+def _int_or(value, default: int) -> int:
+    """Значение конфига — целое число (битое значение ⇒ дефолт)."""
+    try:
+        if value is None or value == "":
+            return int(default)
+        return int(value)
+    except (TypeError, ValueError):
+        return int(default)
+
+
 def areas() -> list:
     """Области из конфига проектов: slug, каталог данных, рабочая папка."""
     data = read_state(CONFIG)
@@ -551,6 +561,11 @@ def areas() -> list:
             "autoheal": AUTOHEAL_ALWAYS,
             # водитель сессий проекта (промт КАРМАНА #174): "" ⇒ по правилу
             "driver": str(p.get("driver") or "").strip().lower(),
+            # ⚠️ Порог числа сжатий контекста, после которого сессию
+            # переносят в новую (заказ владельца 01.12.2026). Значение —
+            # **конфигурация** (поле `compactLimit` в конфиге проектов), а не
+            # константа в коде: 0 ⇒ выключено, пусто ⇒ дефолт ядра (2).
+            "compact_limit": _int_or(p.get("compactLimit"), COMPACT_ROTATE_LIMIT),
             # ⚠️ Режим запуска агента (промт КАРМАНА #283): "" ⇒ режим по
             # умолчанию (настройка машины). Поле — **машинное**: конфиг областей
             # живёт только на этой машине (канон владельца 27.11).
@@ -627,6 +642,36 @@ DRIVER_TITLES = {
 #: заголовок «ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — …» (внешний агент, созданный
 #: владельцем), а водитель — это **кто водит сессиями** области.
 MANAGER_MARKERS = ("ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО",)
+#: Сессия **планировщика Мозга** (`purpose = cron:mavis:…`) — тоже Управляющий.
+#:
+#: ⚠️ Живой случай 01.12.2026: сессия Управляющего Мозга («Ночная смена —
+#: супервизор») в базе рантайма лежит как `session_kind='cron'`,
+#: `purpose='cron:mavis:…'`, и маркера «ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО» в её
+#: заголовке нет ⇒ раньше она выпадала из разбора сторожа **дважды** (по виду
+#: сессии и по заголовку), и её сжатия не считал никто.
+MANAGER_PURPOSE_PREFIX = "cron:mavis:"
+#: Агент Мозга («Управляющий») — по имени агента в сессии.
+MANAGER_AGENT_NAMES = ("mavis",)
+
+
+def is_manager_session(sess: dict) -> bool:
+    """Сессия «Управляющего» — и по заголовку, и по планировщику Мозга.
+
+    ⚠️ Не путать с водителем «Внешнее управление»: сессия Управляющего —
+    это **чья-то сессия** (заголовок «ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — …» либо
+    сессия планировщика Мозга), а водитель — это «кто водит сессиями
+    области». Разные вещи (см. `driver_of`).
+    """
+    blob = sess or {}
+    if blob.get("is_manager"):
+        return True
+    if is_manager_title(str(blob.get("title") or "")):
+        return True
+    if str(blob.get("purpose") or "").startswith(MANAGER_PURPOSE_PREFIX):
+        return True
+    agent = str(blob.get("agent_name") or "").strip().lower()
+    return bool(agent) and agent in MANAGER_AGENT_NAMES
+
 
 
 def is_manager_title(title: str) -> bool:
@@ -920,6 +965,164 @@ def set_compaction_trigger(area_dir: Path, fraction: float) -> dict:
     except OSError as exc:
         return {"ok": False, "why": "не записалось: %s" % exc}
     return {"ok": True, "changed": True, "trigger": fraction}
+
+
+# ──────────────────────────────────────── счётчик сжатий контекста (сессии)
+
+#: Событие рантайма о сжатии контекста сессии (компактизации).
+COMPACT_MARK = "context_compaction_checkpoint_generated"
+#: Порог числа сжатий, после которого сессию пора переносить в новую
+#: (заказ владельца 01.12.2026: «сессия уже пару раз компактизировалась и
+#: наверно пора уже эту сессию завершать и открывать новую»).
+#:
+#: ⚠️ Значение — **конфигурация** области (поле `compactLimit` в конфиге
+#: проектов), а не константа в коде: порог меняет владелец, а программа
+#: обязана подхватывать его без правки кода. Этот дефолт — только запасное
+#: значение, когда поле не задано.
+COMPACT_ROTATE_LIMIT = 2
+#: Кэш разбора журналов по области: {каталог: {"files": {имя: (size, mtime,
+#: события)}}} — перечитываются только изменившиеся файлы (журналы растут).
+_COMPACT_CACHE: dict[str, dict] = {}
+
+
+def compact_limit_of(area: dict) -> int:
+    """Порог числа сжатий для области (0 — правило выключено)."""
+    try:
+        value = int((area or {}).get("compact_limit") or 0)
+    except (TypeError, ValueError):
+        value = 0
+    return value if value > 0 else COMPACT_ROTATE_LIMIT
+
+
+def _log_hour_ms(name: str) -> int:
+    """`runtime-YYYYMMDDHH.log` → начало часа файла в мс (0 — имя не разобрали)."""
+    m = re.match(r"^runtime-(\d{10})\.log$", name or "")
+    if not m:
+        return 0
+    try:
+        moment = datetime.strptime(m.group(1), "%Y%m%d%H").replace(tzinfo=mtime.MSK)
+    except ValueError:
+        return 0
+    return int(moment.timestamp() * 1000)
+
+
+def _compaction_events(data: bytes, hour_ms: int) -> list:
+    """События сжатия из байтов журнала: [{session_id, turn_id, at}].
+
+    ⚠️ Ищем по **байтам** (`bytes.find`), а не построчно: журналы области —
+    десятки мегабайт, и построчный разбор всего файла на каждый проход
+    сторожа — лишняя работа.
+    """
+    mark = COMPACT_MARK.encode("utf-8")
+    out: list = []
+    pos = 0
+    index = 0
+    while True:
+        idx = data.find(mark, pos)
+        if idx < 0:
+            break
+        pos = idx + len(mark)
+        index += 1
+        start = data.rfind(b"\n", 0, idx) + 1
+        end = data.find(b"\n", idx)
+        if end < 0:
+            end = len(data)
+        line = data[start:end].decode("utf-8", "replace")
+        sid = re.search(r'"session_id"\s*:\s*"([^"]+)"', line)
+        if not sid:
+            continue
+        turn = re.search(r'"turn_id"\s*:\s*"([^"]+)"', line)
+        at = 0
+        ts = re.search(r"\[(\d\d):(\d\d):(\d\d)", line)
+        if ts:
+            hh, mm, ss = (int(x) for x in ts.groups())
+            if hour_ms:
+                base = datetime.fromtimestamp(hour_ms / 1000, mtime.MSK)
+                at = int(base.replace(hour=hh, minute=mm, second=ss,
+                                     microsecond=0).timestamp() * 1000)
+            else:
+                # Имя файла не разобрали (нестандартный журнал) ⇒ дата «сегодня»,
+                # как это делал прежний разбор.
+                now = mtime.now()
+                try:
+                    at = int(now.replace(hour=hh, minute=mm, second=ss,
+                                         microsecond=0).timestamp() * 1000)
+                except (ValueError, OverflowError):
+                    at = 0
+        # ⚠️ Одно сжатие журнал пишет **дважды** (фазы `initial` и `iteration`
+        # при одном `turn_id`) ⇒ счётчик — число **разных** `turn_id`.
+        # Если `turn_id` в строке нет — считаем событие отдельным (иначе
+        # несколько сжатий без `turn_id` слились бы в одно).
+        turn_id = turn.group(1) if turn else ""
+        if not turn_id:
+            turn_id = "#%d@%d" % (index, at)
+        out.append({"session_id": sid.group(1), "turn_id": turn_id, "at": at})
+    return out
+
+
+def compaction_counts(area_dir: Path) -> dict:
+    """Сколько раз рантайм сжал контекст каждой сессии области.
+
+    Возвращает `{session_id: {"count": N, "turns": [...], "last_at": мс}}`.
+
+    ⚠️ Источник — журналы рантайма `v2/observability/logs/runtime-*.log`
+    (**вся** доступная история, а не три последних файла и не окно в 6 часов):
+    счётчик сжатий должен переживать длинную историю, иначе «сжимали уже
+    много раз» не видно никогда.
+
+    ⚠️ Одно сжатие пишется журналом дважды (фазы `initial` и `iteration` при
+    одном `turn_id`) ⇒ счётчик — число **разных** `turn_id`, а не событий.
+
+    Файлы перечитываются только когда изменились (размер/время): журналы
+    растут, а area-level history — десятки мегабайт.
+    """
+    folder = Path(str(area_dir or ""))
+    key = str(folder)
+    cache = _COMPACT_CACHE.setdefault(key, {"files": {}})
+    known = cache["files"]
+    log_dir = folder / "v2" / "observability" / "logs"
+    files: dict = {}
+    try:
+        paths = sorted(p for p in log_dir.glob("runtime-*.log") if p.is_file())
+    except OSError:
+        paths = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        signature = (stat.st_size, int(stat.st_mtime))
+        old = known.get(path.name)
+        if old and old[0] == signature:
+            files[path.name] = old
+            continue
+        events: list = []
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        events = _compaction_events(data, _log_hour_ms(path.name))
+        known[path.name] = (signature, events)
+        files[path.name] = known[path.name]
+    for name in list(known.keys()):
+        if name not in files:
+            known.pop(name, None)
+    out: dict = {}
+    for _name, (_signature, events) in files.items():
+        for event in events:
+            rec = out.setdefault(event["session_id"],
+                                 {"count": 0, "turns": [], "last_at": 0})
+            rec["turns"].append(event["turn_id"])
+            if event["at"] > rec["last_at"]:
+                rec["last_at"] = event["at"]
+    for rec in out.values():
+        turns: list = []
+        for turn in rec["turns"]:
+            if turn not in turns:
+                turns.append(turn)
+        rec["turns"] = turns
+        rec["count"] = len(turns)
+    return out
 
 
 def mcode_run(args: list, area_dir: Path, timeout: int = 300,
