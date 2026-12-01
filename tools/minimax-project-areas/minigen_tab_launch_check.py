@@ -98,10 +98,14 @@ def run_bridge(area: str, text: str, wait: float = 90.0) -> dict:
                 break
             time.sleep(5)
         out["status"] = status
+        task = [t for t in (call("agents.tasks.list").get("tasks") or [])
+                if str(t.get("id")) == task_id]
+        out["task"] = task[0] if task else {}
         chats = call("agents.chats").get("chats") or []
         mine = [c for c in chats if str(c.get("key")) == str(result.get("key"))]
         out["registry"] = mine[0] if mine else {}
-        out["messages"] = int((mine[0] or {}).get("messages") or 0)
+        out["messages"] = int((mine[0] if mine else {}).get("messages") or 0)
+        out["chats_seen"] = [str(c.get("key")) for c in chats]
     finally:
         try:
             proc.stdin.close()
