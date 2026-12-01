@@ -44,6 +44,16 @@ LOCAL = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui"
 CHATS_FILE = LOCAL / "agent-chats.json"
 #: Префикс ключа чата агента.
 PREFIX = "agent:"
+#: Префикс слага **чужих** агентов — агентов круга флота (промт #471).
+#:
+#: ⚠️ У программы есть свои агенты, и область «ideas» общая (встроенный агент
+#: «Идеи» и проект круга «ideas»). Один ключ — одна переписка, а два агента в
+#: одной области — **два писателя в одном дереве** (ADR-0011) ⇒ у круга ключ
+#: свой: `agent:fleet-<область>`.
+#:
+#: Для программы такие ключи — **чужие**: свой реестр их не переписывает, а
+#: вкладка открывается по агенту с ключом `agent:<слаг>`.
+FOREIGN_PREFIX = "fleet-"
 
 # ────────────────────────────────────────────── режимы запуска агента (#283)
 #
@@ -87,6 +97,17 @@ def slug_of(key: str) -> str:
     """Слаг агента по ключу его чата."""
     text = str(key or "").strip()
     return text[len(PREFIX):] if text.startswith(PREFIX) else text
+
+
+def is_foreign(key: str) -> bool:
+    """Чужой ли агент (круг флота) — программа не переписывает его запись.
+
+    ⚠️ Ключ `agent:fleet-<область>` — запись **круга**, а не программы. Если
+    программа перепишет её своим `add()`, то у круга пропадёт режим и pid, а
+    владелец в окне увидит чужого агента как своего (ADR-0011: один ключ — одна
+    переписка, два писателя в одном дереве — нельзя).
+    """
+    return slug_of(key).startswith(FOREIGN_PREFIX)
 
 
 def path() -> Path:
@@ -148,8 +169,19 @@ def add(slug: str, title: str = "", area: str = "", repo: str = "",
 
     ⚠️ **Один агент — одна сессия**: повторный запуск того же агента не
     заводит второго чата — обновляется существующий (и переписка та же).
+
+    ⚠️ **Чужой агент (круг флота) — не трогаем**: ключ `agent:fleet-*` пишет
+    круг, и программа не имеет права его переписать (ADR-0011). Для чужих
+    агентов есть `add_foreign()`.
     """
     key = key_of(slug)
+    if is_foreign(key):
+        # Свой реестр чужую запись не переписывает — возвращаем как есть.
+        existing = get(key)
+        if existing is not None:
+            return existing
+        return {"key": key, "slug": str(slug or "").strip(), "error":
+                "ключ %s принадлежит чужому агенту (кругу флота)" % key}
     items = load()
     entry = next((item for item in items
                   if str(item.get("key") or "") == key), None)
@@ -171,6 +203,55 @@ def add(slug: str, title: str = "", area: str = "", repo: str = "",
     entry["seen_at"] = int(time.time() * 1000)
     save(items)
     return entry
+
+
+def add_foreign(slug: str, title: str = "", area: str = "", repo: str = "",
+                mode: str = "") -> dict[str, Any]:
+    """Завести **чужого** агента (круг флота) — ключ `agent:fleet-<слаг>`.
+
+    ⚠️ Это запись **круга**, а не программы: программа её не переписывает и
+    не закрывает (см. `is_foreign`), но пульсирует вместе со своими
+    (`touch`) — поэтому агент круга виден лечащему и не выпадает из-под
+    присмотра (живой случай 01.12: безоконный агент был не виден ⇒ токен
+    протух ⇒ «вендор ответил 401»).
+    """
+    name = str(slug or "").strip()
+    if name and not name.startswith(FOREIGN_PREFIX):
+        name = FOREIGN_PREFIX + name
+    if not name:
+        return {}
+    key = key_of(name)
+    items = load()
+    entry = next((item for item in items
+                  if str(item.get("key") or "") == key), None)
+    if entry is None:
+        entry = {"key": key, "slug": name,
+                 "started_at": int(time.time() * 1000)}
+        items.append(entry)
+    if title:
+        entry["title"] = str(title)
+    if area:
+        entry["area"] = str(area)
+    if repo:
+        entry["repo"] = str(repo)
+    if mode:
+        entry["mode"] = normalize_mode(mode)
+    entry["seen_at"] = int(time.time() * 1000)
+    save(items)
+    return entry
+
+
+def add_any(slug: str, title: str = "", area: str = "", repo: str = "",
+            mode: str = "") -> dict[str, Any]:
+    """Завести агента — свой (`add`) или чужой, круг флота (`add_foreign`).
+
+    ⚠️ Ключ решает всё: у круга он `agent:fleet-<область>`, и такой ключ
+    программа не переписывает (ADR-0011). Поэтому «свой или чужой» решается
+    **по ключу**, а не по тому, кто зовёт.
+    """
+    if is_foreign(key_of(slug)):
+        return add_foreign(slug, title=title, area=area, repo=repo, mode=mode)
+    return add(slug, title=title, area=area, repo=repo, mode=mode)
 
 
 def remove(key: str) -> bool:

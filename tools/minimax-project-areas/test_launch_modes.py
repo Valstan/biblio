@@ -46,6 +46,7 @@ os.environ["MINIGEN_DAEMON_DIR"] = str(HERE)
 
 import minigen_agent_chats as agent_chats  # noqa: E402
 import minigen_launch as launch  # noqa: E402
+import minigen_state as state  # noqa: E402
 
 
 class LaunchModesTest(unittest.TestCase):
@@ -58,9 +59,26 @@ class LaunchModesTest(unittest.TestCase):
         self._old_settings = os.environ.get("MINIGEN_TEST_SETTINGS")
         agent_chats.CHATS_FILE = self.root / "agent-chats.json"
         os.environ["MINIGEN_TEST_SETTINGS"] = str(self.root / "settings.json")
+        # ⚠️ Настройки программы — **тоже** машинный файл: без подмены приёмка
+        # читала бы настройки **живой машины** и зависела от режима по
+        # умолчанию, который владелец меняет в окне (живой случай 01.12: на
+        # машине режим по умолчанию — «вкладка», и проверка «прежний десктоп
+        # останавливается» падала, хотя код был в порядке).
+        self._old_settings_file = state.SETTINGS_FILE
+        state.SETTINGS_FILE = self.root / "settings.json"
+        # ⚠️ И конфиг областей — машинный файл: без подмены приёмка читала бы
+        # режимы **живой машины** (там у «Идеи» свой режим) и ждала бы прежнего
+        # режима, которого на живой машине уже нет.
+        self._old_config = state.load_daemons()["core"].CONFIG
+        state.load_daemons()["core"].CONFIG = self.root / "mcode-project-areas.json"
+        (self.root / "mcode-project-areas.json").write_text(json.dumps({
+            "projects": [{"slug": "ideas", "title": "Идеи", "folder": "D:/ideas"}]
+        }, ensure_ascii=False), encoding="utf-8")
 
     def tearDown(self) -> None:
         agent_chats.CHATS_FILE = self._old_chats
+        state.SETTINGS_FILE = self._old_settings_file
+        state.load_daemons()["core"].CONFIG = self._old_config
         if self._old_settings is None:
             os.environ.pop("MINIGEN_TEST_SETTINGS", None)
         else:

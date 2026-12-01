@@ -127,6 +127,11 @@ def prepare(cfg: dict):
     core.KEYS = Path.home() / ".fleet-keys" / section
     core.STATE = LOCAL / ("fleet-carousel-%s-state.json" % section)
     core.LOG = LOCAL / ("fleet-carousel-%s.log" % section)
+    # ⚠️ Промт КАРМАНА #471: круг поднимает нитку **вкладкой в «МиниГене»** по
+    # умолчанию для своих областей — это дешёвый режим (1,06 МБ на агента
+    # против ≈378 МБ у нитки без окна). Режим переключается машинным
+    # переключателем (поле `launch` в конфиге областей), а не правкой кода.
+    core.LAUNCH_MODE_DEFAULT = "tab"
     core.LANES = [{
         "n": 1,
         "slug": cfg.get("area") or section,
@@ -160,7 +165,7 @@ def prepare(cfg: dict):
     core.karman_section = karman_section
 
     # ── потолок машины: место берём под блокировкой (fleet_slots)
-    def start_session(lane: dict, prompt_text: str) -> bool:
+    def start_session(lane: dict, prompt_text: str, ls: dict = None) -> bool:
         area = lane.get("slug") or section
         # ⚠️ Заявка оператора — вне очереди (§12.2): пока она ждёт, место
         #    освобождения достаётся ей, а круг ждёт.
@@ -172,7 +177,7 @@ def prepare(cfg: dict):
             core.log("ПОЛОСА 1: место не выдано (потолок %d живых агентов на машине) — жду"
                      % fleet_slots.cap())
             return False
-        ok = _core_start_session(lane, prompt_text)
+        ok = _core_start_session(lane, prompt_text, ls)
         if not ok:
             fleet_slots.release(section)
         return ok
@@ -283,23 +288,31 @@ def main() -> int:
 
     core.log("=== воркер флота: проект %s (%s) ===" % (args.section, cfg.get("repo") or ""))
     idle_rounds = 0
-    while True:
-        try:
-            st = core.load_state()
-            core.tick(st)
-        except Exception as exc:  # noqa: BLE001
-            core.log("ОШИБКА прохода: %r" % (exc,))
-            st = core.load_state()
-        if lane_idle(core, st):
-            idle_rounds += 1
-            if idle_rounds >= IDLE_EXIT_ROUNDS:
-                core.log("проект %s: живых промтов нет — воркер выходит" % args.section)
+    try:
+        while True:
+            try:
+                st = core.load_state()
+                core.tick(st)
+            except Exception as exc:  # noqa: BLE001
+                core.log("ОШИБКА прохода: %r" % (exc,))
+                st = core.load_state()
+            if lane_idle(core, st):
+                idle_rounds += 1
+                if idle_rounds >= IDLE_EXIT_ROUNDS:
+                    core.log("проект %s: живых промтов нет — воркер выходит" % args.section)
+                    break
+            else:
+                idle_rounds = 0
+            if args.once:
                 break
-        else:
-            idle_rounds = 0
-        if args.once:
-            break
-        time.sleep(int(core.POLL_SEC))
+            time.sleep(int(core.POLL_SEC))
+    finally:
+        # ⚠️ Видимость честная: умерший агент не должен висеть в окне «живым».
+        # Запись реестра снимаем, когда воркер выходит (заказ владельца 01.12).
+        try:
+            core._fleet_launch().unregister(cfg.get("area") or args.section)
+        except Exception:  # noqa: BLE001 — реестр не главное
+            pass
     return 0
 
 

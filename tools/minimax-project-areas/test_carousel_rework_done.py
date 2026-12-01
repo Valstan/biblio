@@ -141,8 +141,10 @@ def run_tick(car, lane: dict, *, rework: bool):
 
     taken: list[int] = []
 
-    def fake_start_session(lane_arg, text):
+    def fake_start_session(lane_arg, text, ls_arg=None):
         # Промт, который карусель отдала в работу, — в тексте задания.
+        # ⚠️ Третий аргумент — состояние полосы (промт #471: вкладка в «МиниГене»
+        # пишет в него, что нитка поднята), поэтому подмена принимает и его.
         taken.append(int(text.rsplit("#", 1)[1]))
         return True
 

@@ -93,6 +93,11 @@ FILES = ("minigen_core.py", "minimax-netwatch.py", "minimax-sessionwatch.py",
          "carousel/fleet_slots.py",
          "carousel/fleet_registry.py",
          "carousel/fleet_karman.py",
+         # 01.12 (промт КАРМАНА #471): подъём нитки **вкладкой в «МиниГене»** —
+         # общий способ для круга и каруселей смены (очередь заданий программы
+         # и честный откат на режим без окна). Без этого файла в списке раскатка
+         # стёрла бы правку старым модулем, и круг поднял бы нитку без окна.
+         "carousel/fleet_launch.py",
          # ⚠️ 30.11 (вкладка «Флот» программы): модуль `minigen_fleet.py`
          # лежит в `tools/minigen-gui/bridge/`, и в этом списке его **нет**
          # по умыслу. Список везёт **демонам** в `bin`, а мостовые модули
@@ -1247,6 +1252,7 @@ def main() -> int:
                  "carousel/fleet_slots.py",
                  "carousel/fleet_registry.py",
                  "carousel/fleet_karman.py",
+                 "carousel/fleet_launch.py",
                  "carousel/sarafan-night-carousel.py"):
         r = subprocess.run([sys.executable, "-m", "py_compile", str(BIN / name)],
                            capture_output=True, text=True)

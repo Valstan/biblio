@@ -61,6 +61,7 @@ import minigen_lineage as lineage      # noqa: E402
 import minigen_provider as provider_mod  # noqa: E402
 import minigen_agents as agents_mod    # noqa: E402
 import minigen_agent_chats as agent_chats  # noqa: E402 — агенты, запущенные внутри «МиниГена»
+import minigen_agent_tasks as agent_tasks  # noqa: E402 — внешний вход: очередь заданий (#471)
 import minigen_launch as launch_mod       # noqa: E402 — режим запуска агента (#283)
 import minigen_ingest as ingest        # noqa: E402
 import minigen_karman as karman_mod    # noqa: E402
@@ -91,6 +92,11 @@ PROMPT_DISPATCH_EVERY = 60
 #: (секунды). Цикл автораздачи ходит раз в минуту — без этого журнал забивался
 #: бы одной и той же строкой. Первое появление причины пишется сразу.
 PROMPT_NOTE_EVERY = 6 * 3600
+
+#: Как часто программа смотрит очередь заданий от круга флота (секунды).
+#: Промт КАРМАНА #471: круг поднимает нитку вкладкой через файл-очередь.
+#: Раз в пять секунд — нитка встаёт в окно быстро, а файл читается мелочь.
+AGENT_TASK_POLL_S = 5.0
 
 #: Сколько живёт снимок очереди PR в памяти моста (секунды). Снимок — это
 #: два вызова `gh` на проект круга, а вкладка спрашивает очередь по таймеру.
@@ -313,6 +319,9 @@ class Bridge:
         self._daemon_thread: threading.Thread | None = None
         self._prompt_stop = threading.Event()
         self._prompt_thread: threading.Thread | None = None
+        # ⚠️ Промт КАРМАНА #471: очередь заданий от круга флота (внешний вход).
+        self._task_stop = threading.Event()
+        self._task_thread: threading.Thread | None = None
         self.handlers = self._build_handlers()
         self.migrate_legacy_prompts()
         enforce_autoheal()
@@ -593,6 +602,12 @@ class Bridge:
             "agents.chats": self.cmd_agents_chats,
             "agents.chat.open": self.cmd_agents_chat_open,
             "agents.chat.stop": self.cmd_agents_chat_stop,
+            # ⚠️ Промт КАРМАНА #471: внешний вход в программу — круг флота
+            # поднимает нитку **вкладкой в «МиниГене»** через очередь заданий
+            # (`agent-tasks.json`): мост говорит через stdin/stdout, и внешний
+            # процесс иначе не может вызвать `agents.chat.open`.
+            "agents.tasks.run": self.cmd_agents_tasks_run,
+            "agents.tasks.list": self.cmd_agents_tasks_list,
             # ⚠️ Промт КАРМАНА #283: режим запуска агента (свой десктоп /
             # вкладка в «МиниГене» / вовсе без окна) и круговорот сессий.
             "agents.launch.modes": self.cmd_agents_launch_modes,
@@ -2291,6 +2306,175 @@ class Bridge:
         removed = agent_chats.remove(key)
         return {"ok": True, "removed": bool(removed), "key": key, "mode": mode}
 
+    # ─────────────────────────────────────── внешний вход: очередь заданий
+    #
+    # ⚠️ Промт КАРМАНА #471: круг флота поднимает нитку **вкладкой внутри
+    # «МиниГена»**. Мост говорит через stdin/stdout (write-end трубы держит
+    # родитель-электрон) ⇒ внешний процесс не может вызвать `agents.chat.open`.
+    # Поэтому вход — **файл-очередь**: круг пишет задание, программа читает
+    # его, открывает вкладку, отдаёт текст агенту и пишет статус назад.
+    #
+    # ⚠️ Нитка круга **реально работает в программе**: ход агента идёт её
+    # инструментами, в его области и его репозитории, а переписка видна в чате.
+
+    def cmd_agents_tasks_list(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Очередь заданий: что ждёт, что в работе, что закончилось."""
+        return {"tasks": agent_tasks.load()}
+
+    def cmd_agents_tasks_run(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Взять задания из очереди и поднять по ним нитки (вкладки)."""
+        return {"ok": True, "results": self.process_agent_tasks()}
+
+    def _area_has_live_agent(self, area: str, exclude_key: str = "") -> str:
+        """Ключ живого агента в области (пусто — там никого нет).
+
+        ⚠️ Правило живости — **одно** (`core.agent_run_live`, промт #283:
+        «работает» = «идёт работа»). Если ядро старше и правила нет — считаем
+        живым по факту записи: лишняя нитка в области опаснее лишней осторожности
+        (ADR-0011: один писатель — одно дерево).
+        """
+        live = getattr(self.core, "agent_run_live", None)
+        for item in agent_chats.load():
+            key = str(item.get("key") or "")
+            if exclude_key and key == exclude_key:
+                continue
+            if str(item.get("area") or "") != str(area or ""):
+                continue
+            if live is None:
+                return key
+            try:
+                if live(item):
+                    return key
+            except Exception:  # noqa: BLE001 — не смогли проверить ⇒ считаем живым
+                return key
+        return ""
+
+    def process_agent_tasks(self, background: bool = True) -> list[dict[str, Any]]:
+        """Поднять нитки по заданиям очереди. Возвращает разбор по заданиям.
+
+        ⚠️ **Одна область — одна нитка** (ADR-0011): если в области уже идёт
+        нитка (своя вкладка или чужой агент круга) — вторую не поднимаем, а
+        пишем честную причину в статус задания.
+
+        ⚠️ `background=True` — ход идёт **в своём потоке**: ход агента — это
+        десятки секунд (совет специалистов + модель), и по очереди десяток
+        ниток вставал бы на десять минут. Потоков — по одному на нитку, ключи
+        у них разные ⇒ переписки разные.
+        """
+        out: list[dict[str, Any]] = []
+        for task in agent_tasks.pending():
+            task_id = str(task.get("id") or "")
+            slug = str(task.get("slug") or "").strip()
+            area = str(task.get("area") or slug).strip()
+            if not slug or not area:
+                agent_tasks.set_status(task_id, agent_tasks.STATUS_FAILED,
+                                       error="в задании нет слага или области")
+                out.append({"id": task_id, "ok": False, "error": "нет слага/области"})
+                continue
+            if not agent_tasks.claim(task_id):
+                continue          # задание уже взяли (другой процесс)
+            if background:
+                thread = threading.Thread(target=self._run_agent_task,
+                                          args=(task,), daemon=True)
+                thread.start()
+                out.append({"id": task_id, "ok": True, "started": True,
+                            "area": area, "slug": slug})
+                continue
+            out.append(self._run_agent_task(task))
+        return out
+
+    def _run_agent_task(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Выполнить одно задание: поднять нитку и записать статус."""
+        task_id = str(task.get("id") or "")
+        slug = str(task.get("slug") or "").strip()
+        area = str(task.get("area") or slug).strip()
+        busy = self._area_has_live_agent(area)
+        if busy:
+            why = ("в области %s уже идёт нитка (%s) — вторую не поднимаем"
+                   % (area, busy))
+            agent_tasks.set_status(task_id, agent_tasks.STATUS_FAILED, error=why)
+            try:
+                self.core.log("Панель «МиниГен»: круг попросил нитку в %s — %s"
+                              % (area, why))
+            except Exception:  # noqa: BLE001 — журнал не главное
+                pass
+            return {"id": task_id, "ok": False, "error": why}
+        # ⚠️ Нитка поднята ⇒ статус `running`: круг по нему узнаёт, что вкладка
+        # открыта и ход пошёл. До этого момента задание «claimed» — круг ждёт.
+        agent_tasks.set_status(task_id, agent_tasks.STATUS_RUNNING)
+        try:
+            result = self._raise_tab_thread(task)
+        except Exception as exc:  # noqa: BLE001 — сбой хода — в статус
+            agent_tasks.set_status(task_id, agent_tasks.STATUS_FAILED,
+                                   error=str(exc))
+            return {"id": task_id, "ok": False, "error": str(exc)}
+        ok = bool(result.get("ok"))
+        agent_tasks.set_status(task_id,
+                               agent_tasks.STATUS_DONE if ok
+                               else agent_tasks.STATUS_FAILED,
+                               error=str(result.get("error") or ""),
+                               result=result)
+        return {"id": task_id, "ok": ok, "key": result.get("key"),
+                "area": area, "slug": slug}
+
+    def _raise_tab_thread(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Открыть вкладку агента и отдать ему текст задания."""
+        slug = str(task.get("slug") or "").strip()
+        area = str(task.get("area") or slug).strip()
+        repo = str(task.get("repo") or "")
+        title = str(task.get("title") or slug)
+        text = str(task.get("text") or "").strip()
+        if not text:
+            return {"ok": False, "error": "в задании нет текста"}
+        # ⚠️ Ключ чата — `agent:<слаг>`: это агент, которому принадлежит
+        # переписка. У агента круга слаг свой (`fleet-<область>`) ⇒ его запись
+        # для программы **чужая**: свой реестр её не переписывает (ADR-0011:
+        # один ключ — одна переписка, а два агента в одной области — два
+        # писателя в одном дереве).
+        key = agent_chats.key_of(slug)
+        agent_chats.add_any(slug, title=title, area=area, repo=repo,
+                            mode=agent_chats.MODE_TAB)
+        chat = self._chat_state(key)
+        try:
+            self.core.log("Панель «МиниГен»: нитка круга поднята вкладкой — "
+                          "область %s, агент %s" % (area, slug))
+        except Exception:  # noqa: BLE001 — журнал не главное
+            pass
+        sent = self.cmd_chat_send({"chat": key, "text": text, "area": area})
+        if str(sent.get("status") or "") == "unavailable":
+            return {"ok": False, "key": key, "error": str(sent.get("error") or
+                                                         "модель недоступна"),
+                    "chat": sent}
+        return {"ok": True, "key": key, "area": area, "slug": slug,
+                "repo": repo, "title": title, "chat": sent}
+
+    def start_agent_task_poll(self, every: float = AGENT_TASK_POLL_S) -> None:
+        """Следить за очередью заданий — внешний вход круга флота (#471).
+
+        ⚠️ Только в **окне**: в фоновом режиме (демон) нитки не нужны — там
+        нет вкладки, в которой владелец их увидит. И без окна круг честно
+        откатывается на режим без окна (см. `carousel/fleet_launch.py`).
+        """
+        if self._task_thread is not None:
+            return
+        self._task_thread = threading.Thread(
+            target=self._agent_task_loop, args=(self._task_stop, every), daemon=True)
+        self._task_thread.start()
+
+    def _agent_task_loop(self, stop: threading.Event, every: float) -> None:
+        """Цикл очереди заданий: раз в `every` секунд."""
+        while not stop.wait(max(1.0, float(every))):
+            try:
+                if not agent_tasks.pending():
+                    continue
+                self.process_agent_tasks(background=True)
+            except Exception as exc:  # noqa: BLE001 — очередь не должна ронять программу
+                try:
+                    self.core.log("Панель «МиниГен»: очередь заданий не прочитана: %s"
+                                  % exc)
+                except Exception:  # noqa: BLE001
+                    pass
+
     # ──────────────────────────────────────── режим запуска агента (#283)
     #
     # ⚠️ Переключатель — **на область и общий режим по умолчанию**. Оба
@@ -3446,6 +3630,10 @@ def main() -> int:
     if "--daemon" in sys.argv:
         return daemon_mode()
     bridge = Bridge()
+    # ⚠️ Промт КАРМАНА #471: окно — единственное место, где нитка круга видна
+    # владельцу (вкладка с чатом). Поэтому очередь заданий читает **окно**,
+    # а не фоновый демон: без окна круг честно откатывается на режим без окна.
+    bridge.start_agent_task_poll()
     out = sys.stdout
     for line in sys.stdin:
         line = line.strip().lstrip("﻿")
