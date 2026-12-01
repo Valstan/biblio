@@ -149,7 +149,9 @@ def run_tick(car, lane: dict, *, rework: bool):
         return True
 
     car.start_session = fake_start_session
-    car.handle_lane = lambda lane_arg, ls_arg, snap, now: "free"
+    # ⚠️ Промт КАРМАНА #508: `handle_lane` получает состояние карусели (`st`) —
+    #    по нему разбор нитки вкладкой зачитывает промт (доработка — тоже).
+    car.handle_lane = lambda lane_arg, ls_arg, snap, now, st=None: "free"
 
     car.tick(st)
     journal = ""

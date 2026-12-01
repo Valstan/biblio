@@ -115,3 +115,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_tab_launch_for_circle.py
       - name: Приёмка «внешний вход через файл-очередь» (промт #472)
         run: python3 tools/minimax-project-areas/test_agent_task_queue.py
+      - name: Приёмка «таймер не трогает живую нитку вкладкой» (промт #508)
+        run: python3 tools/minimax-project-areas/test_carousel_tab_timer.py

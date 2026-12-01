@@ -95,6 +95,13 @@ TREE_BUSY_WINDOW_MS = 10 * 60 * 1000
 #: Карусель крутится вхолостую, промты висят «в работе» без работы.
 PENDING_APPEAR_TIMEOUT_SEC = 420
 
+#: Статусы задания нитки-вкладкой, при которых ход ещё идёт: промт остаётся
+#: «в работе» сколько бы минут ни шёл ход (промт КАРМАНА #508).
+#: ⚠️ Источник правды о живости нитки вкладкой — **очередь программы**
+#: (`agent-tasks.json`), а не сессия в базе области: ход агента идёт в окне
+#: программы, сессии в базе области у такой нитки нет и быть не может.
+TAB_ALIVE_STATUSES = ("pending", "claimed", "running")
+
 #: Потолок живых агентов на машине (D-267, NIGHT_MODE §16.3): не больше шести
 #: ОДНОВРЕМЕННО на всей машине. Считаются все живые сессии всех областей —
 #: «Матрица РМЗ», Сарафан, МиниГен, флот и сам Управляющий (замер D-266:
@@ -1025,14 +1032,15 @@ def foreign_live_in_tree(lane: dict, ls: dict) -> str:
     return ""
 
 
-def handle_lane(lane: dict, ls: dict, snap: dict, now: float) -> str:
+def handle_lane(lane: dict, ls: dict, snap: dict, now: float,
+                st: dict = None) -> str:
     """Разбор состояния полосы. Возвращает: 'busy' | 'free'."""
     # ⚠️ НИТКА ВКЛАДКОЙ (промт #471): ход идёт **внутри окна программы**, и в
     #    базе рантайма области сессии нет ⇒ обычный разбор полосы её не увидит.
     #    Поэтому своя ветка: следим за статусом задания в очереди программы.
     tab = ls.get("tab") or {}
     if tab:
-        return _handle_tab_lane(lane, ls, tab, now)
+        return _handle_tab_lane(lane, ls, tab, now, st)
     if snap["status"] == "no_db":
         log("ПОЛОСА %d: нет базы рантайма области" % lane["n"])
         return "busy"
@@ -1207,7 +1215,40 @@ def handle_lane(lane: dict, ls: dict, snap: dict, now: float) -> str:
     return "busy"
 
 
-def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float) -> str:
+def tab_task_state(tab: dict) -> tuple:
+    """Состояние задания нитки-вкладкой: (статус, причина, очередь прочиталась).
+
+    ⚠️ Промт КАРМАНА #508: **источник правды о нитке вкладкой — очередь
+    программы** (`agent-tasks.json`), а не база области: ход агента идёт в окне
+    программы ⇒ сессии в базе области у такой нитки нет и быть не может.
+
+    Именно этим и был плох таймер «сессия не появилась за 420 с»: он искал
+    сессию в базе области, не находил (у вкладки её там и не бывает) и считал
+    живую нитку брошенной ⇒ промт возвращался в очередь, нитка поднималась
+    заново, а в дереве оказывались два писателя (ADR-0011).
+
+    Возвращает:
+    - статус задания (`pending` / `claimed` / `running` / `done` / `failed` /
+      «» — задания нет в очереди);
+    - причину (текст ошибки задания);
+    - «прочиталась ли очередь» — при ошибке чтения молчаливого «нитка не
+      будет» не делаем.
+    """
+    task_id = str(tab.get("task_id") or "")
+    if not task_id:
+        return "", "задание не записано", True
+    try:
+        mod = _fleet_launch()
+        status = str(mod.status_of(task_id) or "").strip().lower()
+        item = mod.task_of(task_id)
+        error = str(item.get("error") or "")
+    except Exception as exc:  # noqa: BLE001 — очередь не прочиталась
+        return "", str(exc), False
+    return status, error, True
+
+
+def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float,
+                     st: dict = None) -> str:
     """Полоса, нитка которой поднята **вкладкой в «МиниГене»**.
 
     ⚠️ Ход агента идёт в программе, поэтому его состояние — **статус задания**
@@ -1221,22 +1262,13 @@ def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float) -> str:
     зачтён. Без этой проверки полоса оставалась бы «занятой» навсегда: у
     вкладки нет сессии в базе области, и обычный разбор полосы её не видел
     (промт #471 — нитка вкладкой не доводилась до конца).
+
+    ⚠️ Промт КАРМАНА #508: учёт промта — **ровно один раз**. Таймер
+    «сессия не появилась» такую нитку не трогает вовсе (у вкладки подтверждения
+    в базе области не бывает), а разбор нитки вкладкой зачитывает промт сам.
     """
-    task_id = str(tab.get("task_id") or "")
-    status = ""
-    error = ""
-    read_ok = True
-    if task_id:
-        try:
-            mod = _fleet_launch()
-            status = mod.status_of(task_id)
-            item = mod.task_of(task_id)
-            error = str(item.get("error") or "")
-        except Exception as exc:  # noqa: BLE001 — очередь не прочиталась
-            status = ""
-            error = str(exc)
-            read_ok = False
-    if status in ("pending", "claimed", "running"):
+    status, error, read_ok = tab_task_state(tab)
+    if status in TAB_ALIVE_STATUSES:
         # Ход ещё идёт (или программа взяла задание, но нитку не подняла — ждём).
         return "busy"
     if not status and not read_ok:
@@ -1244,7 +1276,7 @@ def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float) -> str:
         return "busy"
     if not status:
         log("ПОЛОСА %d: задания %s нет в очереди программы — нитки не будет"
-            % (lane["n"], task_id[:12]))
+            % (lane["n"], str(tab.get("task_id") or "")[:12]))
         status = "failed"
         error = error or "задание пропало из очереди программы"
     if status == "failed":
@@ -1266,7 +1298,7 @@ def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float) -> str:
     # ⚠️ Проверка выполнения промта: работа сделана — зачтём, не сделана —
     #    промт вернётся в очередь (и круг попробует снова, уже с честным
     #    откатом на режим без окна, если программа недоступна).
-    finish_prompt(lane, ls, int(ls.get("pending") or 0), now)
+    finish_prompt(lane, ls, int(ls.get("pending") or 0), now, st)
     return "free"
 
 
@@ -1380,6 +1412,45 @@ def lane_has_session_for(lane: dict, prompt_id: int) -> bool:
     return False
 
 
+def _reap_tab_lane(lane: dict, ls: dict, tab: dict, pending: int,
+                   now: float) -> None:
+    """Живая нитка вкладкой: таймер «сессия не появилась» полосу НЕ трогает.
+
+    ⚠️ Промт КАРМАНА #508. Нитка вкладкой работает **в окне программы** ⇒
+    сессии в базе области у неё нет ⇒ таймер «сессия не появилась за 420 с»
+    для такой полосы врал: он считал живую нитку брошенной, возвращал промт в
+    очередь и поднимал нитку заново (то же задание приходило агенту второй
+    раз, а в дереве было два писателя — ADR-0011).
+
+    Источник правды — **статус задания в очереди программы**:
+
+    - «работает» (`pending` / `claimed` / `running`) ⇒ промт остаётся в работе,
+      сколько бы минут ни шёл ход;
+    - закончилась (`done` / `failed`) либо задания нет в очереди ⇒ учёт промта
+      делает разбор нитки вкладкой (`_handle_tab_lane` → `finish_prompt`):
+      зачтён по слитому PR либо возвращён в очередь **один раз**, с честной
+      причиной в журнале. Здесь промт не трогаем — иначе он вернулся бы в
+      очередь дважды.
+    """
+    status, _error, read_ok = tab_task_state(tab)
+    if not read_ok:
+        # очередь программы не прочиталась — нитку не судим (молчаливого
+        # «нитка не будет» не делаем)
+        return
+    if status in TAB_ALIVE_STATUSES:
+        if not tab.get("reaper_noted"):
+            tab["reaper_noted"] = True
+            age = int(now - float(ls.get("pending_since") or now))
+            log("ПОЛОСА %d: промт #%d в работе уже %d с (нитка вкладкой, статус "
+                "задания «%s»). Сессии в базе области у вкладки не бывает ⇒ "
+                "таймер полосу не трогает, промт остаётся в работе"
+                % (lane["n"], pending, age, status))
+        return
+    # Нитка закончилась (сделана / упала / задания нет) — учёт промта сделает
+    # разбор нитки вкладкой: зачтён по слитому PR либо возвращён в очередь
+    # один раз. Здесь промт не трогаем.
+
+
 def reap_stale_pending(st: dict, now: float) -> None:
     """Снять «залипший» промт: сессия не появилась — подтверждения не было.
 
@@ -1391,12 +1462,29 @@ def reap_stale_pending(st: dict, now: float) -> None:
 
     Лечение здесь: ждём таймаут появления сессии → снимаем `pending`,
     возвращаем промт в очередь той же полосы и чистим `inflight`.
+
+    ⚠️ Промт КАРМАНА #508: **нитку вкладкой таймер не судит**. У нитки
+    вкладкой сессии в базе области нет и быть не может (ход идёт в окне
+    программы) ⇒ проверка `lane_has_session_for` для неё всегда даёт «нет» ⇒
+    таймер считал живую нитку брошенной, возвращал промт в очередь и
+    поднимал нитку заново (живой случай 01.12.2026: по живому журналу круга
+    нитка вкладкой поднята GONBA — 10 раз, memory — 9, trener — 8, и столько
+    же раз таймер возвращал промт в очередь; PR не появлялся, а в дереве был
+    второй писатель — ADR-0011). Источник правды о нитке вкладкой — **статус
+    задания в очереди программы** (`tab_task_state`), а не сессия в базе
+    области.
     """
     inflight = st.setdefault("inflight", {})
     for lane in LANES:
         ls = st["lanes"][lane["slug"]]
         pending = int(ls.get("pending") or 0)
         if not pending or ls.get("cur"):
+            continue
+        # ⚠️ Нитка вкладкой: таймер «сессия не появилась» её не судит — живость
+        #    нитки определяется статусом задания в очереди программы.
+        tab = ls.get("tab") or {}
+        if tab:
+            _reap_tab_lane(lane, ls, tab, pending, now)
             continue
         since = float(ls.get("pending_since") or 0)
         if not since or (now - since) < PENDING_APPEAR_TIMEOUT_SEC:
@@ -1444,7 +1532,7 @@ def tick(st: dict) -> None:
         ls = st["lanes"][lane["slug"]]
         snap = lane_snapshot(lane)
         before = ls.get("cur") or {}
-        result = handle_lane(lane, ls, snap, now)
+        result = handle_lane(lane, ls, snap, now, st)
         if result == "free" and before.get("prompt_id"):
             pid = int(before["prompt_id"])
             finish_prompt(lane, ls, pid, now, st)
