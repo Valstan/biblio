@@ -113,3 +113,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_launch_modes.py
       - name: Приёмка «нитка вкладкой в «МиниГене»» (промт #471)
         run: python3 tools/minimax-project-areas/test_tab_launch_for_circle.py
+      - name: Приёмка «внешний вход через файл-очередь» (промт #472)
+        run: python3 tools/minimax-project-areas/test_agent_task_queue.py

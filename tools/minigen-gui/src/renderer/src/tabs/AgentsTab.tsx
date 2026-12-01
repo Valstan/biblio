@@ -877,6 +877,11 @@ export default function AgentsTab({
                   <td>
                     <div className="title ellipsis">{chat.title}</div>
                     <div className="muted small ellipsis">{chat.slug}</div>
+                    {/* ⚠️ Промт КАРМАНА #472: чужой агент (круг флота) — не наш:
+                        программа им не управляет, и окно говорит об этом прямо. */}
+                    {chat.foreign && (
+                      <div className="small warn-line">агент круга флота — им управляет круг</div>
+                    )}
                     {chat.pending && (
                       <div className="small warn-line">ждёт вашего ответа</div>
                     )}
@@ -890,7 +895,7 @@ export default function AgentsTab({
                   <td className="act-cell">
                     {/* Ряд кнопок — в одну строку (заказ владельца 29.11). */}
                     <ActionRow
-                      actions={chatActions()}
+                      actions={chatActions(chat.foreign)}
                       disabled={working}
                       onAction={(key) => {
                         if (key === 'open-chat') onOpenChat(chat.key)

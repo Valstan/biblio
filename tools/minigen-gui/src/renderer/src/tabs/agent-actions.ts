@@ -149,9 +149,14 @@ export function areaActions(row: MergedRow): AgentAction[] {
  *
  * ⚠️ «Открыть новую» — это **другой агент**: правило «один агент — одна
  * сессия» (заказ владельца 28.11) новым режимом не нарушается.
+ *
+ * ⚠️ Промт КАРМАНА #472: **чужой** агент (круг флота, ключ `agent:fleet-*`) —
+ * не наш: программа им не управляет (свой реестр чужие записи не переписывает,
+ * и снимать чужую запись — значит стереть видимость чужой работы). Поэтому у
+ * такой строки только чат: открыть и закрыть. Управляет им круг.
  */
-export function chatActions(): AgentAction[] {
-  return [
+export function chatActions(foreign = false): AgentAction[] {
+  const actions: AgentAction[] = [
     {
       key: 'open-chat',
       label: 'Открыть чат',
@@ -163,7 +168,12 @@ export function chatActions(): AgentAction[] {
       label: 'Закрыть чат',
       glyph: '✕',
       hint: 'Закрыть вкладку чата — агент продолжает работать'
-    },
+    }
+  ]
+  if (foreign) {
+    return actions
+  }
+  actions.push(
     {
       key: 'restart-agent',
       label: 'Перезапуск',
@@ -182,5 +192,6 @@ export function chatActions(): AgentAction[] {
       glyph: '🗄',
       hint: 'Архивировать сессию рантайма: контекст сворачивается, переписка и ожидание остаются'
     }
-  ]
+  )
+  return actions
 }

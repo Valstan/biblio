@@ -110,6 +110,23 @@ def is_foreign(key: str) -> bool:
     return slug_of(key).startswith(FOREIGN_PREFIX)
 
 
+def own_key_of(slug: str) -> str:
+    """Ключ **своего** агента программы по слагу (`agent:<слаг>`).
+
+    ⚠️ Промт КАРМАНА #472: свои агенты открываются по `agent:<слаг>`, а ключи
+    `agent:fleet-*` — **чужие** (агент круга флота). Для чужого слага ключ
+    пустой: программа своих агентов так не открывает, а запись круга не
+    переписывает (ADR-0011: один ключ — одна переписка).
+    """
+    key = key_of(slug)
+    return "" if is_foreign(key) else key
+
+
+def is_own(key: str) -> bool:
+    """Своя ли запись реестра (не запись круга флота)."""
+    return bool(str(key or "").strip()) and not is_foreign(key)
+
+
 def path() -> Path:
     """Где лежит реестр (путь наружу можно: секретов нет)."""
     return CHATS_FILE
