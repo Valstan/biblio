@@ -172,11 +172,15 @@ def save(items: list[dict[str, Any]]) -> bool:
 
 
 def _prune(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Убрать старые задания (файл не должен расти без предела)."""
+    """Убрать старые задания (файл не должен расти без предела).
+
+    ⚠️ Возраст — по **любому** статусу: задание, оставшееся в «running» после
+    падения программы, иначе жило бы вечно (живой случай 01.12: программа
+    убили посреди хода — задание так и осталось «running»).
+    """
     now = time.time()
     alive = [item for item in items
-             if _status_of(item) in (STATUS_PENDING, STATUS_CLAIMED, STATUS_RUNNING)
-             or (now - float(item.get("updated_at") or 0)) < TASK_TTL_S]
+             if (now - float(item.get("updated_at") or 0)) < TASK_TTL_S]
     return alive[-MAX_TASKS:]
 
 

@@ -75,9 +75,15 @@ def run_bridge(area: str, text: str, wait: float = 90.0) -> dict:
         proc.stdin.flush()
         line = proc.stdout.readline()
         try:
-            return json.loads(line)
+            envelope = json.loads(line)
         except ValueError:
             return {"ok": False, "error": "мост не ответил: %s" % line[:200]}
+        # ⚠️ Мост отвечает **конвертом**: `{"id":…, "ok":…, "data": {…}}`.
+        # Дальше работаем с содержимым (`data`), а не с конвертом.
+        if isinstance(envelope, dict) and "data" in envelope:
+            data = envelope.get("data")
+            return data if isinstance(data, dict) else {"ok": False, "error": "пустой ответ"}
+        return envelope if isinstance(envelope, dict) else {"ok": False}
 
     out: dict = {"area": area}
     try:
@@ -118,14 +124,65 @@ def run_bridge(area: str, text: str, wait: float = 90.0) -> dict:
     return out
 
 
+def cleanup(area: str) -> dict:
+    """Убрать следы пробы: задание из очереди и запись агента из реестра.
+
+    ⚠️ Без этого окно показывало бы умершего агента как живого, а очередь
+    копила бы задания. Переписка (файл чата) остаётся — её видно в окне.
+    """
+    import json as _json
+    import os as _os
+    from pathlib import Path as _Path
+
+    local = _Path(_os.environ.get("LOCALAPPDATA", str(_Path.home()))) / "minigen-gui"
+    out: dict = {"area": area, "task_removed": False, "entry_removed": False}
+    queue = local / "agent-tasks.json"
+    try:
+        data = _json.loads(queue.read_text(encoding="utf-8"))
+        items = [i for i in (data.get("tasks") or []) if isinstance(i, dict)]
+        rest = [i for i in items
+                if str(i.get("area") or "") != str(area or "")
+                and str(i.get("slug") or "") != "fleet-%s" % area]
+        if len(rest) != len(items):
+            data["tasks"] = rest
+            tmp = queue.with_suffix(".cleanup.tmp")
+            tmp.write_text(_json.dumps(data, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            os.replace(str(tmp), str(queue))
+            out["task_removed"] = True
+    except (OSError, ValueError):
+        pass
+    registry = local / "agent-chats.json"
+    try:
+        data = _json.loads(registry.read_text(encoding="utf-8"))
+        items = [i for i in (data.get("chats") or []) if isinstance(i, dict)]
+        key = "agent:fleet-%s" % area
+        rest = [i for i in items if str(i.get("key") or "") != key]
+        if len(rest) != len(items):
+            data["chats"] = rest
+            tmp = registry.with_suffix(".cleanup.tmp")
+            tmp.write_text(_json.dumps(data, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            os.replace(str(tmp), str(registry))
+            out["entry_removed"] = True
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--area", default="", help="область для проверки")
     parser.add_argument("--list", action="store_true", help="свободные области")
+    parser.add_argument("--cleanup", action="store_true",
+                        help="убрать следы пробы (задание и запись агента)")
     parser.add_argument("--text", default="Ответь одним словом: работа (проверка #471).",
                         help="текст задания для нитки")
     args = parser.parse_args()
 
+    if args.cleanup:
+        print(json.dumps(cleanup(args.area), ensure_ascii=False, indent=2))
+        return 0
     if args.list or not args.area:
         print(json.dumps({"free_areas": free_areas()}, ensure_ascii=False, indent=2))
         return 0
