@@ -16,6 +16,7 @@ import type {
   CopyTokenRequest,
   CopyTokenStatus,
   DaemonStatus,
+  DaySnapshot,
   DbExportResult,
   DbImportPlan,
   DbImportReport,
@@ -249,6 +250,16 @@ export const api = {
   // ── «Машина» (нагрузка, стек Сарафана, все живые агенты — 30.11) ────────
   /** Нагрузка машины, кто чем грузит, стек Сарафана и все живые агенты. */
   machineStatus: () => call<MachineSnapshot>('machine.status'),
+  // ── «Сутки» (кто работал и обслуживался за прошедшие сутки — #432) ────────
+  /**
+   * Сводка за окно: кто работал, а кто молчал; какие проекты не обслуживались.
+   *
+   * ⚠️ `hours` — ширина окна (24 = сутки по умолчанию); `force` — пересчитать
+   * снимок сейчас (кнопка «Обновить»): мост по умолчанию отдаёт последний
+   * снимок, а обновление идёт у него в фоне.
+   */
+  daySummary: (hours = 24, force = false) =>
+    call<DaySnapshot>('day.summary', { hours, force }),
   // ── «Хранилище промтов» (вкладка «Промты», 25.11) ────────────────────────
   promptsList: (project?: string, view?: PromptsView) =>
     call<PromptsSnapshot>('prompts.list', {

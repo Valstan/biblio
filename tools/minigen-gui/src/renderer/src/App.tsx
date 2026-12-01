@@ -18,6 +18,7 @@ import GenesTab from './tabs/GenesTab'
 import CuttingsTab from './tabs/CuttingsTab'
 import AgentsTab from './tabs/AgentsTab'
 import FleetTab from './tabs/FleetTab'
+import DayTab from './tabs/DayTab'
 import ReviewTab from './tabs/ReviewTab'
 import QuestionsTab from './tabs/QuestionsTab'
 import PromptsTab from './tabs/PromptsTab'
@@ -426,6 +427,9 @@ export default function App() {
         {/* ⚠️ «Флот» (заказ владельца 30.11): сколько агентов живо на этой
             машине, какие и где свободные места. */}
         {tab === 'fleet' && <FleetTab />}
+        {/* ⚠️ «Сутки» (промт КАРМАНА #432): кто работал и обслуживался за
+            прошедшие сутки, а кто молчал; какие проекты не обслуживались. */}
+        {tab === 'day' && <DayTab />}
         {/* ⚠️ «На проверку» (заказ владельца 30.11): очередь открытых PR
             круга. Кнопка «Слить» есть, но нажимает её **владелец**. */}
         {tab === 'review' && <ReviewTab />}
