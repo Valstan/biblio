@@ -321,6 +321,8 @@ export interface MergeTarget {
   repo: string
   /** номер PR */
   number: number
+  /** ветка, в которую вольётся PR («main») */
+  base?: string
 }
 
 /**
@@ -360,11 +362,25 @@ export function mergeButton(item: MergeTarget | undefined): MergeButton {
   return { label: MERGE_LABEL, enabled: false, hint: mergeBlockedReason(item) }
 }
 
-/** Подтверждение мержа (шаг 2): что именно сливаем. */
+/**
+ * Подтверждение мержа (шаг 2): что **именно** сливаем и что будет после.
+ *
+ * ⚠️ Заказ владельца (01.12, промт КАРМАНА #511): «я не понимаю, что такое
+ * „слить“ — это всё-таки смержить или что». Поэтому текст говорит прямо:
+ * **влить PR в ветку `main` репозитория X**, после этого PR закроется, ветка
+ * останется на GitHub, и мерж — решение владельца.
+ */
 export function mergeConfirmText(item: MergeTarget | undefined): string {
   const repo = (item?.repo || '').trim() || '—'
   const number = item?.number ?? 0
-  return `Слить PR #${number} (${repo})? Мерж — squash, ветку сносит человек руками.`
+  const base = (item?.base || '').trim() || 'main'
+  return (
+    `Слить PR #${number} (${repo})?\n\n` +
+    `Что будет: PR #${number} вольётся в «${base}» репозитория ${repo} ` +
+    'одним коммитом (squash). После этого PR закроется, а его ветка останется ' +
+    'на GitHub — снести её должен человек.\n\n' +
+    'Мерж и выкладка — решение владельца.'
+  )
 }
 
 /** Ключ строки PR в карте состояний мержа. */

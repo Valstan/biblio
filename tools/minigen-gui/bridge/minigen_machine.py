@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 #: Каталог с реестром круга — тот же, что у круга флота (D-267, §16.4).
@@ -118,8 +119,32 @@ def _area_of(cmd: str) -> str:
     return match.group(1) if match else ""
 
 
-def snapshot(core=None) -> dict:
-    """Срез «машины»: нагрузка, кто чем грузит, стек Сарафана, живые агенты."""
+_SNAPSHOT_CACHE: dict = {"ts": 0.0, "data": {}, "fn": None}
+
+#: Сколько секунд живёт снимок процессов (запрос к PowerShell не из дешёвых).
+SNAPSHOT_TTL_SEC = 10.0
+
+
+def process_snapshot(fresh: bool = False) -> dict:
+    """Срез процессов машины: pid, имя, командная строка, CPU, RAM.
+
+    ⚠️ Общая точка для всех, кому нужны процессы: и «живой десктоп»
+    (промт КАРМАНА #511), и нагрузка машины, и замер памяти агентов. Один
+    запрос PowerShell вместо трёх — а запрос этот не из дешёвых.
+
+    ⚠️ Снимок **кэшируется** на `SNAPSHOT_TTL_SEC`: окно спрашивает состояние
+    по таймеру, а каждый запрос — это новый PowerShell (и мигающее окно без
+    `CREATE_NO_WINDOW`).
+
+    ⚠️ Кэш **не переживает подмену сборщика**: приёмка подменяет
+    `_run_powershell`, и подмена обязана быть видна сразу (иначе тест взял бы
+    чужой снимок и «прошёл» бы не по существу).
+    """
+    now = time.time()
+    if (not fresh and _SNAPSHOT_CACHE["data"]
+            and _SNAPSHOT_CACHE["fn"] is _run_powershell
+            and now - _SNAPSHOT_CACHE["ts"] < SNAPSHOT_TTL_SEC):
+        return _SNAPSHOT_CACHE["data"]
     data = _run_powershell(_PS_SNAPSHOT)
     procs = data.get("procs") or []
     if isinstance(procs, dict):
@@ -127,6 +152,51 @@ def snapshot(core=None) -> dict:
     ports = data.get("ports") or []
     if isinstance(ports, dict):
         ports = [ports]
+    out = {
+        "cpu": int(data.get("cpu") or 0),
+        "ram_total": int(data.get("ram_total") or 0),
+        "ram_free": int(data.get("ram_free") or 0),
+        "procs": procs,
+        "ports": ports,
+        # ⚠️ «Данные есть» — это про **сам ответ** PowerShell: пустой ответ
+        # значит «не знаю», а не «ноль» (приёмка `test_machine.py`).
+        "known": bool(data),
+    }
+    _SNAPSHOT_CACHE["ts"] = now
+    _SNAPSHOT_CACHE["data"] = out
+    _SNAPSHOT_CACHE["fn"] = _run_powershell
+    return out
+
+
+def ram_of_pid(procs: list, pid: int) -> int:
+    """Сколько памяти ест процесс (МБ); 0 — процесса нет или он не найден."""
+    try:
+        wanted = int(pid or 0)
+    except (TypeError, ValueError):
+        return 0
+    if wanted <= 0:
+        return 0
+    for proc in procs or []:
+        if not isinstance(proc, dict):
+            continue
+        try:
+            if int(proc.get("pid") or 0) == wanted:
+                return int(proc.get("ram") or 0)
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def snapshot(core=None) -> dict:
+    """Срез «машины»: нагрузка, кто чем грузит, стек Сарафана, живые агенты.
+
+    ⚠️ Сбор **общий и кэшированный** (10 с): окно спрашивает нагрузку, живой
+    десктоп и память агентов по одному таймеру — три запроса PowerShell на
+    цикл это слишком. Свежесть важна тут не больше, чем период опроса окна.
+    """
+    data = process_snapshot()
+    procs = data.get("procs") or []
+    ports = data.get("ports") or []
 
     by_area: dict[str, dict] = {}
     for proc in procs:
@@ -183,7 +253,7 @@ def snapshot(core=None) -> dict:
                  "cpu": int(p.get("cpu") or 0), "ram_mb": int(p.get("ram") or 0),
                  "cmd": _short(str(p.get("cmd") or ""))} for p in top],
         "by_area": sorted(by_area.values(), key=lambda a: -a["ram_mb"]),
-        "known": bool(data),
+        "known": bool(data.get("known")),
     }
 
     circle = _circle_areas()

@@ -483,10 +483,111 @@ describe('честность списка', () => {
       messages: 0,
       history: 'none',
       sessionId: '',
-      source: 'program'
+      source: 'program',
+      // ⚠️ Промт КАРМАНА #511: у строки нитки появились «где исполняется» и
+      // «сколько памяти» — пустые значения означают «не знаем», а не «ноль».
+      where: '',
+      memoryMb: 0,
+      canSend: false,
+      desktopKey: ''
     }
     const decision = closeDecision(row)
     expect(decision.ok).toBe(false)
     expect(decision.reason).toContain('нечего')
+  })
+})
+
+describe('живой десктоп владельца (промт КАРМАНА #511)', () => {
+  it('сессия живого десктопа — в том же списке, с режимом и местом', () => {
+    const rows = threadRows({
+      chats: [],
+      fleet: null,
+      desktop: {
+        areas: [],
+        desktops: [
+          {
+            key: 'p-brain2',
+            slug: 'brain2',
+            title: 'Правлящий',
+            folder: 'D:\\valstan\\REPO\\brain_matrica',
+            dir: 'C:\\Users\\valstan\\.minimax-areas\\p-brain2',
+            registered: true,
+            live: true,
+            pids: [6212],
+            ram_mb: 2287,
+            procs: 8,
+            workspace: 'D:\\valstan\\REPO\\brain_matrica\\.claude\\worktrees\\manager',
+            exists: true,
+            sessions: [
+              {
+                session_id: 'mvs_desktop',
+                title: 'Ночная смена',
+                status: 'started',
+                verdict: 'работает',
+                reason: '',
+                updated_at_ms: 1
+              }
+            ]
+          }
+        ],
+        root: 'C:\\Users\\valstan\\.minimax-areas',
+        source: 'каталоги данных',
+        known: true
+      }
+    })
+    expect(rows).toHaveLength(1)
+    const row = rows[0]
+    // ⚠️ Режим — «свой десктоп»: это не «вне программы» и не «вкладка».
+    expect(row.mode).toBe('desktop')
+    expect(row.modeTitle).toBe('свой десктоп')
+    expect(row.source).toBe('desktop')
+    // ⚠️ «Где исполняется» и «сколько памяти» — то, чего не хватало владельцу.
+    expect(row.where).toContain('worktrees')
+    expect(row.memoryMb).toBe(2287)
+    expect(row.canSend).toBe(true)
+    expect(row.desktopKey).toBe('p-brain2')
+  })
+
+  it('история живой сессии читается по своему пути', () => {
+    const rows = threadRows({
+      chats: [],
+      fleet: null,
+      desktop: {
+        areas: [],
+        desktops: [
+          {
+            key: 'p-brain2',
+            slug: 'brain2',
+            title: '',
+            folder: '',
+            dir: '',
+            registered: true,
+            live: true,
+            pids: [],
+            ram_mb: 0,
+            procs: 0,
+            workspace: '',
+            exists: true,
+            sessions: [
+              {
+                session_id: 'mvs_desktop',
+                title: 'Ночная смена',
+                status: 'idle',
+                verdict: 'готова',
+                reason: '',
+                updated_at_ms: 1
+              }
+            ]
+          }
+        ],
+        root: '',
+        source: '',
+        known: true
+      }
+    })
+    const target = historyTarget(rows[0])
+    expect(target.kind).toBe('desktop')
+    expect(target.desktopKey).toBe('p-brain2')
+    expect(target.sessionId).toBe('mvs_desktop')
   })
 })

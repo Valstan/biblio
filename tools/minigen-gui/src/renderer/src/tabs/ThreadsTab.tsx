@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { AgentChat, Area, FleetSnapshot, MachineSnapshot, Snapshot } from '@shared/types'
+import type {
+  AgentChat,
+  Area,
+  DesktopSnapshot,
+  FleetSnapshot,
+  MachineSnapshot,
+  Snapshot
+} from '@shared/types'
 import { api } from '../api'
 import AgentsTab from './AgentsTab'
 import FleetPanel from './FleetPanel'
 import ThreadChat from './ThreadChat'
+import { memoryLabel, whereLabel } from './desktop-view'
 import {
   closeConfirmText,
   closePlan,
@@ -71,18 +79,23 @@ export default function ThreadsTab({
 }: Props) {
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null)
   const [machine, setMachine] = useState<MachineSnapshot | null>(null)
+  /** Снимок живого десктопа (промт КАРМАНА #511). */
+  const [desktop, setDesktop] = useState<DesktopSnapshot | null>(null)
   /** Заметка экрана (например, отказ закрыть нитку с вопросом). */
   const [note, setNote] = useState('')
   /** Пояснения флота и машины — их показывает панель флота. */
   const [fleetNote, setFleetNote] = useState('')
   const [machineNote, setMachineNote] = useState('')
+  /** Пояснение по живому десктопу (если мост не ответил). */
+  const [desktopNote, setDesktopNote] = useState('')
   const [selected, setSelected] = useState('')
   const [closing, setClosing] = useState(false)
 
   const load = useCallback(async () => {
-    const [fleetResult, machineResult] = await Promise.allSettled([
+    const [fleetResult, machineResult, desktopResult] = await Promise.allSettled([
       api.fleetStatus(),
-      api.machineStatus()
+      api.machineStatus(),
+      api.desktopDiscover()
     ])
     if (fleetResult.status === 'fulfilled') {
       setFleet(fleetResult.value)
@@ -98,6 +111,14 @@ export default function ThreadsTab({
         `машину не спросили: ${String((machineResult.reason as Error)?.message || machineResult.reason)}`
       )
     }
+    if (desktopResult.status === 'fulfilled') {
+      setDesktop(desktopResult.value)
+      setDesktopNote('')
+    } else {
+      setDesktopNote(
+        `живой десктоп не спросили: ${String((desktopResult.reason as Error)?.message || desktopResult.reason)}`
+      )
+    }
   }, [])
 
   useEffect(() => {
@@ -106,10 +127,10 @@ export default function ThreadsTab({
     return () => window.clearInterval(timer)
   }, [load])
 
-  /** Единый список ниток: агенты программы + нитки круга, без деления. */
+  /** Единый список ниток: агенты программы + нитки круга + живой десктоп. */
   const rows = useMemo(
-    () => threadRows({ chats: agentChats, fleet }),
-    [agentChats, fleet]
+    () => threadRows({ chats: agentChats, fleet, desktop }),
+    [agentChats, fleet, desktop]
   )
 
   /**
@@ -202,6 +223,17 @@ export default function ThreadsTab({
 
       {note && <div className="banner">{note}</div>}
 
+      {/* ⚠️ Живой десктоп владельца (промт КАРМАНА #511): сколько десктопов
+          открыто и где программа их ищет. */}
+      {desktopNote && <div className="banner">{desktopNote}</div>}
+      {desktop && desktop.desktops.length > 0 && (
+        <p className="muted small">
+          Живых десктопов: {desktop.desktops.length} (
+          {desktop.desktops.map((item) => item.title || item.key).join(', ')}) —
+          программа нашла их сама, по каталогам данных и процессам MiniMax Code.
+        </p>
+      )}
+
       {/* ⚠️ Список слева, диалог справа (промт КАРМАНА #477). */}
       <div className="threads-layout">
         <aside className="card threads-list">
@@ -249,6 +281,15 @@ export default function ThreadsTab({
                       <div className="muted small ellipsis" title={row.worktree}>
                         дерево: {row.worktree}
                       </div>
+                    )}
+                    {/* ⚠️ «Где исполняется» и «сколько памяти» (промт #511). */}
+                    {row.where && (
+                      <div className="muted small ellipsis" title={row.where}>
+                        где: {whereLabel(row.where)}
+                      </div>
+                    )}
+                    {row.memoryMb > 0 && (
+                      <div className="muted small">память: {memoryLabel(row.memoryMb)}</div>
                     )}
                   </button>
                 </li>

@@ -21,6 +21,8 @@ import type {
   DbImportPlan,
   DbImportReport,
   DbStatus,
+  DesktopSendResult,
+  DesktopSnapshot,
   FleetSnapshot,
   GeneActionResult,
   GeneMap,
@@ -135,6 +137,43 @@ export const api = {
       session_id: sessionId
     }),
   networkCheck: () => call<NetworkState>('network.check'),
+  // ── живой десктоп владельца (промт КАРМАНА #511) ────────────────────────
+  /**
+   * Найти уже запущенный MiniMax Code: его области, десктопы и сессии.
+   *
+   * ⚠️ Никакой настройки со стороны владельца: программа сама смотрит
+   * каталоги данных областей и процессы MiniMax Code.
+   */
+  desktopDiscover: () => call<DesktopSnapshot>('desktop.discover'),
+  /** Переписка живой сессии (по ключу области — и для области вне реестра). */
+  desktopRead: (area: string, sessionId: string, last = 50) =>
+    call<{ session_id?: string; title?: string; area?: string;
+            messages?: { role: string; text: string; at?: number }[] }>(
+      'desktop.read',
+      { area, session_id: sessionId, last }
+    ),
+  /**
+   * Послать команду в живую сессию (десктопа владельца или свою).
+   *
+   * ⚠️ Отправка идёт **в фоне**: мост отвечает сразу, а итог окно спрашивает
+   * по `desktopSendResult`.
+   */
+  desktopSend: (area: string, sessionId: string, text: string, forceClosed = false) =>
+    call<DesktopSendResult>('desktop.send', {
+      area,
+      session_id: sessionId,
+      text,
+      force_closed: forceClosed
+    }),
+  /** Итог отправки в живую сессию. */
+  desktopSendResult: (token: string) =>
+    call<DesktopSendResult>('desktop.send_result', { token }),
+  /** Сменить аккаунт MiniMax для области (пул токенов КАРМАНА). */
+  desktopSwitchAccount: (area: string) =>
+    call<{ ok?: boolean; code?: number; why?: string; log?: string; error?: string }>(
+      'desktop.switch_account',
+      { area }
+    ),
   journal: (params: { limit?: number; contains?: string; tag?: string }) =>
     call<{ lines: JournalLine[]; path: string }>('journal.read', params),
   stats: (days: number) => call<Stats>('stats.summary', { days }),
