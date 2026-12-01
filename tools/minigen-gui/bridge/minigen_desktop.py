@@ -150,9 +150,12 @@ def parse_desktop_cmd(cmd: str) -> dict[str, str]:
 
     match = _USER_DATA_DIR.search(text)
     if match:
-        parts = Path(match.group(1).replace("/", "\\")).parts
+        # ⚠️ Путь режем **сами** по обоим разделителям: `pathlib.Path` на
+        # POSIX не знает обратного слэша ⇒ на CI (Linux) область не находилась
+        # никогда (живой случай 01.12, гейт был красным).
+        parts = [part for part in re.split(r"[\\/]+", match.group(1)) if part]
         # ⚠️ Каталог данных называется `.minimax-areas` — **с точкой**: сравниваем
-        # без неё, иначе область не находилась никогда (живой случай 01.12).
+        # без неё, иначе область не находилась никогда.
         for index, part in enumerate(parts):
             if part.lower().lstrip(".") == "minimax-areas":
                 if index + 1 < len(parts):
@@ -168,17 +171,25 @@ def parse_desktop_cmd(cmd: str) -> dict[str, str]:
     stripped = re.sub(r"--[A-Za-z0-9-]+[=\s]+\"[^\"]*\"", " ", text)
     stripped = re.sub(r"--[A-Za-z0-9-]+[=\s]+\S+", " ", stripped)
     candidates = re.findall(r"\"([^\"]+)\"|(\S+)", stripped)
+    fallback = ""
     for quoted, plain in candidates:
         token = quoted or plain
         if not token or token.lower().endswith(".exe"):
             continue
         if not re.match(r"^[A-Za-z]:[\\/]", token):
             continue
+        if not fallback:
+            fallback = token
         try:
             if Path(token).is_dir():
                 out["workspace"] = token
+                break
         except OSError:
             continue
+    # ⚠️ Папки может не быть на этой машине (например, в приёмке на CI) ⇒
+    # берём первый подходящий путь: иначе проект был бы «неизвестен».
+    if not out["workspace"]:
+        out["workspace"] = fallback
     return out
 
 

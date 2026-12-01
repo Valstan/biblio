@@ -119,7 +119,7 @@ def _area_of(cmd: str) -> str:
     return match.group(1) if match else ""
 
 
-_SNAPSHOT_CACHE: dict = {"ts": 0.0, "data": {}}
+_SNAPSHOT_CACHE: dict = {"ts": 0.0, "data": {}, "fn": None}
 
 #: Сколько секунд живёт снимок процессов (запрос к PowerShell не из дешёвых).
 SNAPSHOT_TTL_SEC = 10.0
@@ -135,9 +135,15 @@ def process_snapshot(fresh: bool = False) -> dict:
     ⚠️ Снимок **кэшируется** на `SNAPSHOT_TTL_SEC`: окно спрашивает состояние
     по таймеру, а каждый запрос — это новый PowerShell (и мигающее окно без
     `CREATE_NO_WINDOW`).
+
+    ⚠️ Кэш **не переживает подмену сборщика**: приёмка подменяет
+    `_run_powershell`, и подмена обязана быть видна сразу (иначе тест взял бы
+    чужой снимок и «прошёл» бы не по существу).
     """
     now = time.time()
-    if not fresh and now - _SNAPSHOT_CACHE["ts"] < SNAPSHOT_TTL_SEC:
+    if (not fresh and _SNAPSHOT_CACHE["data"]
+            and _SNAPSHOT_CACHE["fn"] is _run_powershell
+            and now - _SNAPSHOT_CACHE["ts"] < SNAPSHOT_TTL_SEC):
         return _SNAPSHOT_CACHE["data"]
     data = _run_powershell(_PS_SNAPSHOT)
     procs = data.get("procs") or []
@@ -158,6 +164,7 @@ def process_snapshot(fresh: bool = False) -> dict:
     }
     _SNAPSHOT_CACHE["ts"] = now
     _SNAPSHOT_CACHE["data"] = out
+    _SNAPSHOT_CACHE["fn"] = _run_powershell
     return out
 
 
@@ -183,12 +190,11 @@ def ram_of_pid(procs: list, pid: int) -> int:
 def snapshot(core=None) -> dict:
     """Срез «машины»: нагрузка, кто чем грузит, стек Сарафана, живые агенты.
 
-    ⚠️ Сбор здесь **свежий** (`fresh=True`): снимок нагрузки — это «сейчас»,
-    и кэш в 10 секунд тут обманывал бы (плюс подмена сбора в приёмке).
-    Кэш остаётся там, где снимок зовут **много раз подряд** (живой десктоп,
-    замер памяти агентов).
+    ⚠️ Сбор **общий и кэшированный** (10 с): окно спрашивает нагрузку, живой
+    десктоп и память агентов по одному таймеру — три запроса PowerShell на
+    цикл это слишком. Свежесть важна тут не больше, чем период опроса окна.
     """
-    data = process_snapshot(fresh=True)
+    data = process_snapshot()
     procs = data.get("procs") or []
     ports = data.get("ports") or []
 
