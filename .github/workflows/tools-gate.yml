@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - 'tools/minimax-project-areas/**'
+      - '.github/workflows/tools-gate.yml'
       # ⚠️ Приёмка системы мозга (`test_brain_system.py`) читает **передачу
       # смены** и линзу ⇒ правка этих документов обязана запускать гейт.
       # Без этого правка записи о смене уходила в master без гейта (01.12).
@@ -19,6 +20,7 @@ on:
     branches: [master]
     paths:
       - 'tools/minimax-project-areas/**'
+      - '.github/workflows/tools-gate.yml'
       - 'docs/SESSION_HANDOFF.md'
       - 'docs/brain/**'
 
@@ -49,6 +51,8 @@ jobs:
         run: python3 tools/minimax-project-areas/test_rollout_covers_runtime_files.py
       - name: Приёмка сброса сессии на месте
         run: python3 tools/minimax-project-areas/test_session_reset_in_place.py
+      - name: Приёмка переноса нитки при уже закрытой сессии (ночная смена 01.12)
+        run: python3 tools/minimax-project-areas/test_rotate_closed_session.py
       - name: Приёмка лечения сессий по решению «Управляющего» (промт #172)
         run: python3 tools/minimax-project-areas/test_thread_treatment.py
       - name: Приёмка пробелов #172 (предел простоя вынесен явно; секретов в паспорте нет)
