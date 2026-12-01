@@ -355,6 +355,17 @@ describe('кнопка «Слить» в очереди', () => {
     expect(MERGE_CONFIRM_LABEL).toBe('Точно?')
   })
 
+  it('подтверждение отвечает на вопрос «слить — это всё-таки смержить?»', () => {
+    // ⚠️ Заказ владельца (01.12, промт КАРМАНА #511): «я не понимаю, что
+    // такое «слить» — это всё-таки смержить или что». Значит текст обязан
+    // сказать: **влить PR в `main` репозитория X**, и что будет после.
+    const text = mergeConfirmText(queue().items[0])
+    expect(text).toContain('вольётся в «main»')
+    expect(text).toContain('Valstan/karman')
+    expect(text).toContain('закроется')
+    expect(text).toContain('решение владельца')
+  })
+
   it('состояния кнопки: ждёт, сливает, слито, отказ', () => {
     expect(mergeIdle().status).toBe('idle')
     expect(mergeConfirm(queue().items[0]).status).toBe('confirm')

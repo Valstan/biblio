@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,7 @@ import minigen_fleet_prompts as fleet_prompts_mod  # noqa: E402 — живые �
 import minigen_review as review_mod     # noqa: E402 — очередь готовых PR круга (30.11)
 import minigen_questions as questions_mod  # noqa: E402 — вопросы владельца (30.11)
 import minigen_machine as machine_mod   # noqa: E402 — нагрузка машины и стек Сарафана (30.11)
+import minigen_desktop as desktop_mod   # noqa: E402 — живой десктоп владельца (#511)
 import minigen_day as day_mod            # noqa: E402 — «Сутки»: кто работал и обслуживался (#432)
 import minigen_tick as tick_mod          # noqa: E402 — ТИК-ТАК: планировщик работы агентов (D-274)
 import minigen_proxy as proxy_mod        # noqa: E402 — прокси из реестра машины (#499)
@@ -332,6 +334,9 @@ class Bridge:
         # ⚠️ Промт КАРМАНА #471: очередь заданий от круга флота (внешний вход).
         self._task_stop = threading.Event()
         self._task_thread: threading.Thread | None = None
+        # ⚠️ Живой десктоп (#511): отправки команд в живые сессии идут **в
+        # фоне**, а окно спрашивает итог по токену (`desktop.send_result`).
+        self._desktop_sends: dict[str, dict[str, Any]] = {}
         # ⚠️ ТИК-ТАК (решение D-274): служба планировщика работы агентов.
         # Пока выключена (настройка `tickEnabled`) — поток спит и ничего не
         # трогает. Нагрузка машины и число свободных мест **кэшируются**:
@@ -520,6 +525,14 @@ class Bridge:
             "sessions.send": self.cmd_sessions_send,
             "sessions.rotate": self.cmd_sessions_rotate,
             "sessions.close": self.cmd_sessions_close,
+            # ⚠️ Живой десктоп владельца (промт КАРМАНА #511): найти уже
+            # запущенный MiniMax Code, послать в его сессию команду и сменить
+            # аккаунт области — из одного окна.
+            "desktop.discover": self.cmd_desktop_discover,
+            "desktop.read": self.cmd_desktop_read,
+            "desktop.send": self.cmd_desktop_send,
+            "desktop.send_result": self.cmd_desktop_send_result,
+            "desktop.switch_account": self.cmd_desktop_switch_account,
             "network.check": self.cmd_network_check,
             "journal.read": self.cmd_journal_read,
             "stats.summary": self.cmd_stats_summary,
@@ -1263,6 +1276,75 @@ class Bridge:
         self.core.log("Панель «МиниГен»: %s — ротация сессии %s" % (
             area["slug"], sess["session_id"][:12]))
         return state.jsonable(rep)
+
+    # ──────────────────────────────────────────── живой десктоп (#511)
+    def cmd_desktop_discover(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Найти уже запущенный MiniMax Code: области, десктопы, сессии.
+
+        ⚠️ Никакой настройки со стороны владельца: программа сама смотрит
+        каталоги данных областей (`%USERPROFILE%\\.minimax-areas\\*`) и
+        процессы MiniMax Code.
+        """
+        try:
+            snap = desktop_mod.discover(self.mods,
+                                        with_sessions=bool(args.get("sessions", True)))
+        except Exception as exc:  # noqa: BLE001 — снимок не должен ронять окно
+            return {"error": "живой десктоп не прочитан: %s" % exc}
+        return state.jsonable(snap)
+
+    def cmd_desktop_send(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Послать команду в живую сессию (десктопа владельца или свою).
+
+        ⚠️ Отправка идёт **в фоне**: ждать её нельзя — мост обслуживает окно,
+        а команда может уйти в рантайм на минуты. Окно спрашивает итог по
+        `desktop.send_result`.
+        """
+        key = str(args.get("area") or args.get("slug") or "")
+        session_id = str(args.get("session_id") or "")
+        text = str(args.get("text") or "")
+        force_closed = bool(args.get("force_closed"))
+        token = uuid.uuid4().hex[:12]
+        item: dict[str, Any] = {
+            "token": token, "done": False, "ok": False,
+            "why": "команда уходит в сессию…",
+            "area": key, "session_id": session_id,
+        }
+        self._desktop_sends[token] = item
+
+        def work() -> None:
+            try:
+                result = desktop_mod.send_command(self.mods, key, session_id, text,
+                                                  force_closed=force_closed)
+            except Exception as exc:  # noqa: BLE001 — сбой не должен ронять мост
+                result = {"ok": False, "why": "команда не вышла: %s" % exc}
+            item.update(result or {})
+            item["done"] = True
+
+        threading.Thread(target=work, daemon=True).start()
+        return {"started": True, "token": token, "area": key,
+                "session_id": session_id, "channel": desktop_mod.SEND_CHANNEL}
+
+    def cmd_desktop_send_result(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Итог отправки в живую сессию (окно спрашивает по токену)."""
+        token = str(args.get("token") or "")
+        item = self._desktop_sends.get(token)
+        if not item:
+            return {"error": "не знаю такой отправки: %s" % token}
+        return state.jsonable(item)
+
+    def cmd_desktop_read(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Переписка живой сессии — по ключу области (и для области вне реестра)."""
+        key = str(args.get("area") or args.get("slug") or "")
+        session_id = str(args.get("session_id") or "")
+        result = desktop_mod.read_messages(self.mods, key, session_id,
+                                           int(args.get("last") or 50))
+        return state.jsonable(result)
+
+    def cmd_desktop_switch_account(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Сменить аккаунт MiniMax для области (пул токенов КАРМАНА)."""
+        key = str(args.get("area") or args.get("slug") or "")
+        result = desktop_mod.switch_account(self.mods, key)
+        return state.jsonable(result)
 
     # ──────────────────────────────────────── решение о лечении сессии (#172)
     def cmd_treat_decision(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2224,6 +2306,32 @@ class Bridge:
         return agents_mod.agent_state()
 
     # ─────────────────────────────── агенты, запущенные внутри «МиниГена»
+    def _agent_ram_mb(self, mode: str, item: dict[str, Any]) -> int:
+        """Сколько памяти ест агент (МБ) — по его режиму запуска.
+
+        ⚠️ Промт КАРМАНА #511: владелец жаловался, что «не видит, где они
+        выполняются» и сколько едят. Отсюда и замер:
+        - **свой десктоп** — память его дерева процессов MiniMax Code
+          (в разы больше всего остального);
+        - **без окна** — память его процесса `mcode`;
+        - **вкладка в «МиниГене»** — своей памяти нет: вкладка живёт **в
+          окне программы**, и её стоимость — общая на всех вкладок.
+        """
+        if mode == agent_chats.MODE_TAB:
+            return 0
+        try:
+            procs = machine_mod.process_snapshot().get("procs") or []
+        except Exception:  # noqa: BLE001 — замер не главное
+            return 0
+        if mode == agent_chats.MODE_HEADLESS:
+            return machine_mod.ram_of_pid(procs, int(item.get("pid") or 0))
+        # Свой десктоп: ищем область агента среди живых десктопов.
+        area = str(item.get("area") or "").strip()
+        for desk in desktop_mod.live_desktops(procs):
+            if desk.get("slug") == area or desk.get("area") == area:
+                return int(desk.get("ram_mb") or 0)
+        return 0
+
     def _agent_chats_view(self) -> list[dict[str, Any]]:
         """Кто запущен внутри «МиниГена»: агенты, их чаты и их вопросы.
 
@@ -2266,6 +2374,10 @@ class Bridge:
                 # «МиниГене» / вовсе без окна.
                 "mode": mode,
                 "mode_title": agent_chats.mode_title(mode),
+                # ⚠️ Промт КАРМАНА #511: сколько памяти ест агент. Вкладка
+                # живёт **в окне программы** ⇒ своей памяти у неё нет (0) —
+                # честно «не измерено», а не «ноль».
+                "ram_mb": self._agent_ram_mb(mode, item),
                 # ⚠️ Промт КАРМАНА #477: у нитки видно **рабочее дерево и
                 # ветку** — две нитки одного репозитория в разных деревьях
                 # не конфликтуют (дерево нитки уточняется по живой сессии).
@@ -3573,12 +3685,38 @@ class Bridge:
         force = bool(args.get("force"))
         return self._review_queue(force=force)
 
+    def _queue_has_pr(self, repo: str, number: int) -> bool | None:
+        """Есть ли такой PR в снимке очереди (`None` — снимка нет, не знаем).
+
+        ⚠️ Промт КАРМАНА #511: кнопка «Слить» должна отказывать и с причиной
+        «это не тот PR». Проверка идёт **по тому снимку, который владелец видел**
+        ⇒ мёржится ровно то, что показано.
+        """
+        data = (self._review_cache or {}).get("data") or {}
+        items = data.get("items") or []
+        if not items:
+            return None
+        target = str(repo or "").strip().lower()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                item_number = int(item.get("number") or 0)
+            except (TypeError, ValueError):
+                item_number = 0
+            if item_number != number:
+                continue
+            item_repo = str(item.get("repo") or "").strip().lower()
+            if not target or not item_repo or item_repo == target:
+                return True
+        return False
+
     def cmd_review_merge(self, args: dict[str, Any]) -> dict[str, Any]:
         """Слить PR круга — **по кнопке владельца** (вкладка «На проверку»).
 
         ⚠️ Решение остаётся за человеком: мёржит он сам, кнопкой в окне.
         Программа проверяет перед мержем и отказывает с причиной: PR не из
-        круга, PR не открыт, проверки CI не зелёные.
+        круга, PR не открыт, проверки CI не зелёные, это не тот PR.
 
         ⚠️ Мерж — **только squash**, без `--admin` и без `--delete-branch`:
         ветку сносит человек руками (канон проекта).
@@ -3592,6 +3730,14 @@ class Bridge:
             number = int(args.get("number") or 0)
         except (TypeError, ValueError):
             number = 0
+        # ⚠️ Сначала — «это не тот PR»: в очереди, которую видел владелец, его
+        # нет. Мержить то, чего не показывали, нельзя.
+        if self._queue_has_pr(repo, number) is False:
+            return {"ok": False, "merged": False,
+                    "error": "это не тот PR: №%d в %s нет в очереди круга "
+                             "(возможно, его уже слили или он не открыт)"
+                             % (number, repo),
+                    "pr": {}}
         registry = fleet_mod.read_json(fleet_mod.registry_path(), None,
                                        "Реестр круга")
         out = review_mod.merge(repo, number, registry)

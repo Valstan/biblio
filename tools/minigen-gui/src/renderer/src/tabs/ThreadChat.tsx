@@ -17,6 +17,17 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import ChatTab from './ChatTab'
 import {
+  SEND_HINT,
+  SEND_LABEL,
+  SEND_PLACEHOLDER,
+  SWITCH_HINT,
+  SWITCH_LABEL,
+  memoryLabel,
+  sendResultText,
+  switchConfirmText,
+  whereLabel
+} from './desktop-view'
+import {
   forgetThreadHistory,
   loadThreadHistory,
   threadMessages,
@@ -42,6 +53,16 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
   const [messages, setMessages] = useState<ThreadMessage[]>([])
   const [note, setNote] = useState('')
   const [loading, setLoading] = useState(false)
+  /** Текст команды в живую сессию (промт КАРМАНА #511). */
+  const [command, setCommand] = useState('')
+  /** Ответ моста на отправку — словами. */
+  const [sendNote, setSendNote] = useState('')
+  /** Отправка идёт — ждём итог. */
+  const [sending, setSending] = useState(false)
+  /** Смена аккаунта идёт. */
+  const [switching, setSwitching] = useState(false)
+  /** Владелец нажал «всё равно» — снимаем запреты стражи сторожа. */
+  const [force, setForce] = useState(false)
   // ⚠️ Цель — **по ссылке**: иначе загрузчик истории пересоздаётся на каждой
   // отрисовке, и эффект чтения истории крутит окно по кругу.
   const target = useMemo(() => (row ? historyTarget(row) : null), [row])
@@ -58,19 +79,32 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
   const kind = target?.kind ?? 'none'
   const sessionKind = kind === 'session'
   const chatKind = kind === 'chat'
+  const desktopKind = kind === 'desktop'
   const slug = target?.slug ?? ''
   const sessionId = target?.sessionId ?? ''
+  const desktopKey = target?.desktopKey ?? ''
 
-  /** Прочитать историю нитки (из кэша или у моста). */
+  /** Read the thread history (from cache or from the bridge). */
   const load = useCallback(
     async (force: boolean) => {
-      if (!sessionKind || !sessionId) return
-      const item: HistoryTarget = { kind: 'session', chatKey: '', slug, sessionId }
+      if (!sessionKind && !desktopKind) return
+      if (!sessionId) return
+      const item: HistoryTarget = {
+        kind: desktopKind ? 'desktop' : 'session',
+        chatKey: '',
+        slug,
+        sessionId,
+        desktopKey: desktopKey ?? ''
+      }
       if (force) forgetThreadHistory(item)
       setLoading(true)
       try {
         const items = await loadThreadHistory(item, async (req) => {
-          const res = await api.sessionsRead(req.slug, req.sessionId)
+          // ⚠️ A live desktop session is read by the **area key**: the area may
+          // not be in the registry — and its history is still visible.
+          const res = desktopKind
+            ? await api.desktopRead(req.desktopKey ?? '', req.sessionId)
+            : await api.sessionsRead(req.slug, req.sessionId)
           return threadMessages(res?.messages)
         })
         setMessages(items)
@@ -81,14 +115,81 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
         setLoading(false)
       }
     },
-    [sessionKind, sessionId, slug]
+    [sessionKind, desktopKind, sessionId, slug, desktopKey]
   )
 
   useEffect(() => {
     setMessages([])
     setNote('')
-    if (sessionKind) void load(false)
-  }, [row?.key, sessionKind, load])
+    setSendNote('')
+    setCommand('')
+    if (sessionKind || desktopKind) void load(false)
+  }, [row?.key, sessionKind, desktopKind, load])
+
+  /**
+   * Послать команду в живую сессию (промт КАРМАНА #511).
+   *
+   * ⚠️ Отправка идёт **в фоне** (мост отвечает сразу, а команда может идти
+   * минутами) ⇒ итог спрашиваем по токену, а не ждём в ответе.
+   */
+  const sendCommand = async () => {
+    if (!desktopKind || !desktopKey || !sessionId) return
+    const text = (command || '').trim() || 'Продолжай.'
+    setSending(true)
+    setSendNote('команда уходит в сессию…')
+    try {
+      const started = await api.desktopSend(desktopKey, sessionId, text, force)
+      if (started.error) {
+        setSendNote(`команда не ушла: ${started.error}`)
+        return
+      }
+      const token = started.token || ''
+      let last = started
+      for (let i = 0; i < 30 && !last.done; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 1000))
+        last = await api.desktopSendResult(token)
+      }
+      setSendNote(sendResultText(last))
+      if (last.ok) {
+        setCommand('')
+        void load(true)
+      }
+    } catch (err) {
+      setSendNote(`команда не ушла: ${(err as Error).message}`)
+    } finally {
+      setSending(false)
+    }
+  }
+
+  /**
+   * Сменить аккаунт области живого десктопа (промт КАРМАНА #511).
+   *
+   * ⚠️ Это берёт **аккаунт из пула КАРМАНА** — поэтому спрашиваем владельца
+   * и говорим, что будет.
+   */
+  const switchAccount = async () => {
+    if (!desktopKind || !desktopKey) return
+    const title = row?.area || row?.title || desktopKey
+    if (!window.confirm(switchConfirmText(title))) return
+    setSwitching(true)
+    setSendNote('смена аккаунта…')
+    try {
+      const res = await api.desktopSwitchAccount(desktopKey)
+      if (res.error) {
+        setSendNote(`аккаунт не сменили: ${res.error}`)
+        return
+      }
+      setSendNote(
+        res.ok
+          ? `аккаунт сменён: ${res.why || 'готово'}`
+          : `не сменили: ${res.why || 'причина неизвестна'}`
+      )
+    } catch (err) {
+      setSendNote(`аккаунт не сменили: ${(err as Error).message}`)
+    } finally {
+      setSwitching(false)
+    }
+  }
 
   if (!row) {
     return (
@@ -103,7 +204,7 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
       <div className="row head">
         <h2>{row.title}</h2>
         <div className="row">
-          {sessionKind && (
+          {(sessionKind || desktopKind) && (
             <button className="ghost" onClick={() => void load(true)} disabled={loading}>
               Обновить историю
             </button>
@@ -132,13 +233,23 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
             дерево: {row.worktree}
           </span>
         )}
+        {/* ⚠️ «Где исполняется» и «сколько памяти» (промт КАРМАНА #511:
+            владелец жаловался — «не вижу, где они выполняются». */}
+        {row.where && (
+          <span className="chip muted" title={row.where}>
+            где: {whereLabel(row.where)}
+          </span>
+        )}
+        {row.memoryMb > 0 && (
+          <span className="chip muted">память: {memoryLabel(row.memoryMb)}</span>
+        )}
         {row.pending && <span className="chip warn">есть вопрос</span>}
       </div>
       {row.task && <p className="muted small thread-task">делает: {row.task}</p>}
 
       {note && <div className="banner bad">{note}</div>}
 
-      {sessionKind ? (
+      {sessionKind || desktopKind ? (
         <>
           <div className="chat-log">
             {messages.length === 0 && !loading && (
@@ -151,11 +262,55 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
             ))}
             {loading && <div className="bubble system muted">история читается…</div>}
           </div>
-          <p className="muted small">
-            Нитка работает вне программы: её переписку ведёт круг. Из окна её
-            видно и можно закрыть вместе с сессией, но отправить ей реплику отсюда
-            нельзя — это делает круг.
-          </p>
+          {desktopKind ? (
+            /* ⚠️ Живой десктоп владельца (промт КАРМАНА #511): этой сессией
+               можно управлять из окна — послать команду и сменить аккаунт. */
+            <div className="thread-desktop">
+              <div className="row">
+                <input
+                  className="grow"
+                  value={command}
+                  placeholder={SEND_PLACEHOLDER}
+                  onChange={(event) => setCommand(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey) {
+                      event.preventDefault()
+                      void sendCommand()
+                    }
+                  }}
+                />
+                <button onClick={() => void sendCommand()} disabled={sending}>
+                  {SEND_LABEL}
+                </button>
+              </div>
+              <label className="muted small row">
+                <input
+                  type="checkbox"
+                  checked={force}
+                  onChange={(event) => setForce(event.target.checked)}
+                />
+                <span>всё равно разбудить (снять запреты стражи сторожа)</span>
+              </label>
+              <div className="row">
+                <button
+                  className="ghost"
+                  onClick={() => void switchAccount()}
+                  disabled={switching}
+                  title={SWITCH_HINT}
+                >
+                  {SWITCH_LABEL}
+                </button>
+              </div>
+              {sendNote && <div className="banner">{sendNote}</div>}
+              <p className="muted small">{SEND_HINT}</p>
+            </div>
+          ) : (
+            <p className="muted small">
+              Нитка работает вне программы: её переписку ведёт круг. Из окна её
+              видно и можно закрыть вместе с сессией, но отправить ей реплику отсюда
+              нельзя — это делает круг.
+            </p>
+          )}
         </>
       ) : chatKind ? (
         <ChatTab chat={row.chatKey} agentTitle={row.title} title={row.title} />

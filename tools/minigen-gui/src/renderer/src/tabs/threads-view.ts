@@ -24,7 +24,7 @@
  * приёмка правилом, а не «на глаз».
  */
 
-import type { AgentChat, FleetSnapshot } from '@shared/types'
+import type { AgentChat, DesktopSnapshot, FleetSnapshot } from '@shared/types'
 import { stateTone, type Tone } from './fleet-view'
 import { launchLabel } from './launch-view'
 
@@ -36,11 +36,16 @@ const DASH = '—'
  *
  * ⚠️ Владелец прямо просил не делить нитки на «таких и не таких». Поэтому
  * источник показывается в строке (словом), а список остаётся один.
+ *
+ * ⚠️ `desktop` — сессия **живого десктопа владельца** (промт КАРМАНА #511):
+ * это не «вне программы» и не «вкладка», а сессия, открытая у него в окне
+ * MiniMax Code. Отдельный источник нужен, чтобы отличать: ею можно
+ * управлять (послать команду, сменить аккаунт).
  */
-export type ThreadSource = 'program' | 'fleet'
+export type ThreadSource = 'program' | 'fleet' | 'desktop'
 
 /** Откуда брать историю переписки нитки. */
-export type ThreadHistory = 'chat' | 'session' | 'none'
+export type ThreadHistory = 'chat' | 'session' | 'desktop' | 'none'
 
 /** Строка единого списка ниток. */
 export interface ThreadRow {
@@ -84,6 +89,17 @@ export interface ThreadRow {
   sessionId: string
   /** Источник нитки (столбец). */
   source: ThreadSource
+  /**
+   * Где нитка **физически исполняется** (заказ владельца 01.12: «не вижу,
+   * где они выполняются»): папка и область.
+   */
+  where: string
+  /** Сколько памяти ест нитка (МБ; 0 — не измерено). */
+  memoryMb: number
+  /** Можно ли из окна послать команду этой нитке. */
+  canSend: boolean
+  /** Ключ области живого десктопа (`p-brain2`) — для команд десктопа. */
+  desktopKey: string
 }
 
 /** Вход сборки списка. */
@@ -92,6 +108,11 @@ export interface ThreadInput {
   chats: AgentChat[]
   /** Снимок флота (`fleet.status`) — живые сессии и круг. */
   fleet: FleetSnapshot | null
+  /**
+   * Снимок живого десктопа (`desktop.discover`) — сессии, открытые у
+   * владельца в его MiniMax Code.
+   */
+  desktop?: DesktopSnapshot | null
 }
 
 // ── состояния ниток (словами — как в таблице флота) ──────────────────────────
@@ -180,6 +201,10 @@ export function threadRows(input: ThreadInput): ThreadRow[] {
       history: 'none',
       sessionId: '',
       source: 'program',
+      where: '',
+      memoryMb: 0,
+      canSend: false,
+      desktopKey: '',
       ...seed
     }
     rows.push(row)
@@ -214,6 +239,7 @@ export function threadRows(input: ThreadInput): ThreadRow[] {
       mode: (chat.mode || '').trim(),
       modeTitle: modeTitleOf(chat.mode, false),
       pid: Number(chat.pid || 0),
+      memoryMb: Number(chat.ram_mb || 0),
       worktree: (chat.worktree || '').trim(),
       branch: (chat.branch || '').trim(),
       chatKey: key,
@@ -356,7 +382,50 @@ export function threadRows(input: ThreadInput): ThreadRow[] {
     if (row.history !== 'chat') row.history = 'session'
   }
 
-  // ── (5) Честное состояние ниток программы ─────────────────────────────────
+  // ── (5) Живой десктоп владельца: сессии, открытые у него в окне ──────────
+  //
+  // ⚠️ Промт КАРМАНА #511: заказ владельца — «не вижу, где они выполняются».
+  // Поэтому строка десктопа говорит **где** (папка и область) и **сколько
+  // памяти ест**, а режим — «свой десктоп»: это не «вне программы» и не
+  // «вкладка», а сессия, которой можно управлять из окна.
+  const desktop = input.desktop ?? null
+  for (const area of desktop?.desktops ?? []) {
+    for (const session of area.sessions ?? []) {
+      const sessionId = (session.session_id || '').trim()
+      if (!sessionId) continue
+      const key = `desktop:${sessionId}`
+      let row = bySession.get(sessionId) ?? null
+      if (!row) {
+        row = make(key, {
+          title: (session.title || area.title || DASH).trim(),
+          area: area.slug || area.key,
+          source: 'desktop',
+          mode: 'desktop',
+          modeTitle: launchLabel('desktop'),
+          desktopKey: area.key
+        })
+        remember(row)
+      }
+      touch(row, {
+        title: (session.title || row.title).trim(),
+        sessionId,
+        task: (session.title || '').trim() || row.task,
+        where: area.workspace || area.folder || area.dir,
+        memoryMb: Number(area.ram_mb || 0),
+        canSend: true
+      })
+      row.history = 'desktop'
+      bySession.set(sessionId, row)
+      // Состояние — по вердикту сторожа («работает», «готова», …).
+      const verdict = (session.verdict || '').trim()
+      if (verdict) {
+        row.state = verdict
+        row.tone = threadTone(row.state)
+      }
+    }
+  }
+
+  // ── (6) Честное состояние ниток программы ─────────────────────────────────
   for (const row of rows) {
     if (row.foreign) continue
     if (row.sessionId && row.state === STATE_IDLE) {
@@ -533,6 +602,8 @@ export interface HistoryTarget {
   slug: string
   /** id сессии (для `sessions.read`). */
   sessionId: string
+  /** Ключ области живого десктопа (для `desktop.read`). */
+  desktopKey?: string
 }
 
 /**
@@ -542,16 +613,23 @@ export interface HistoryTarget {
  * **вне программы** — в базе области (`sessions.read`). Переоткрытие нитки
  * показывает ту же историю: у чата программы она в файле на диске, у сессии —
  * в базе области.
+ *
+ * ⚠️ У нитки **живого десктопа** — свой путь (`desktop.read`): область
+ * задана **ключом каталога**, а не слагом реестра ⇒ так видна и переписка
+ * области, которой в реестре нет.
  */
 export function historyTarget(row: ThreadRow | null | undefined): HistoryTarget {
-  if (!row) return { kind: 'none', chatKey: '', slug: '', sessionId: '' }
+  if (!row) return { kind: 'none', chatKey: '', slug: '', sessionId: '', desktopKey: '' }
   if (row.history === 'chat' && row.chatKey) {
-    return { kind: 'chat', chatKey: row.chatKey, slug: row.area, sessionId: row.sessionId }
+    return { kind: 'chat', chatKey: row.chatKey, slug: row.area, sessionId: row.sessionId, desktopKey: '' }
+  }
+  if (row.history === 'desktop' && row.sessionId) {
+    return { kind: 'desktop', chatKey: '', slug: row.area, sessionId: row.sessionId, desktopKey: row.desktopKey }
   }
   if (row.history === 'session' && row.sessionId) {
-    return { kind: 'session', chatKey: '', slug: row.area, sessionId: row.sessionId }
+    return { kind: 'session', chatKey: '', slug: row.area, sessionId: row.sessionId, desktopKey: '' }
   }
-  return { kind: 'none', chatKey: row.chatKey, slug: row.area, sessionId: row.sessionId }
+  return { kind: 'none', chatKey: row.chatKey, slug: row.area, sessionId: row.sessionId, desktopKey: '' }
 }
 
 /**
@@ -562,6 +640,12 @@ export function historyTarget(row: ThreadRow | null | undefined): HistoryTarget 
  */
 export function emptyHistoryNote(row: ThreadRow | null | undefined): string {
   if (!row) return 'Выберите нитку слева — здесь появится её переписка.'
+  if (row.history === 'desktop') {
+    return (
+      `Переписка сессии «${row.title}» читается из рантайма области ` +
+      `${row.area || DASH}. Сессии ещё не было — лента пуста.`
+    )
+  }
   if (row.history === 'session') {
     return (
       `Переписка нитки «${row.title}» читается из сессии области ${row.area || DASH}. ` +

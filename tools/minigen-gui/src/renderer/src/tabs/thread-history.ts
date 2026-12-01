@@ -34,6 +34,9 @@ const cache = new Map<string, ThreadMessage[]>()
 export function historyCacheKey(target: HistoryTarget): string {
   if (target.kind === 'chat') return `chat:${target.chatKey}`
   if (target.kind === 'session') return `session:${target.sessionId}`
+  // ⚠️ У живой сессии десктопа ключ — **область + сессия**: одна и та же
+  // сессия в разных областях — разные переписки.
+  if (target.kind === 'desktop') return `desktop:${target.desktopKey}:${target.sessionId}`
   return ''
 }
 
