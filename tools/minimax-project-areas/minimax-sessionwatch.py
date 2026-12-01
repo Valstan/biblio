@@ -234,13 +234,29 @@ def sessions_of(area_dir: Path) -> list:
     return out
 
 
+def _session_columns(con) -> set:
+    """Какие колонки есть в таблице сессий рантайма."""
+    try:
+        return {str(r[1]) for r in con.execute(
+            "pragma table_info(local_runtime_sessions)").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
 def _session_rows(con) -> list:
     """Строки сессий области (с «кто сессия» — `purpose` и агент).
 
     ⚠️ На старом рантайме (и в тестовых базах) колонок `purpose`/`agent_name`
     нет ⇒ читаем прежний набор и подставляем пустые значения: сторож не
     должен падать из-за отсутствующей колонки.
+
+    ⚠️ Наличие колонок проверяем **через `pragma table_info`**, а не по
+    исключению: `core.rows` глотает ошибку SQLite и возвращает пустой список
+    ⇒ «широкий» запрос к старой базе выглядел бы как «сессий нет» (регресс,
+    пойманный приёмкой 01.12.2026: разбор области молча возвращал пустоту,
+    а тесты падали на пустом списке вердиктов).
     """
+    cols = _session_columns(con)
     wide = ("select session_id, status, archived, session_kind, title, "
             "workspace_dir, created_at_ms, updated_at_ms, error_code, "
             "error_message, extra_data_json, purpose, agent_name "
@@ -249,10 +265,9 @@ def _session_rows(con) -> list:
               "workspace_dir, created_at_ms, updated_at_ms, error_code, "
               "error_message, extra_data_json from local_runtime_sessions "
               "order by updated_at_ms desc")
-    try:
+    if "purpose" in cols and "agent_name" in cols:
         return core.rows(con, wide)
-    except sqlite3.Error:
-        return [tuple(list(r) + ["", ""]) for r in core.rows(con, narrow)]
+    return [tuple(list(r) + ["", ""]) for r in core.rows(con, narrow)]
 
 
 def last_turn(con, session_id: str) -> dict:
