@@ -4,6 +4,7 @@ import type {
   AgentChat,
   Area,
   AgentsSnapshot,
+  BasketsSnapshot,
   ChatAttachment,
   ChatMessage,
   ChatReply,
@@ -357,8 +358,7 @@ export const api = {
     }),
   // ── «Хранилище промтов» (вкладка «Промты», 25.11) ────────────────────────
   promptsList: (project?: string, view?: PromptsView) =>
-    call<PromptsSnapshot>('prompts.list', {
-      ...(project ? { project } : {}),
+    call<PromptsSnapshot>('prompts.list', {      ...(project ? { project } : {}),
       ...(view ? { view } : {})
     }),
   promptsSave: (payload: { project: string; title: string; body: string }) =>
@@ -369,6 +369,8 @@ export const api = {
     call<{ ok: boolean; error?: string }>('prompts.mark', payload),
   promptsDispatch: (payload: { id: string; project?: string; area: string }) =>
     call<{ ok: boolean; error?: string; why?: string }>('prompts.dispatch', payload),
+  // ⚠️ Корзины разделов машины: что в них лежит и что пришло (02.12.2026).
+  baskets: () => call<BasketsSnapshot>('baskets.snapshot'),
   // ── копия: режимы, первый запуск, обмен наработками (25.11, #131) ────────
   cloneStatus: () => call<CloneStatus>('clone.status'),
   cloneSetup: (args: { mode?: CopyMode; upstream?: string; pool?: string; private?: boolean }) =>

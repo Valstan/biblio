@@ -185,7 +185,8 @@ def read_section(section: str) -> tuple[list[dict[str, Any]], str]:
             continue
         if not pid:
             continue
-        out.append({"id": pid, "title": str(item.get("title") or "")})
+        out.append({"id": pid, "title": str(item.get("title") or ""),
+                    "created_at": str(item.get("created_at") or "")})
     return out, ""
 
 

@@ -22,6 +22,7 @@ import TickTakTab from './tabs/TickTakTab'
 import ReviewTab from './tabs/ReviewTab'
 import QuestionsTab from './tabs/QuestionsTab'
 import PromptsTab from './tabs/PromptsTab'
+import BasketsTab from './tabs/BasketsTab'
 import SettingsTab from './tabs/SettingsTab'
 import UpdateTab from './tabs/UpdateTab'
 import CopyFirstRunQuestion from './tabs/copy-first-run'
@@ -459,6 +460,10 @@ export default function App() {
         )}
         {tab === 'cuttings' && <CuttingsTab onOpenGenes={() => setTab('genes')} />}
         {tab === 'prompts' && <PromptsTab />}
+        {/* ⚠️ «Корзины» (заказ владельца 02.12.2026): что лежит в корзинах
+            промтов разделов машины — в том числе критические события, которые
+            сервер проекта пишет в корзину сам. */}
+        {tab === 'baskets' && <BasketsTab />}
         {tab === 'update' && <UpdateTab />}
         {tab === 'settings' && (
           <SettingsTab settings={settings} snapshot={snapshot} onSaved={setSettings} />
