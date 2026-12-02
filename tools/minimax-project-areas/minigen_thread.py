@@ -636,6 +636,38 @@ def build_supervision_passport(area: dict[str, Any], sess: dict[str, Any],
     }
 
 
+def rebind_passport(passport: dict[str, Any], session_id: str,
+                    compaction_count: int = 0) -> dict[str, Any]:
+    """Перепривязать паспорт нитки к новой сессии (перенос нитки).
+
+    ⚠️ Живой случай 02.12.2026 (ротация Управляющего, 00:51): в реестре
+    паспортов (`thread-passports.json`) у надзора остался **старый** `session_id`
+    ⇒ «новый session_id в паспорте» не подтверждался, а восстановление нитки
+    (`thread_passport.py`) указывало на **архивную** сессию. Причина — **порядок**:
+    паспорт сохраняется **до** открытия новой сессии, а после переноса его
+    больше никто не перезаписывает (следующая запись — только когда нитка
+    закончится сама).
+
+    Что меняем: **только указатель** — какая сессия ведёт нитку сейчас.
+    Содержимое («что сделано», «что осталось», «критерии приёмки») не трогаем:
+    работа нитки от переноса не меняется.
+    """
+    if not isinstance(passport, dict):
+        return passport
+    sid = str(session_id or "").strip()
+    if not sid:
+        return passport
+    passport["session_id"] = sid
+    if passport.get("kind") == "supervision" or "compaction_count" in passport:
+        passport["compaction_count"] = int(compaction_count or 0)
+    if str(passport.get("fingerprint") or "").startswith("manager:"):
+        # ⚠️ Отпечаток надзора — «область:сессия:сжатия»: сменилась сессия ⇒
+        # сменился и отпечаток, иначе он указывал бы на архивную сессию.
+        passport["fingerprint"] = "manager:%s:%s:%s" % (
+            str(passport.get("area") or ""), sid, int(compaction_count or 0))
+    return passport
+
+
 def supervision_pointer(passport: dict[str, Any], path: str = "") -> str:
     """Первая строка переноса надзора — **одна строка**.
 
