@@ -102,6 +102,12 @@ PROMPT_NOTE_EVERY = 6 * 3600
 #: Раз в пять секунд — нитка встаёт в окно быстро, а файл читается мелочь.
 AGENT_TASK_POLL_S = 5.0
 
+#: Как часто программа проверяет «ящик отчётов» на новые **сбои программы**
+#: и относит их в корзину промтов КАРМАНА (заказ владельца 02.12.2026).
+#: Раз в минуту: сбой — это не секундное дело, а канал может не настроиться
+#: (тогда повтор идёт сам, без участия окна).
+BASKET_SWEEP_S = 60.0
+
 #: Сколько живёт снимок очереди PR в памяти моста (секунды). Снимок — это
 #: два вызова `gh` на проект круга, а вкладка спрашивает очередь по таймеру.
 #:
@@ -346,6 +352,11 @@ class Bridge:
         self._tick_lock: Any = None
         self._tick_load_cache: dict[str, Any] = {"at": 0.0, "load": {}}
         self._tick_free_cache: dict[str, Any] = {"at": 0.0, "free": 0}
+        # ⚠️ Сбои программы → корзина промтов КАРМАНА (заказ 02.12.2026):
+        # отдельный фоновой проход, чтобы запись уходила **без** окна.
+        self._basket_stop = threading.Event()
+        self._basket_thread: threading.Thread | None = None
+        self._basket_lock: Any = None
         self.handlers = self._build_handlers()
         self.migrate_legacy_prompts()
         enforce_autoheal()
@@ -353,6 +364,7 @@ class Bridge:
         self.start_daemon_supervision()
         self.start_prompt_dispatch()
         self.start_tick_service()
+        self.start_basket_sweep()
 
     def heal_areas(self) -> None:
         """Починить список областей, если он потерян (живой случай 28.11).
@@ -1754,6 +1766,90 @@ class Bridge:
             return errors_mod.render(tasks, blocked, self._fmt_ms)
         except Exception:  # noqa: BLE001
             return ""
+
+    # ────────────────────────── сбои программы → корзина промтов КАРМАНА
+    #
+    # Заказ владельца (02.12.2026): «сбои минигена тоже пусть в его раздел
+    # промтов уходит в корзину промтов в кармане». Механика — та же, что у
+    # проекта «Матрица РМЗ»: программа **сама** кладёт запись в раздел
+    # промтов КАРМАНА (`POST /api/prompts`), а секрет канала читает из своей
+    # комнаты — владелец ничего руками не копирует.
+    #
+    # ⚠️ Раздел — **области программы** из реестра (`biblio`), а не «на глаз»:
+    # запись в чужой раздел (или вовсе без раздела) ушла бы мимо.
+
+    def _basket_section(self) -> str:
+        """Раздел КАРМАНА для сбоев программы: раздел её области."""
+        slug = ""
+        try:
+            slug = str((state.read_settings() or {}).get("modelArea") or "").strip()
+        except Exception:  # noqa: BLE001 — настройки не прочитались — запасной путь
+            slug = ""
+        try:
+            areas = self.core.areas() or []
+        except Exception:  # noqa: BLE001
+            areas = []
+        for area in areas:
+            item = area or {}
+            if str(item.get("slug") or "") == slug:
+                name = str(item.get("karman") or "").strip()
+                if name:
+                    return name
+        return errors_mod.DEFAULT_BASKET_SECTION
+
+    def start_basket_sweep(self, every: float = BASKET_SWEEP_S) -> None:
+        """Фоновый проход: новые сбои программы → корзина промтов КАРМАНА.
+
+        ⚠️ Проход **один** на машину: кто взял блокировку — тот и относит
+        сбои (окно или фоновый режим), второй молчит — иначе одно событие
+        ушло бы в корзину дважды.
+
+        ⚠️ Канал не настроен — это **не** сбой программы: проход ждёт и
+        пробует снова (пауза между неудачами — в `minigen_errors`).
+        """
+        if self._basket_thread is not None:
+            return
+        try:
+            lock = errors_mod.basket_lock()
+        except Exception:  # noqa: BLE001 — без блокировки лучше молчать, чем дублить
+            lock = None
+        if lock is not None and not lock.acquire():
+            try:
+                self.core.log("Панель «МиниГен»: сбои в корзину относит другой "
+                              "экземпляр программы — этот молчит")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self._basket_lock = lock
+        self._basket_thread = threading.Thread(
+            target=self._basket_loop, args=(self._basket_stop, every), daemon=True)
+        self._basket_thread.start()
+
+    def _basket_loop(self, stop: threading.Event, every: float) -> None:
+        """Цикл проходов корзины: раз в `every` секунд."""
+        while not stop.wait(max(5.0, float(every))):
+            try:
+                self.sweep_basket_once()
+            except Exception as exc:  # noqa: BLE001 — проход не должен ронять программу
+                try:
+                    self.core.log("Панель «МиниГен»: корзина промтов не прочитана: %s"
+                                  % exc)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def sweep_basket_once(self) -> dict[str, Any]:
+        """Один проход: сбои программы → корзина промтов КАРМАНА."""
+        section = self._basket_section()
+        records = self._reports(limit=200)
+        res = errors_mod.sweep_basket(karman_mod, section, records, self._fmt_ms)
+        if res.get("published") or res.get("errors"):
+            try:
+                self.core.log("Панель «МиниГен»: сбои в корзину промтов (%s): ушло %d, "
+                              "ошибок %d" % (section, int(res.get("published") or 0),
+                                             int(res.get("errors") or 0)))
+            except Exception:  # noqa: BLE001
+                pass
+        return res
 
     # ─────────────────────────────────────────────────────────── настройки
     def cmd_settings_get(self, args: dict[str, Any]) -> dict[str, Any]:

@@ -93,6 +93,8 @@ jobs:
         run: python3 tools/minimax-project-areas/test_session_finished_no_repeat.py
       - name: Приёмка «свои критические ошибки — задача Управляющему» (промт #185)
         run: python3 tools/minimax-project-areas/test_program_errors_185.py
+      - name: Приёмка «сбои программы — в корзину промтов КАРМАНА» (заказ 02.12)
+        run: python3 tools/minimax-project-areas/test_crashes_to_karman_basket.py
       - name: Приёмка «карусель не командует закрытую сессию» (промт #186)
         run: python3 tools/minimax-project-areas/test_carousel_no_double_close_186.py
       - name: Приёмка «копия берёт код из своего репозитория» (живой случай 28.11)

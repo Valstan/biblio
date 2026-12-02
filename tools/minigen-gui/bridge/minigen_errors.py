@@ -50,6 +50,34 @@ from typing import Any, Callable
 LOCAL = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui"
 STATE_FILE = LOCAL / "errors-state.json"
 
+#: Состояние окна повторов для **корзины промтов КАРМАНА** — отдельный файл:
+#: чат «Управляющего» и корзина не мешают друг другу (одна и та же ошибка
+#: уходит в оба места, но у каждого места своё окно).
+BASKET_STATE_FILE = LOCAL / "errors-basket-state.json"
+
+#: Раздел КАРМАНА по умолчанию для сбоев программы. Обычно берётся раздел
+#: области программы из реестра (`biblio`), но запасной путь нужен, когда
+#: реестр недоступен.
+DEFAULT_BASKET_SECTION = "biblio"
+
+#: Пауза между **неудачными** попытками отдать сбой в корзину (канал не
+#: настроен, сеть отвалилась). Успешная отправка ждёт своё окно (полчаса).
+BASKET_RETRY_MS = 5 * 60 * 1000
+
+#: Файлы блокировки прохода корзины: относить сбои в корзину должен **один**
+#: процесс на машину (окно или фоновый режим — второй молчит), иначе два
+#: прохода записали бы одно и то же событие дважды.
+BASKET_LOCK_NAME = "basket.lock"
+BASKET_INFO_NAME = "basket.json"
+
+
+def basket_lock():
+    """Блокировка «я — тот, кто относит сбои программы в корзину»."""
+    import minigen_lock
+
+    return minigen_lock.SupervisorLock(path=LOCAL / BASKET_LOCK_NAME,
+                                       info=LOCAL / BASKET_INFO_NAME)
+
 #: Окно, в течение которого одна и та же ошибка уходит Управляющему **один**
 #: раз (промт #185, п. 3: «полчаса»).
 WINDOW_MS = 30 * 60 * 1000
@@ -305,3 +333,171 @@ def render(tasks: list[dict[str, Any]], blocked: list[dict[str, Any]],
                                  fmt(unblock) if unblock else "—"))
         lines.append("")
     return "\n".join(lines).strip()
+
+
+# ─────────────────────────────────────── корзина промтов КАРМАНА (заказ 02.12.2026)
+#
+# Заказ владельца: «сбои минигена тоже пусть в его раздел промтов уходит в
+# корзину промтов в кармане». Механика та же, что у проекта «Матрица РМЗ»:
+# программа **сама** кладёт запись в раздел промтов КАРМАНА через
+# `POST /api/prompts` (секрет канала лежит в комнате программы — программа
+# читает его сама, владельцу копировать руками ничего не надо).
+#
+# Чем это отличается от задачи в чат «Управляющего» (промт #185):
+#
+# - **окно повторов своё** (отдельный файл состояния): одна и та же ошибка
+#   уходит и в чат, и в корзину, но у каждого места своё окно — иначе
+#   второе место молчало бы половину времени;
+# - **неудача отправки — не «ушло»**: канал не настроен или сеть отвалилась
+#   ⇒ повтор позже (через `BASKET_RETRY_MS`), а не «всё, забыли»;
+# - **в корзину идут только сбои программы** (`crash`/`error`): сетевые
+#   сбои, отказ вендора и чужие машины остаются обычными отчётами.
+
+
+def claim_basket(record: Any, path: Path | None = None,
+                 window_ms: int | None = None,
+                 retry_ms: int | None = None) -> dict[str, Any]:
+    """Окно повторов для корзины — **отдельное** от окна чата «Управляющего»."""
+    window = int(WINDOW_MS if window_ms is None else window_ms)
+    retry = int(BASKET_RETRY_MS if retry_ms is None else retry_ms)
+    state_path = Path(path or BASKET_STATE_FILE)
+    fp = fingerprint(record)
+    data = _read(state_path)
+    rec = dict(data.get(fp) or {})
+    now = int(time_ms())
+    ts = int((record or {}).get("ts") or 0) if isinstance(record, dict) else 0
+    last = int(rec.get("last_sent_ms") or 0)
+    attempt = int(rec.get("last_attempt_ms") or 0)
+    rec["fingerprint"] = fp
+    rec["source"] = source_of(record)
+    rec["area"] = str((record or {}).get("area") or "") if isinstance(record, dict) else ""
+    rec["text"] = str((record or {}).get("text") or "") if isinstance(record, dict) else ""
+    rec["seen_ms"] = now
+    rec["seen_count"] = int(rec.get("seen_count") or 0) + 1
+    if last and ts and ts <= last:
+        # Эта запись уже ушла в корзину — второй раз её не отправляем (никогда).
+        return {"allowed": False, "repeat": False, "published": True,
+                "fingerprint": fp, "state": rec, "record": record}
+    if last and (now - last) < window:
+        rec["in_work"] = True
+        rec["unblock_ms"] = last + window
+        data[fp] = rec
+        _write(state_path, data)
+        return {"allowed": False, "repeat": True, "published": True,
+                "fingerprint": fp, "state": rec, "record": record}
+    if attempt and (now - attempt) < retry:
+        data[fp] = rec
+        _write(state_path, data)
+        return {"allowed": False, "repeat": True, "published": False,
+                "why": "недавно не вышло — ждём", "fingerprint": fp,
+                "state": rec, "record": record}
+    rec["last_attempt_ms"] = now
+    data[fp] = rec
+    _write(state_path, data)
+    return {"allowed": True, "repeat": False, "published": False,
+            "fingerprint": fp, "state": rec, "record": record}
+
+
+def mark_basket_published(fp: str, path: Path | None = None) -> None:
+    """Отметить: сбой **ушёл** в корзину (окно повторов пошло)."""
+    state_path = Path(path or BASKET_STATE_FILE)
+    data = _read(state_path)
+    rec = dict(data.get(fp) or {})
+    now = int(time_ms())
+    rec["last_sent_ms"] = now
+    rec["sent_count"] = int(rec.get("sent_count") or 0) + 1
+    rec["in_work"] = True
+    rec["unblock_ms"] = now + WINDOW_MS
+    rec["window_ms"] = WINDOW_MS
+    data[fp] = rec
+    _write(state_path, data)
+
+
+def basket_title(record: Any) -> str:
+    """Заголовок записи в корзине: что именно сломалось."""
+    text = str((record or {}).get("text") or "").strip()
+    head = text.splitlines()[0][:120] if text else "сбой программы"
+    return "Сбой программы «МиниГен»: %s" % head
+
+
+def basket_body(record: Any, fmt: Callable[[int], str]) -> str:
+    """Тело записи в корзине — **заявка**, а не строчка лога."""
+    source = source_of(record)
+    area = str((record or {}).get("area") or "") or "—"
+    if source == SOURCE_AGENT:
+        origin = "вывод сессии другого агента (это НЕ ошибка программы)"
+        action = ("Ответить агенту или взять нитку под управление "
+                  "(sessions.read по области %s)." % area)
+    else:
+        origin = "ошибка программы «МиниГен» (чинить код и обновлять программу)"
+        action = ("Починить код программы и выпустить обновление: "
+                  "code.search/code.read → code.branch (своя ветка и свой "
+                  "worktree) → code.patch → code.tests → code.commit → code.pr; "
+                  "сборка и раскатка — update.start (за словом владельца).")
+    return ("Автоматическая запись из программы «МиниГен» — не диктовка "
+            "владельца. Взять в работу по коду события.\n\n"
+            "Источник: %s\n"
+            "Область: %s\n"
+            "Что делать: %s\n"
+            "Сообщение: %s" % (origin, area, action,
+                               _clip(str((record or {}).get("text") or ""))))
+
+
+def publish_basket(karman_mod: Any, section: str, record: Any,
+                   fmt: Callable[[int], str], path: Path | None = None,
+                   window_ms: int | None = None,
+                   retry_ms: int | None = None) -> dict[str, Any]:
+    """Отдать сбой программы в корзину промтов КАРМАНА.
+
+    Fail-soft: канал не настроен или сеть отвалилась — это **не** сбой
+    программы (задача в чате «Управляющего» от этого не страдает), повтор
+    будет позже.
+    """
+    res = claim_basket(record, path=path, window_ms=window_ms, retry_ms=retry_ms)
+    fp = str(res.get("fingerprint") or "")
+    if not res.get("allowed"):
+        why = res.get("why")
+        if not why:
+            why = "окно не прошло" if res.get("repeat") else "уже уходила"
+        return {"published": False, "fingerprint": fp, "why": why}
+    title = basket_title(record)
+    body = basket_body(record, fmt)
+    try:
+        code, payload = karman_mod.publish(section, title, body)
+    except Exception as exc:  # noqa: BLE001 — канал не должен ронять программу
+        return {"published": False, "fingerprint": fp, "error": str(exc)}
+    ok = code == 201 or (isinstance(payload, dict) and payload.get("id"))
+    if not ok:
+        return {"published": False, "fingerprint": fp, "code": code,
+                "error": str((payload or {}).get("error") or payload or "")[:200]}
+    mark_basket_published(fp, path=path)
+    return {"published": True, "fingerprint": fp, "code": code,
+            "id": (payload or {}).get("id") if isinstance(payload, dict) else None}
+
+
+def sweep_basket(karman_mod: Any, section: str, records: list[dict[str, Any]],
+                 fmt: Callable[[int], str], path: Path | None = None) -> dict[str, Any]:
+    """Проход по сбоям программы → корзина промтов КАРМАНА.
+
+    В корзину идут **только** сбои программы (`crash`/`error`): сетевые
+    сбои, отказ вендора и чужие машины — обычные отчёты, задачей не являются.
+    """
+    out: dict[str, Any] = {"section": section, "published": 0, "skipped": 0,
+                           "errors": 0, "items": []}
+    for rec in records or []:
+        if not is_crash(rec):
+            continue
+        try:
+            res = publish_basket(karman_mod, section, rec, fmt, path=path)
+        except Exception as exc:  # noqa: BLE001 — один сбой не роняет проход
+            out["errors"] += 1
+            out["items"].append({"error": str(exc)})
+            continue
+        if res.get("published"):
+            out["published"] += 1
+        elif res.get("error"):
+            out["errors"] += 1
+        else:
+            out["skipped"] += 1
+        out["items"].append(res)
+    return out
