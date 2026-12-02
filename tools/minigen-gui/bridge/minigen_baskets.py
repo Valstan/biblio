@@ -179,8 +179,12 @@ def render_alerts(fresh: list[dict[str, Any]]) -> str:
         return ""
     lines = []
     for row in fresh:
-        kind = "критическое событие" if row.get("critical") else "запись"
-        lines.append("В корзину раздела «%s» пришла %s #%s: %s"
-                     % (row.get("section") or "—", kind, row.get("id") or "—",
-                        str(row.get("title") or "").strip() or "без названия"))
+        if row.get("critical"):
+            lines.append("В корзину раздела «%s» пришло критическое событие #%s: %s"
+                         % (row.get("section") or "—", row.get("id") or "—",
+                            str(row.get("title") or "").strip() or "без названия"))
+        else:
+            lines.append("В корзину раздела «%s» пришла запись #%s: %s"
+                         % (row.get("section") or "—", row.get("id") or "—",
+                            str(row.get("title") or "").strip() or "без названия"))
     return "\n".join(lines)
