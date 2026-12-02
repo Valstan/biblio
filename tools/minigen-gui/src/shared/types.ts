@@ -1956,3 +1956,38 @@ export interface TickRunResult {
   plan?: TickPlan
   why?: string
 }
+
+/**
+ * Запись в корзине промтов раздела.
+ *
+ * Заказ владельца (02.12.2026): «я ничего этого не вижу и не в курне, что это
+ * работает» — корзины разделов машины должны быть видны в окне программы.
+ */
+export interface BasketEntry {
+  id: number
+  title: string
+  created_at?: string
+  /** запись ещё не объявлена владельцу */
+  new?: boolean
+  /** автозапись сервера проекта («Критическое событие: …») */
+  critical?: boolean
+}
+
+/** Корзина одного раздела промтов. */
+export interface BasketSection {
+  section: string
+  entries: BasketEntry[]
+  /** почему раздел не прочитан (пусто — прочитан) */
+  error: string
+  /** сколько записей ещё не объявлено владельцу */
+  new_count: number
+}
+
+/** Ответ моста `baskets.snapshot`. */
+export interface BasketsSnapshot {
+  ok?: boolean
+  error?: string
+  sections: BasketSection[]
+  new_total: number
+  sections_count?: number
+}

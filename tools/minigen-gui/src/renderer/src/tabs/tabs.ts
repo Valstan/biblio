@@ -32,6 +32,7 @@ export type TabId =
   | 'genes'
   | 'cuttings'
   | 'prompts'
+  | 'baskets'
   | 'update'
   | 'settings'
 
@@ -78,6 +79,11 @@ export const TABS: TabDef[] = [
   { id: 'genes', label: 'Гены' },
   { id: 'cuttings', label: 'Черенки' },
   { id: 'prompts', label: 'Промты' },
+  // ⚠️ «Корзины» (заказ владельца 02.12.2026): «я ничего этого не вижу и не
+  // в курне, что это работает» — что лежит в корзинах промтов разделов
+  // машины (в том числе в корзине «Матрицы РМЗ», куда сервер проекта сам
+  // пишет критические события).
+  { id: 'baskets', label: 'Корзины' },
   { id: 'update', label: 'Обновление' },
   { id: 'settings', label: 'Настройки' }
 ]

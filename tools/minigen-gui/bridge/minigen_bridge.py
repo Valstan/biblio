@@ -66,6 +66,7 @@ import minigen_agent_tasks as agent_tasks  # noqa: E402 — внешний вх�
 import minigen_launch as launch_mod       # noqa: E402 — режим запуска агента (#283)
 import minigen_ingest as ingest        # noqa: E402
 import minigen_karman as karman_mod    # noqa: E402
+import minigen_baskets as baskets_mod  # noqa: E402 — корзины разделов: что пришло (02.12)
 import minigen_prompts as prompts_mod  # noqa: E402
 import minigen_council as council_mod  # noqa: E402
 import minigen_install as install_mod  # noqa: E402
@@ -107,6 +108,10 @@ AGENT_TASK_POLL_S = 5.0
 #: Раз в минуту: сбой — это не секундное дело, а канал может не настроиться
 #: (тогда повтор идёт сам, без участия окна).
 BASKET_SWEEP_S = 60.0
+
+#: Как часто программа смотрит корзины разделов машины и объявляет владельцу
+#: о новых записях (заказ владельца 02.12.2026: «я ничего этого не вижу»).
+BASKET_WATCH_S = 60.0
 
 #: Сколько живёт снимок очереди PR в памяти моста (секунды). Снимок — это
 #: два вызова `gh` на проект круга, а вкладка спрашивает очередь по таймеру.
@@ -357,6 +362,10 @@ class Bridge:
         self._basket_stop = threading.Event()
         self._basket_thread: threading.Thread | None = None
         self._basket_lock: Any = None
+        # ⚠️ Корзины разделов машины: что в них лежит и что пришло нового
+        # (заказ владельца 02.12.2026: «я ничего этого не вижу»).
+        self._basket_watch_stop = threading.Event()
+        self._basket_watch_thread: threading.Thread | None = None
         self.handlers = self._build_handlers()
         self.migrate_legacy_prompts()
         enforce_autoheal()
@@ -365,6 +374,7 @@ class Bridge:
         self.start_prompt_dispatch()
         self.start_tick_service()
         self.start_basket_sweep()
+        self.start_baskets_watch()
 
     def heal_areas(self) -> None:
         """Починить список областей, если он потерян (живой случай 28.11).
@@ -670,6 +680,8 @@ class Bridge:
             # «Хранилище промтов»: где лежат промты и планы (заказ владельца
             # 24.11, промт #94) — база «МиниГена» или внешний ресурс
             "prompts.list": self.cmd_prompts_list,
+            # ⚠️ Корзины разделов машины: что в них лежит и что пришло (02.12).
+            "baskets.snapshot": self.cmd_baskets_snapshot,
             "prompts.save": self.cmd_prompts_save,
             "prompts.archive": self.cmd_prompts_archive,
             "prompts.mark": self.cmd_prompts_mark,
@@ -1848,6 +1860,77 @@ class Bridge:
                               "ошибок %d" % (section, int(res.get("published") or 0),
                                              int(res.get("errors") or 0)))
             except Exception:  # noqa: BLE001
+                pass
+        return res
+
+    # ─────────────────────── корзины разделов машины: что пришло (видимость)
+    #
+    # Заказ владельца (02.12.2026): «я ничего этого не вижу и не в курне, что
+    # это работает» — после того, как критические события клиентов «Матрицы
+    # РМЗ» пошли в корзину промтов раздела, а полосы взяли их в работу.
+    #
+    # ⚠️ Разделы — **машины**, а не круга: «Матрица РМЗ» в круге флота не
+    # значит (живой случай 02.12: корзина жила и наполнялась, а программа её
+    # не читала — владелец не видел ничего).
+
+    def _basket_sections(self) -> list[str]:
+        """Разделы промтов, которые есть на машине."""
+        try:
+            areas = self.core.areas() or []
+        except Exception:  # noqa: BLE001 — реестр не прочитан — покажем пустоту
+            areas = []
+        return baskets_mod.sections_of_machine(areas)
+
+    def _read_baskets(self, sections: list[str]) -> dict[str, Any]:
+        """Прочитать корзины разделов (канал промтов КАРМАНА)."""
+        return fleet_prompts_mod.read_basket(sections)
+
+    def cmd_baskets_snapshot(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Корзины разделов машины: что в них лежит и что нового."""
+        sections = self._basket_sections()
+        try:
+            res = baskets_mod.watch(self._read_baskets, sections)
+        except Exception as exc:  # noqa: BLE001 — мост отвечает фактом
+            return {"ok": False, "error": str(exc), "sections": [],
+                    "new_total": 0}
+        return {"ok": True, "sections": res.get("sections") or [],
+                "new_total": int(res.get("new_total") or 0),
+                "sections_count": len(sections)}
+
+    def start_baskets_watch(self, every: float = BASKET_WATCH_S) -> None:
+        """Фоновый проход: новые записи в корзинах → в журнал программы.
+
+        ⚠️ Без этого владелец узнавал бы о приходе записи только если сам
+        откроет вкладку (живой случай 02.12: «я ничего не вижу»).
+        """
+        if self._basket_watch_thread is not None:
+            return
+        self._basket_watch_thread = threading.Thread(
+            target=self._basket_watch_loop,
+            args=(self._basket_watch_stop, every), daemon=True)
+        self._basket_watch_thread.start()
+
+    def _basket_watch_loop(self, stop: threading.Event, every: float) -> None:
+        """Цикл наблюдения за корзинами: раз в `every` секунд."""
+        while not stop.wait(max(5.0, float(every))):
+            try:
+                self.baskets_watch_once()
+            except Exception as exc:  # noqa: BLE001 — проход не должен ронять программу
+                try:
+                    self.core.log("Панель «МиниГен»: корзины не прочитаны: %s" % exc)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def baskets_watch_once(self) -> dict[str, Any]:
+        """Один проход наблюдения: объявить владельцу о новых записях."""
+        sections = self._basket_sections()
+        res = baskets_mod.watch(self._read_baskets, sections)
+        text = baskets_mod.render_alerts(res.get("new") or [])
+        if text:
+            try:
+                self.core.log("Панель «МиниГен»: %s" % text)
+                self.core.report("info", "prompts", text)
+            except Exception:  # noqa: BLE001 — журнал не главное
                 pass
         return res
 
