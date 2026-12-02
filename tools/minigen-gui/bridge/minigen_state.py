@@ -191,6 +191,10 @@ def load_daemons() -> dict[str, Any]:
         ("sessionwatch", "minimax-sessionwatch.py"),
         ("netwatch", "minimax-netwatch.py"),
         ("autheal", "minimax-autheal.py"),
+        # ⚠️ Живой случай 02.12.2026: будильник кормил не ту сессию — потому что
+        # не знал, где сессия Управляющего области. Канон — паспорт области
+        # (`manager::<область>`); он живёт в модуле паспортов ⇒ подключаем его.
+        ("thread", "minigen_thread.py"),
     ):
         path = base / file
         if path.is_file():
