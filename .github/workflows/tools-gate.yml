@@ -127,3 +127,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_carousel_tab_timer.py
       - name: Приёмка «паспорт перепривязан на новую сессию» (живой случай 02.12)
         run: python3 tools/minimax-project-areas/test_passport_rebind_on_rotate.py
+      - name: Приёмка «нитка агента — не сессия Управляющего» (живой случай 02.12)
+        run: python3 tools/minimax-project-areas/test_fleet_prompt_not_manager.py
