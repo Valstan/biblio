@@ -291,6 +291,34 @@ def enforce_autoheal() -> None:
         pass
 
 
+def tick_manager_thread(core: Any, title: str, passport_sid: str,
+                        session_id: str) -> bool:
+    """Сессия — **meta-сессия Управляющего** области (а не просто беседа агента)?
+
+    ⚠️ Живой случай 02.12.2026 (11:00): сторой помечает «управляющий» **любую**
+    беседу агента `mavis` в области (`is_manager_session` смотрит и `agent_name`),
+    поэтому будильник кормил то чужую беседу, то meta-сессию — вместо Управляющего
+    области. Различаем по **двум** признакам:
+
+    - **канон**: паспорт области `manager::<область>` указывает на эту сессию;
+    - **заголовок**: маркер Управляющего, но **не** флот-промт («промт КАРМАНА
+      #NNN») — флот-промт это нитка агента, а не Управляющий.
+
+    ⚠️ Только *флот-промт* отсекается: у meta-сессии Управляющего заголовок
+    начинается с того же маркера («ЗАДАНИЕ ОТ УПРАВЛЯЮЩЕГО — надзор за областью …»).
+    """
+    sid = str(session_id or "")
+    if sid and sid == str(passport_sid or ""):
+        return True
+    blob = str(title or "")
+    if "промт кармана" in blob.lower():
+        return False
+    try:
+        return bool(core.is_manager_title(blob))
+    except Exception:  # noqa: BLE001 — правила не знаем — считаем не Управляющим
+        return False
+
+
 class Bridge:
     """Программа «МиниГен» без окна: команды, состояние, чат."""
 
@@ -3491,6 +3519,7 @@ class Bridge:
             areas = list(self.core.areas() or [])
         except Exception:  # noqa: BLE001 — области не прочитались
             return rows
+        passports = self._tick_passport_sessions()
         for area in areas:
             slug = str((area or {}).get("slug") or "")
             if not slug:
@@ -3508,8 +3537,39 @@ class Bridge:
                 rows.append({"area": slug, "session_id": sid,
                              "verdict": str(item.get("verdict") or ""),
                              "reason": str(item.get("reason") or "")[:200],
+                             "manager_thread": tick_manager_thread(
+                                 self.core, str(item.get("title") or ""),
+                                 passports.get(slug, ""), sid),
                              "session": item})
         return rows
+
+    def _tick_passport_sessions(self) -> dict[str, str]:
+        """Область → session_id Управляющего из паспорта (`manager::<область>`).
+
+        ⚠️ Паспорт — канон указания на сессию Управляющего области; после правки
+        от 02.12.2026 он сам перепривязывается на новую сессию при переносе нитки
+        (`biblio` PR #353) ⇒ будильник бьёт в актуальную сессию, а не в архивную.
+        """
+        out: dict[str, str] = {}
+        thread = self.mods.get("thread")
+        if thread is None:
+            return out
+        try:
+            areas = list(self.core.areas() or [])
+        except Exception:  # noqa: BLE001 — области не прочитались
+            return out
+        for area in areas:
+            slug = str((area or {}).get("slug") or "")
+            if not slug:
+                continue
+            try:
+                passport = thread.load_passport("manager::%s" % slug) or {}
+            except Exception:  # noqa: BLE001 — паспорт недоступен — не помеха
+                passport = {}
+            sid = str(passport.get("session_id") or "")
+            if sid:
+                out[slug] = sid
+        return out
 
     def _tick_areas(self) -> dict[str, Any]:
         """Области по слагу — сторожу нужна область, а не только слаг."""

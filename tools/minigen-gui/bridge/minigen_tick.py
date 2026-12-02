@@ -499,6 +499,24 @@ class DryRunTransport(Transport):
         return True, "проба: сообщение не отправлялось"
 
 
+def attempt_tag(target: "Target") -> str:
+    """«Ситуация» попытки будильника — чтобы честный повтор проходил.
+
+    ⚠️ Живой случай 02.12.2026 (11:00): будильник отправил команду **один
+    раз** — и больше никогда: отпечаток команды (текст + тег ситуации) не
+    менялся, а правило промта #184 («повтор одной и той же команды в одной
+    сессии невозможен») глушил все следующие попытки («ситуация не
+    изменилась»). Каждая попытка будильника — **новая ситуация** ⇒ свой тег:
+    по замыслу #184 «другая попытка — другой отпечаток и проходит», а слепой
+    повтор по-прежнему блокируется.
+
+    ⚠️ Гранулярность — **минута**: две попытки в одну минуту — это одна и та же
+    ситуация (слепой повтор), а попытка в следующую минуту — уже другая.
+    """
+    stamp = datetime.fromtimestamp(now_ts()).strftime("%d.%m %H:%M")
+    return "будильник:%s:%s" % (target.name, stamp)
+
+
 class SessionwatchTransport(Transport):
     """Доставка через **живого** сторожа сессий — того же модуля, что у программы.
 
@@ -524,7 +542,8 @@ class SessionwatchTransport(Transport):
         sess.setdefault("session_id", session_id)
         try:
             res = self.watcher.send_to_session(area, sess, text, background=True,
-                                               force=bool(target.force))
+                                               force=bool(target.force),
+                                               tag=attempt_tag(target))
         except Exception as exc:  # noqa: BLE001 — сеть/рантайм может отвалиться
             return False, "не смог позвать сторож: %s" % exc
         if not isinstance(res, dict):
@@ -660,6 +679,17 @@ class Scheduler:
         rows = [r for r in self.list_sessions() if r["area"] == target.area]
         if not rows:
             return "", "", "в области %s нет живых сессий" % target.area
+        # ⚠️ Живой случай 02.12.2026 (11:00): будильник кормил **не ту** сессию.
+        # «Управляющий» в области — это любая беседа агента `mavis` (сторой судит
+        # и по `agent_name`), поэтому «первая подходящая» — иногда чужая беседа
+        # владельца, а не meta-сессия Управляющего. Теперь — сначала сессия
+        # Управляющего области (её помечает мост: `manager_thread`), и только
+        # потом — как раньше.
+        manager_rows = [r for r in rows if r.get("manager_thread")]
+        if manager_rows:
+            row = manager_rows[0]
+            return row["session_id"], row["verdict"], row["reason"]
+        # запасной путь — как раньше
         # Сначала — те, кого положено будить; иначе — самая свежая (чтобы понять, что занято).
         for row in rows:
             if row["verdict"] in target.wake_verdicts:
