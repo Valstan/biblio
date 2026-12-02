@@ -110,7 +110,7 @@
 | Промты | `tools/minigen-gui/bridge/minigen_prompts.py` | промты и планы, место хранения |
 | Приём | `tools/minimax-project-areas/minigen_karman_prompts.py` | клиент раздела КАРМАНА `MiniGen` (list/--done) |
 | Файлы | `tools/minigen-gui/bridge/minigen_files.py` | ридер файлов оператора с потолками |
-| Ошибки | `tools/minigen-gui/bridge/minigen_errors.py` | критические ошибки программы → задача управляющему |
+| Ошибки | `tools/minigen-gui/bridge/minigen_errors.py` | критические ошибки программы → задача управляющему **и** запись в корзину промтов КАРМАНА (раздел области программы) |
 | Лечение | `tools/minigen-gui/bridge/minigen_treatment.py` | лечение сессий и ниток на стороне моста |
 | Копии | `tools/minigen-gui/bridge/minigen_clone.py` | вторая копия проекта |
 | Передача наработок | `tools/minigen-gui/bridge/minigen_copy.py` | передача генов между копиями |
