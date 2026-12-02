@@ -669,6 +669,24 @@ class Scheduler:
         self._session_cache_at = now_ts()
         return rows
 
+    def session_closed(self, target: Target, session_id: str) -> bool:
+        """Закрыта ли сессия «прямо сейчас» — тем же правилом, что и у сторожа (#184).
+
+        ⚠️ Живой случай 02.12.2026 (14:07): meta-сессия Управляющего бывает
+        **закрыта** (ход завершён, на неё есть финальный ответ) ⇒ команду в неё
+        не отправить, а будильник цеплялся именно за неё ⇒ молчание. Закрытость
+        спрашиваем у того же сторожа, который решает, можно ли слать команду.
+        """
+        watcher = self.watch_script
+        area = self.areas.get(target.area) or {}
+        if watcher is None or not hasattr(watcher, "session_state"):
+            return False
+        try:
+            state = watcher.session_state(area, session_id)
+        except Exception:  # noqa: BLE001 — база рантайма может быть занята
+            return False
+        return bool((state or {}).get("closed"))
+
     def resolve_session(self, target: Target) -> Tuple[str, str, str]:
         """Кого будить: (session_id, вердикт, причина). Пустая session_id — будить некого."""
         if target.session and target.session != "auto":
@@ -685,17 +703,26 @@ class Scheduler:
         # владельца, а не meta-сессия Управляющего. Теперь — сначала сессия
         # Управляющего области (её помечает мост: `manager_thread`), и только
         # потом — как раньше.
+        #
+        # ⚠️ Живой случай 02.12.2026 (14:07): такая meta-сессия может быть
+        # **закрыта** — тогда команда в неё не уходит (промт #184), а будильник
+        # молчал каждые 15 минут и не выбирал живую сессию области. Поэтому
+        # **закрытые пропускаем** — берём следующую живую.
         manager_rows = [r for r in rows if r.get("manager_thread")]
         if manager_rows:
-            row = manager_rows[0]
-            return row["session_id"], row["verdict"], row["reason"]
+            for row in manager_rows:
+                if not self.session_closed(target, row["session_id"]):
+                    return row["session_id"], row["verdict"], row["reason"]
         # запасной путь — как раньше
         # Сначала — те, кого положено будить; иначе — самая свежая (чтобы понять, что занято).
         for row in rows:
-            if row["verdict"] in target.wake_verdicts:
+            if row["verdict"] in target.wake_verdicts \
+                    and not self.session_closed(target, row["session_id"]):
                 return row["session_id"], row["verdict"], row["reason"]
-        first = rows[0]
-        return first["session_id"], first["verdict"], first["reason"]
+        for row in rows:
+            if not self.session_closed(target, row["session_id"]):
+                return row["session_id"], row["verdict"], row["reason"]
+        return "", "", ("в области %s все сессии закрыты" % target.area)
 
     # ── отправка ────────────────────────────────────────────────
     def transport_for(self, target: Target) -> Transport:

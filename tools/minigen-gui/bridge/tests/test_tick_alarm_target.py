@@ -142,6 +142,39 @@ class _RecordingWatcher:
         return {"ok": True, "why": "ход пошёл (pid 1)"}
 
 
+#: Признак «пропуска закрытых сессий» в исходнике будильника — приёмка убирает
+#: его, чтобы убедиться, что без него дефект возвращается (живой случай
+#: 02.12.2026, 14:07).
+TICK_LIVE_CHECK = 'not self.session_closed(target, row["session_id"])'
+
+
+def _load_without_live_check(source: Path, name: str):
+    """Исходник без проверки «сессия закрыта» — как было до 02.12.2026."""
+    text = source.read_text(encoding="utf-8")
+    if TICK_LIVE_CHECK not in text:
+        raise AssertionError("якорь не найден: %r" % TICK_LIVE_CHECK)
+    text = text.replace(TICK_LIVE_CHECK, "True")
+    path = Path(tempfile.mkdtemp(prefix="tick-unfixed-live-")) / (name + ".py")
+    path.write_text(text, encoding="utf-8")
+    return _load_module(name, path)
+
+
+class _ClosedAwareWatcher:
+    """Сторож, который знает, какие сессии закрыты (правило промта #184)."""
+
+    def __init__(self, closed_ids: list) -> None:
+        self._closed = set(closed_ids)
+
+    def survey(self, area: dict, extra: dict) -> list[dict]:
+        return []
+
+    def session_state(self, area: dict, session_id: str) -> dict:
+        closed = session_id in self._closed
+        return {"session_id": session_id, "closed": closed,
+                "why": ("ход завершён, на него есть финальный ответ" if closed
+                        else "ход идёт")}
+
+
 class _FakeBridge:
     """Носитель методов `Bridge` (без тяжёлой инициализации программы)."""
 
@@ -214,6 +247,37 @@ def _check_attempts_differ(tick_mod) -> None:
         raise AssertionError("отпечаток команды не изменился — повтор будет заблокирован")
 
 
+def _check_skips_closed(tick_mod) -> None:
+    """Будильник берёт ЖИВУЮ сессию Управляющего, а не закрытую.
+
+    ⚠️ Живой случай 02.12.2026 (14:07): meta-сессия Управляющего закрыта ⇒
+    команда в неё не уходит, а будильник молчал каждые 15 минут.
+    """
+    closed_id = "mvs_closed00001"
+    live_id = "mvs_live0000001"
+    rows = [
+        {"session_id": closed_id, "title": MANAGER_TITLE, "area": "brain2",
+         "verdict": "управляющий", "reason": "сессия Управляющего — закрыта",
+         "manager_thread": True},
+        {"session_id": live_id, "title": PLAIN_TITLE, "area": "brain2",
+         "verdict": "управляющий", "reason": "сессия Управляющего",
+         "manager_thread": False},
+    ]
+    watcher = _ClosedAwareWatcher([closed_id])
+    sched = tick_mod.Scheduler(
+        tick_mod.Config(targets=[_target(tick_mod)]),
+        tick_mod.State(_TMP / "tick-state-closed.json"),
+        tick_mod.Log(None, quiet=True),
+        sessions_provider=lambda: rows,
+        watcher=watcher,
+        areas={"brain2": {"slug": "brain2"}})
+    sid, verdict, why = sched.resolve_session(_target(tick_mod))
+    if sid != live_id:
+        raise AssertionError(
+            "будильник выбрал %s (%s) — а должен был живую сессию %s"
+            % (sid, why, live_id))
+
+
 class TickAlarmTargetTest(unittest.TestCase):
     """Будильник кормит Управляющего области и не замирает после первой посылки."""
 
@@ -248,6 +312,17 @@ class TickAlarmTargetTest(unittest.TestCase):
     def test_every_attempt_is_a_new_situation(self) -> None:
         """(д) Каждая попытка будильника — новая ситуация (свой тег)."""
         _check_attempts_differ(tick)
+
+    def test_closed_manager_session_is_skipped(self) -> None:
+        """(з) Закрытая meta-сессия Управляющего — будильник берёт живую."""
+        _check_skips_closed(tick)
+
+    def test_unfixed_code_picks_the_closed_session(self) -> None:
+        """(и) На непочиненном коде будильник берёт закрытую сессию и молчит."""
+        unfixed = _load_without_live_check(BRIDGE_DIR / "minigen_tick.py",
+                                           "tick_unfixed_live")
+        with self.assertRaises(AssertionError):
+            _check_skips_closed(unfixed)
 
     def test_unfixed_code_wakes_the_wrong_session(self) -> None:
         """(е) На непочиненном коде будильник кормит чужую сессию."""
