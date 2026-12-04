@@ -444,6 +444,69 @@ def search(query: str, rel: str = "", limit: int = 120) -> list[dict[str, Any]]:
 
 # ──────────────────────────────────────────────────── работа с правкой
 
+#: Где в репозитории **программы** лежат её проверки.
+#:
+#: ⚠️ Проверки — часть программы, поэтому в **чужом** репозитории их нет
+#: вовсе: заказ владельца 28.11 — «каждый агент работает со своим проектом»,
+#: и команда `code.*` для такого агента идёт в его репозиторий
+#: (`workspace()`). Отсюда и был сбой 03.12 (промт КАРМАНА #1187):
+#: `code.tests` адресовал папку `tools/minigen-gui`, которой в чужом
+#: репозитории нет, и Windows отвечала `NotADirectoryError: [WinError 267]`.
+CHECKS_GUI = Path("tools") / "minigen-gui"
+CHECKS_BRIDGE = Path("tools") / "minigen-gui" / "bridge" / "tests"
+CHECKS_PANEL = Path("tools") / "minimax-project-areas" / "archive" / "check_panel.py"
+CHECKS_RACE = Path("tools") / "minimax-project-areas" / "test_config_write_race.py"
+
+
+def _program_repo(worktree: Path) -> bool:
+    """Репозиторий под проверкой — репозиторий **программы** «МиниГен»?
+
+    Ответ важен для честности вердикта: в репозитории программы отсутствие
+    проверки — **дефект** (шаг красный), а в чужом репозитории проверок
+    программы нет вовсе — это «здесь проверять нечего», а не «сломано».
+    """
+    return ((worktree / CHECKS_GUI / "bridge" / "minigen_code.py").is_file()
+            or (worktree / CHECKS_PANEL).is_file()
+            or (worktree / CHECKS_RACE).is_file())
+
+
+def _absent(name: str, what: str, path: Path, program: bool) -> dict[str, Any]:
+    """Шаг, которому нечем исполняться: нужной папки или файла нет.
+
+    ⚠️ Ловушка Windows (живой случай 03.12, промт КАРМАНА #1187):
+    `subprocess.run(cwd=<папки нет>)` роняет **программу** исключением
+    `NotADirectoryError: [WinError 267]`, а мост считает исключение падением
+    программы ⇒ задача «ошибка программы «МиниГен»: починить код». Поэтому
+    папка **проверяется до обращения**, а отсутствие — честный шаг с причиной.
+    """
+    if program:
+        return {"name": name, "ok": False,
+                "out": "нет %s: %s" % (what, path)}
+    return {"name": name, "ok": True, "skipped": True,
+            "out": "пропущено: %s в этом репозитории нет (%s)" % (what, path)}
+
+
+def _run_check(args: list[str], cwd: Path, timeout: int,
+               stderr_first: bool = False) -> tuple[bool, str]:
+    """Запустить проверку. Никогда не роняет ход.
+
+    Отсутствующая папка, ненайденный python и молчание процесса — это
+    **результат шага с причиной**, а не исключение моста.
+    """
+    if not cwd.is_dir():
+        return False, "нет папки для запуска проверки: %s" % cwd
+    try:
+        proc = subprocess.run(args, cwd=str(cwd), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return False, "проверка не ответила за %d с" % timeout
+    except OSError as exc:
+        return False, "проверка не запустилась: %s" % exc
+    out = (proc.stderr or proc.stdout) if stderr_first else (proc.stdout or proc.stderr)
+    return proc.returncode == 0, (out or "")[-1200:]
+
+
 def create_worktree(title: str) -> dict[str, Any]:
     """Создать worktree и ветку под правку.
 
@@ -511,22 +574,47 @@ def apply_patch(rel: str, find: str, replace: str) -> dict[str, Any]:
 
 
 def run_tests(target: str = "all", worktree: Path | None = None) -> dict[str, Any]:
-    """Прогнать проверки репозитория в worktree правки."""
+    """Прогнать проверки репозитория в worktree правки.
+
+    ⚠️ Живой случай 03.12 (промт КАРМАНА #1187): `code.tests` в репозитории
+    агента (заказ владельца 28.11 — «каждый работает со своим проектом») лез
+    в папку `tools/minigen-gui`, которой в чужом репозитории нет, ⇒ Windows
+    отвечала `NotADirectoryError: [WinError 267]`, мост считал это падением
+    программы, и задача уходила в КАРМАН («ошибка программы «МиниГен»:
+    починить код»). Теперь папка **проверяется до обращения**: отсутствие —
+    честный шаг с причиной, а не исключение.
+
+    Вердикт тоже честный: пропущенный шаг не делает прогон «зелёным», и
+    когда не выполнено ничего, общий ответ — «зелёного сигнала нет», а не
+    «всё прошло».
+    """
     worktree = worktree or current_worktree()
     if worktree is None:
         worktree = REPO
+    if not worktree.is_dir():
+        # ⚠️ Папки правки нет — гонять проверки негде. Проверяем **до**
+        # обращения: иначе Windows отвечает «Неверно задано имя папки»
+        # (WinError 267), а мост считает это падением программы.
+        return {"ok": False,
+                "steps": [{"name": "проверки", "ok": False,
+                           "out": "нет папки правки: %s" % worktree}],
+                "why": "папки правки нет — проверки гонять негде"}
     target = (target or "all").lower()
     steps: list[dict[str, Any]] = []
+    program = _program_repo(worktree)
+    gui = worktree / CHECKS_GUI
 
     if target in ("all", "python", "bridge"):
-        res = subprocess.run(
-            [os.environ.get("PYTHON", "python"), "-m", "unittest",
-             "discover", "-s", "bridge/tests", "-t", "."],
-            cwd=str(worktree / "tools" / "minigen-gui"), capture_output=True,
-            text=True, encoding="utf-8", errors="replace", timeout=600,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        steps.append({"name": "тесты моста", "ok": res.returncode == 0,
-                      "out": (res.stderr or res.stdout or "")[-1200:]})
+        tests_dir = worktree / CHECKS_BRIDGE
+        if not tests_dir.is_dir():
+            steps.append(_absent("тесты моста", "папки тестов моста",
+                                 tests_dir, program))
+        else:
+            ok, out = _run_check(
+                [os.environ.get("PYTHON", "python"), "-m", "unittest",
+                 "discover", "-s", "bridge/tests", "-t", "."],
+                gui, timeout=600, stderr_first=True)
+            steps.append({"name": "тесты моста", "ok": ok, "out": out})
 
     if target in ("all", "panel"):
         # ⚠️ 24.11: путь был `minimax-project-areas/check_panel.py`, но приёмка
@@ -534,43 +622,46 @@ def run_tests(target: str = "all", worktree: Path | None = None) -> dict[str, An
         # всегда красный ⇒ нейросеть не могла открыть PR (у нас правило:
         # красные проверки — не PR). Живой случай: правка в копии прошла
         # проверки моста и окна, а «приёмка панели» ругалась на путь.
-        panel = worktree / "tools" / "minimax-project-areas" / "archive" / "check_panel.py"
+        panel = worktree / CHECKS_PANEL
         if not panel.is_file():
-            steps.append({"name": "приёмка панели", "ok": False,
-                          "out": "нет файла приёмки: %s" % panel})
+            steps.append(_absent("приёмка панели", "файла приёмки",
+                                 panel, program))
         else:
-            res = subprocess.run(
+            ok, out = _run_check(
                 [os.environ.get("PYTHON", "python"), str(panel), "--source-only"],
-                cwd=str(worktree), capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=300,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            steps.append({"name": "приёмка панели", "ok": res.returncode == 0,
-                          "out": (res.stdout or "")[-1200:]})
+                worktree, timeout=300)
+            steps.append({"name": "приёмка панели", "ok": ok, "out": out})
 
     if target in ("all", "race"):
-        res = subprocess.run(
-            [os.environ.get("PYTHON", "python"),
-             str(worktree / "tools" / "minimax-project-areas" /
-                 "test_config_write_race.py")],
-            cwd=str(worktree), capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=900,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        steps.append({"name": "приёмка записи конфига", "ok": res.returncode == 0,
-                      "out": (res.stdout or "")[-1200:]})
+        race = worktree / CHECKS_RACE
+        if not race.is_file():
+            steps.append(_absent("приёмка записи конфига", "файла приёмки",
+                                 race, program))
+        else:
+            ok, out = _run_check(
+                [os.environ.get("PYTHON", "python"), str(race)],
+                worktree, timeout=900)
+            steps.append({"name": "приёмка записи конфига", "ok": ok, "out": out})
 
-    if target in ("all", "js") and (worktree / "tools" / "minigen-gui" / "node_modules").exists():
-        res = subprocess.run(["npm", "test"], cwd=str(worktree / "tools" / "minigen-gui"),
-                             capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=900,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        steps.append({"name": "тесты окна", "ok": res.returncode == 0,
-                      "out": (res.stdout or "")[-1200:]})
-    elif target in ("all", "js"):
-        steps.append({"name": "тесты окна", "ok": True,
-                      "out": "пропущены: нет node_modules в worktree (нужны один раз вручную)"})
+    if target in ("all", "js"):
+        if not gui.is_dir():
+            steps.append(_absent("тесты окна", "папки программы", gui, program))
+        elif (gui / "node_modules").exists():
+            ok, out = _run_check(["npm", "test"], gui, timeout=900)
+            steps.append({"name": "тесты окна", "ok": ok, "out": out})
+        else:
+            steps.append({"name": "тесты окна", "ok": True,
+                          "out": "пропущены: нет node_modules в worktree "
+                                 "(нужны один раз вручную)"})
 
-    ok = all(step["ok"] for step in steps)
-    return {"ok": ok, "steps": steps}
+    skipped = [step for step in steps if step.get("skipped")]
+    ran_nothing = bool(skipped) and len(skipped) == len(steps)
+    ok = all(step["ok"] for step in steps) and not ran_nothing
+    why = ""
+    if ran_nothing:
+        why = ("в этом репозитории нет проверок программы «МиниГен» "
+               "(они лежат в её репозитории) — прогонай проверки своего проекта")
+    return {"ok": ok, "steps": steps, "why": why}
 
 
 def changed_files(worktree: Path) -> list[str]:
@@ -840,6 +931,12 @@ def open_pr(title: str, body: str = "") -> dict[str, Any]:
                              % (push_up.get("err") or push_up.get("out"))}
     args += ["--head", head]
     args += ["--title", title, "--body", body_text]
+    if not worktree.is_dir():
+        # ⚠️ Тот же класс сбоя, что и в `code.tests` (промт КАРМАНА #1187):
+        # папка worktree исчезла ⇒ Windows отвечает «Неверно задано имя
+        # папки», а мост счёл бы это падением программы. Проверяем до
+        # обращения и говорим причину.
+        return {"error": "нет папки правки: %s" % worktree}
     try:
         proc = subprocess.run(
             args,
@@ -850,6 +947,8 @@ def open_pr(title: str, body: str = "") -> dict[str, Any]:
         return {"error": "нет gh (GitHub CLI) — PR придётся открыть вручную"}
     except subprocess.TimeoutExpired:
         return {"error": "gh не ответил за 300 с"}
+    except OSError as exc:
+        return {"error": "PR не открыт: %s" % exc}
     if proc.returncode != 0:
         return {"error": "PR не открыт: %s" % ((proc.stderr or proc.stdout or "")[-400:])}
     return {"ok": True, "branch": branch, "repo": target,

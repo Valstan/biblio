@@ -8,7 +8,9 @@
 - **секреты не читаются** (файлы с ключами и авторизацией закрыты);
 - **правка точная**: фрагмент с несколькими вхождениями не применяется;
 - **правка идёт в ветку, а не в master** (коммит и PR отклоняют master);
-- **полный цикл в мини-репозитории**: ветка → правка → проверки → коммит.
+- **полный цикл в мини-репозитории**: ветка → правка → проверки → коммит;
+- **проверки не роняют программу**, когда нужной папки нет (промт КАРМАНА
+  #1187: `code.tests` → `NotADirectoryError: [WinError 267]`).
 
 Тесты идут на временном git-репозитории: боевой репозиторий не трогают.
 """
@@ -207,6 +209,97 @@ class PatchFlowTest(unittest.TestCase):
         self.assertTrue(result.get("ok"))
         self.assertFalse(path.exists())
         self.assertFalse(code.current_worktree())
+
+
+class ChecksLayoutTest(unittest.TestCase):
+    """Проверки программы «МиниГен» — только в её репозитории (промт #1187).
+
+    ⚠️ Живой случай 03.12: `code.tests` в репозитории агента (заказ владельца
+    28.11 — «каждый работает со своим проектом») лез в папку
+    `tools/minigen-gui`, которой там нет ⇒ Windows отвечала
+    `NotADirectoryError: [WinError 267]`, мост считал это **падением
+    программы**, и задача уходила в КАРМАН («ошибка программы «МиниГен»:
+    починить код»). Папка обязана проверяться **до** обращения к ней.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        # чужой репозиторий: ни папки программы, ни приёмок программы
+        self.foreign = self.root / "foreign"
+        make_repo(self.foreign)
+        # репозиторий программы без проверок: мост есть, приёмок нет
+        self.program = self.root / "program"
+        bridge = self.program / "tools" / "minigen-gui" / "bridge"
+        bridge.mkdir(parents=True)
+        (bridge / "minigen_code.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_foreign_repo_does_not_crash(self) -> None:
+        """Проверки в чужом репозитории — честный отказ, а не падение программы."""
+        try:
+            result = code.run_tests("all", worktree=self.foreign)
+        except Exception as exc:  # noqa: BLE001 — именно это и проверяем
+            self.fail("проверки упали исключением (%s) — мост счёл бы это "
+                      "падением программы" % type(exc).__name__)
+        self.assertIn("steps", result)
+        self.assertFalse(result["ok"], "зелёного сигнала нет — и сказано прямо")
+        self.assertTrue(result["why"], "причина должна быть названа")
+
+    def test_every_step_is_skipped_with_a_reason(self) -> None:
+        result = code.run_tests("all", worktree=self.foreign)
+        self.assertTrue(result["steps"])
+        for step in result["steps"]:
+            self.assertTrue(step.get("skipped"),
+                            "шаг «%s» должен быть пропущен, а не пройден" % step["name"])
+            self.assertIn("пропущено", step["out"])
+
+    def test_the_missing_folder_is_named(self) -> None:
+        result = code.run_tests("python", worktree=self.foreign)
+        out = " ".join(step["out"] for step in result["steps"])
+        self.assertIn("bridge", out)
+        self.assertIn(str(self.foreign), out)
+
+    def test_the_check_creates_nothing(self) -> None:
+        """Проверка — проверка, а не создание папок: чужой репозиторий чист."""
+        code.run_tests("all", worktree=self.foreign)
+        self.assertFalse((self.foreign / "tools").exists(),
+                         "папку проверок создавать нельзя — это чужой репозиторий")
+
+    def test_missing_check_in_program_repo_is_red(self) -> None:
+        """В репозитории программы отсутствие проверки — дефект, а не «неприменимо»."""
+        result = code.run_tests("python", worktree=self.program)
+        self.assertFalse(result["ok"])
+        step = result["steps"][0]
+        self.assertFalse(step.get("skipped"), "в репозитории программы это дефект")
+        self.assertIn("нет", step["out"])
+
+    def test_missing_worktree_is_red(self) -> None:
+        """Папки правки нет — проверять негде, и это не «зелёно»."""
+        result = code.run_tests("all", worktree=self.root / "no-such-dir")
+        self.assertFalse(result["ok"])
+        self.assertIn("нет папки правки", result["steps"][0]["out"])
+
+    def test_run_tests_never_raises_on_missing_paths(self) -> None:
+        """Главное обещание: WinError 267 больше не доходит до моста."""
+        for target in ("all", "python", "panel", "race", "js"):
+            for repo in (self.foreign, self.program, self.root / "no-such-dir"):
+                try:
+                    code.run_tests(target, worktree=repo)
+                except (OSError, ValueError) as exc:
+                    self.fail("цель «%s» в «%s» упала: %s" % (target, repo, exc))
+
+    def test_the_layout_points_at_real_files(self) -> None:
+        """Пути проверок — настоящие: приёмка панели лежит в `archive/`."""
+        repo = BRIDGE_DIR.parents[2]
+        self.assertTrue((repo / code.CHECKS_PANEL).is_file(),
+                        "нет приёмки панели: %s" % (repo / code.CHECKS_PANEL))
+        self.assertTrue((repo / code.CHECKS_RACE).is_file(),
+                        "нет приёмки записи конфига: %s" % (repo / code.CHECKS_RACE))
+        self.assertTrue((repo / code.CHECKS_BRIDGE).is_dir(),
+                        "нет папки тестов моста: %s" % (repo / code.CHECKS_BRIDGE))
 
 
 class BranchNameTest(unittest.TestCase):
