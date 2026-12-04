@@ -49,7 +49,24 @@ DAEMONS = (
     {"name": "лечащий", "script": "minimax-autheal.py", "role": "аккаунты"},
     {"name": "сетевой сторож", "script": "minimax-netwatch.py", "role": "сеть"},
     {"name": "сторож сессий", "script": "minimax-sessionwatch.py", "role": "сессии"},
+    # ⚠️ Промт КАРМАНА #1190: смотритель ночных полос. Полоса «умирала вместе
+    #    с родителем»: рабочий процесс карусели поднимали руками, и когда он
+    #    падал, полосы больше не было (задания копились в молчании). Смотритель
+    #    поднимает упавшую полосу и не даёт поднять вторую копию.
+    #
+    #    Почему он здесь, а не «просто скрипт»: программа поднимается при
+    #    входе в Windows (фоновый режим) ⇒ смотритель переживает перезагрузку
+    #    машины, а его самого поднимает и сторожит надзиратель демонов.
+    {"name": "смотритель ночных полос", "script": "carousel/night_watchdog.py",
+     "role": "полосы"},
 )
+
+#: Демоны, падение которых — **не** сбой самой программы (промт #1190).
+#:
+#: Смотритель ночных полос — служба машины (поднимает полосы смены), а не
+#: часть программы. Отчёт «программа осталась без этой функции» тут был бы
+#: шумом в корзине КАРМАНА: чинить в программе нечего.
+NO_CRASH_REPORT = ("carousel/night_watchdog.py",)
 
 RESPAWN_EVERY = 60          # как часто проверять, что демоны живы
 GRACE = 20                  # пауза перед подъёмом: демон мог подняться сам
@@ -63,7 +80,9 @@ START_TIMEOUT = 20          # сколько ждём появления про�
 #: ⚠️ Кавычка в конце допустима: путь с пробелом Windows оборачивает в
 #: кавычки (`"C:\...\minimax-autheal.py"`), и без этого демон выглядел бы
 #: мёртвым ⇒ надзиратель поднял бы второго (урок 22.11).
-DAEMON_CMD_RE = re.compile(r"(minimax-(?:netwatch|sessionwatch|autheal)\.py)\"?\s*$", re.IGNORECASE)
+DAEMON_CMD_RE = re.compile(
+    r"((?:carousel/)?(?:night_watchdog|minimax-(?:netwatch|sessionwatch|autheal))\.py)"
+    r"\"?\s*$", re.IGNORECASE)
 
 #: Сколько живёт ответ «кто из демонов жив» (сек).
 #:
@@ -122,7 +141,12 @@ def daemon_pids_all() -> dict[str, list[int]]:
         pid_text = pid_text.strip()
         if not pid_text.isdigit():
             continue
-        match = DAEMON_CMD_RE.search(command or "")
+        # ⚠️ Скрипт смотрителя ночных полос лежит в подкаталоге (`carousel/…`),
+        #    а машина пишет путь обратными слэшами ⇒ приводим к прямым, иначе
+        #    регулярка не узнает своего демона («демон мёртв» ⇒ надзиратель
+        #    поднял бы вторую копию).
+        command = (command or "").replace("\\", "/")
+        match = DAEMON_CMD_RE.search(command)
         if not match:
             continue
         found.setdefault(match.group(1), []).append(int(pid_text))
@@ -474,7 +498,8 @@ def supervise_loop(stop_flag: threading.Event | None = None,
                 alive = bool(daemon_pids(spec))
                 was_alive = bool(alive_seen.get(key))
                 alive_seen[key] = alive
-                if was_alive and not alive and not _just_replaced(spec):
+                if (was_alive and not alive and not _just_replaced(spec)
+                        and key not in NO_CRASH_REPORT):
                     _report_crash("демон «%s» (%s) упал — программа осталась без "
                                   "этой функции" % (spec["name"], spec["role"]))
                 if not alive:

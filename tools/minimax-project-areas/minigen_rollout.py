@@ -106,7 +106,13 @@ FILES = ("minigen_core.py", "minimax-netwatch.py", "minimax-sessionwatch.py",
          # Если добавить его сюда, на машине появится лишняя копия файла в
          # `bin`, а каталог демонов в `sys.path` стоит раньше моста ⇒ мост
          # импортировал бы **другую** копию того же модуля.
-         "carousel/sarafan-night-carousel.py")
+         "carousel/sarafan-night-carousel.py",
+        # 04.12 (промт КАРМАНА #1190): смотритель ночных полос и общий замок
+        # полосы. Смотрителя поднимает надзиратель демонов программы ⇒ полоса
+        # не умирает вместе с родителем; замок — чтобы два надзирателя не
+        # подняли две полосы (два писателя в одном дереве, ADR-0011).
+        "carousel/night_watchdog.py",
+        "carousel/lane_lock.py")
 # ⚠️ **Конфиг областей (`mcode-project-areas.json`) в списке раскатки НЕТ — и
 # это решение, а не забывчивость** (канон владельца 27.11):
 #
@@ -162,20 +168,38 @@ def master_file(name: str, ref: str = "origin/master") -> bytes:
     return r.stdout
 
 
+#: Демон-смотритель ночных полос (промт КАРМАНА #1190). Он **не** входит в
+#: тройку «классических» демонов, но раскатка обязана убедиться, что он
+#: поднялся: иначе правка молчала бы на боевом месте — ровно тот класс
+#: дефекта, который чинит сам промт.
+NIGHT_WATCHDOG = "night_watchdog.py"
+
+#: Классические демоны программы (их тройка — в `bridge/minigen_daemons.py`).
+CLASSIC_DAEMONS = ("minimax-netwatch.py", "minimax-sessionwatch.py",
+                   "minimax-autheal.py")
+
+#: Как опознать демона по командной строке (путь машины — с обратными
+#: слэшами ⇒ приводим к прямым; смотритель лежит в подкаталоге `carousel/`).
+DAEMON_CMD_RE = re.compile(
+    r"((?:carousel/)?(?:night_watchdog|minimax-(?:netwatch|sessionwatch|autheal))\.py)\s*$")
+
+
 def daemons_alive() -> list[str]:
     """Какие демоны живы (без аргументов — сам демон, не разовый вызов)."""
-    import re
     out = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
          "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
          "Where-Object { $_.CommandLine -like '*minimax-netwatch.py' -or "
          "$_.CommandLine -like '*minimax-sessionwatch.py' -or "
-         "$_.CommandLine -like '*minimax-autheal.py' } | "
-         "ForEach-Object { $_.CommandLine }"],
+         "$_.CommandLine -like '*minimax-autheal.py' -or "
+         "$_.CommandLine -like '*%s' } | "
+         "ForEach-Object { $_.CommandLine }" % NIGHT_WATCHDOG],
         capture_output=True, text=True, timeout=60)
     alive = []
     for line in (out.stdout or "").splitlines():
-        match = re.search(r"(minimax-(?:netwatch|sessionwatch|autheal)\.py)\s*$", line.strip())
+        # ⚠️ Путь машины — обратными слэшами ⇒ приводим к прямым, иначе
+        # смотритель (`carousel\night_watchdog.py`) не узнается.
+        match = DAEMON_CMD_RE.search(line.strip().replace("\\", "/"))
         if match:
             alive.append(match.group(1))
     return alive
@@ -648,8 +672,9 @@ def daemon_pids_visible() -> list[int]:
     ps = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
           "Where-Object { $_.CommandLine -like '*minimax-netwatch.py' -or "
           "$_.CommandLine -like '*minimax-sessionwatch.py' -or "
-          "$_.CommandLine -like '*minimax-autheal.py' } | "
-          "ForEach-Object { $_.ProcessId }")
+          "$_.CommandLine -like '*minimax-autheal.py' -or "
+          "$_.CommandLine -like '*%s' } | "
+          "ForEach-Object { $_.ProcessId }" % NIGHT_WATCHDOG)
     res = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                          capture_output=True, text=True, timeout=60,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -1253,7 +1278,9 @@ def main() -> int:
                  "carousel/fleet_registry.py",
                  "carousel/fleet_karman.py",
                  "carousel/fleet_launch.py",
-                 "carousel/sarafan-night-carousel.py"):
+                 "carousel/sarafan-night-carousel.py",
+                 "carousel/night_watchdog.py",
+                 "carousel/lane_lock.py"):
         r = subprocess.run([sys.executable, "-m", "py_compile", str(BIN / name)],
                            capture_output=True, text=True)
         good = r.returncode == 0
@@ -1275,16 +1302,29 @@ def main() -> int:
         print("--- фоновый режим из установленного места ---")
         if start_installed_manager():
             # демоны поднимаются с паузой (20 с) по очереди — сторож может
-            # поднять себя сам, вторая копия не нужна. На всех троих уходит
-            # до 60 с, поэтому ждём 80 с: иначе раскатка ругается «не все
-            # демоны поднялись», хотя они поднимутся через минуту.
-            time.sleep(80)
+            # поднять себя сам, вторая копия не нужна. Демонов теперь **четыре**
+            # (промт #1190: смотритель ночных полос) ⇒ на паузу уходит 80 с
+            # (4 × 20 с) плюс сам подъём ⇒ ждём 140 с: иначе раскатка ругается
+            # «не все демоны поднялись», хотя они поднимутся через минуту.
+            time.sleep(140)
             alive = daemons_alive()
+            classic = [a for a in alive
+                       if a.rsplit("/", 1)[-1] in CLASSIC_DAEMONS]
+            watch = [a for a in alive if a.endswith(NIGHT_WATCHDOG)]
             print("   живых демонов: %d из 3%s" % (
-                len(alive), (" (" + ", ".join(alive) + ")") if alive else ""))
-            if len(alive) != 3:
+                len(classic), (" (" + ", ".join(classic) + ")") if classic else ""))
+            if len(classic) != 3:
                 ok = False
                 print("   ⚠️ не все демоны поднялись — смотри журнал")
+            # ⚠️ Смотритель ночных полос — тоже демон программы: без него полосы
+            # смены снова остаются без надзирателя (промт #1190). Молчать об
+            # этом нельзя — это ровно тот дефект, который чинит промт.
+            if watch:
+                print("   смотритель ночных полос: жив (%s)" % ", ".join(watch))
+            else:
+                ok = False
+                print("   ⚠️ смотритель ночных полос не поднялся — полосы смены "
+                      "останутся без надзирателя (смотри журнал демонов)")
         else:
             ok = False
     else:
