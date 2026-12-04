@@ -12,7 +12,8 @@ import {
   dropSentMessage,
   pendingArgs,
   pendingNote,
-  restoreMessages
+  restoreMessages,
+  unfinishedTurn
 } from './chat-view'
 import {
   attachmentLabel,
@@ -398,25 +399,10 @@ export default function ChatTab({
   }
 
   /**
-   * Ход **не закончен** — по итогу последнего ответа агента.
-   *
-   * ⚠️ Живой случай 04.12: ответ заканчивался «достигнут лимит шагов», а
-   * нитка выглядела сделанной: работа висела на полпути, и владелец не знал,
-   * что её надо продолжать. Теперь это видно и есть кнопка «Продолжай».
-   *
-   * ⚠️ Если после последнего ответа владелец уже что-то писал — ход был
-   * новый, и «не закончено» больше не про него.
+   * Ход **не закончен** — по итогу последнего ответа агента (правило — в
+   * `chat-view.ts`, проверяется тестом).
    */
-  const unfinished = useMemo(() => {
-    const list = messages ?? []
-    for (let i = list.length - 1; i >= 0; i -= 1) {
-      const message = list[i]
-      if (message.role === 'user') return false
-      if (message.role !== 'assistant') continue
-      return message.status === 'limit' || message.text.includes('лимит шагов')
-    }
-    return false
-  }, [messages])
+  const unfinished = useMemo(() => unfinishedTurn(messages), [messages])
 
   return (
     <section
