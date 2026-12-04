@@ -97,6 +97,21 @@ def _is_unauthorized(exc: Exception) -> bool:
     return "вендор ответил 401" in text or "invalid access token" in text
 
 
+#: Настоящий ключ — длинный (в сторе области он на 60 знаков). В конфиге
+#: провайдера платформа пишет **заглушку** (`apiKey: sk-xxx` — 6 знаков):
+#: рабочего ключа там нет, авторизация идёт токеном области из её стора.
+#:
+#: ⚠️ Живой случай 29.11: заглушку слали вендору, когда входа у области не
+#: было ⇒ вендор честно отвечал 401, и владелец решал, что «сломался вендор».
+#: Заглушку отличаем по длине: настоящий ключ короче не бывает.
+API_KEY_STUB_MIN = 16
+
+
+def _looks_like_stub(value: str) -> bool:
+    """Похоже ли значение на заглушку конфига провайдера?"""
+    return len((value or "").strip()) < API_KEY_STUB_MIN
+
+
 # ───────────────────────────────────────────────────── конфиг провайдера
 
 def provider_config(area_slug: str) -> dict[str, Any]:
@@ -147,6 +162,7 @@ def provider_config(area_slug: str) -> dict[str, Any]:
         model = models[0]
     return {
         "provider": provider_id,
+        "area": area_slug,
         "base_url": base_url,
         "api_key": str(options.get("apiKey") or ""),
         "model": model,
@@ -206,9 +222,22 @@ def chat_completion(messages: list[dict[str, Any]], system: str,
                "anthropic-version": "2023-06-01"}
     for key, value in (cfg.get("headers") or {}).items():
         headers[key] = value
-    token = cfg.get("token") or cfg.get("api_key") or ""
-    if token:
-        headers["Authorization"] = "Bearer " + token
+    token = str(cfg.get("token") or "").strip()
+    if not token:
+        # ⚠️ Живой случай 29.11: в конфиге провайдера лежит **заглушка**
+        # (`apiKey: sk-xxx`), а не ключ. Когда входа у области не было, мост
+        # слал заглушку вендору ⇒ вендор отвечал 401, и владелец решал, что
+        # «сломался вендор». Заглушку вендору не шлём: говорим, что входа
+        # нет (и где он должен быть).
+        key = str(cfg.get("api_key") or "").strip()
+        if key and not _looks_like_stub(key):
+            token = key            # свой ключ провайдера (BYOK) — берём
+        else:
+            raise ModelUnavailable(
+                "у области «%s» нет входа: стор авторизации пуст, а в конфиге "
+                "провайдера — заглушка, а не ключ (вендора не звали)"
+                % (cfg.get("area") or "?"))
+    headers["Authorization"] = "Bearer " + token
     max_output = int(cfg.get("max_output") or 0)
     body: dict[str, Any] = {
         "model": cfg["model"],
