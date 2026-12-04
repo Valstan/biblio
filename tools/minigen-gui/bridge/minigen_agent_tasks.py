@@ -69,6 +69,17 @@ STATUS_FAILED = "failed"
 #: Статусы, при которых задание ещё ждёт ответа (кругу — «не готово»).
 STATUS_WAITING = (STATUS_PENDING, STATUS_CLAIMED)
 
+#: Сколько ждать нитку после «взяли» (сек). Промт КАРМАНА #1189.
+#:
+#: ⚠️ Живой случай 04.12: программа взяла задание (`claimed`), нитку не подняла
+#: (вкладка не открылась) — и задание осталось `claimed` **навсегда**: круг считал
+#: промт «в работе» и больше его не брал, а место в круге было занято (живой
+#: случай: два промта висели так с утра, один — около шести часов).
+#:
+#: Значение — как в заказе: «10–15 минут». Берём 15: нитка поднимается за секунды,
+#: а модель может думать минутами.
+CLAIM_TIMEOUT_S = 15 * 60
+
 #: Сколько заданий держим в файле (старые уходят).
 MAX_TASKS = 40
 #: Сколько секунд задание может ждать в очереди, прежде чем протухнуть.
@@ -303,5 +314,45 @@ def claim(task_id: str) -> bool:
         if not changed:
             return False
         return save(items)
+    finally:
+        _lock_release()
+
+
+def reap_claimed(timeout_s: float = CLAIM_TIMEOUT_S,
+                 now: float | None = None) -> list[str]:
+    """Задания, взятые, но без нитки, — в `failed`: место освобождается.
+
+    Промт КАРМАНА #1189. Живой случай 04.12: программа взяла задание, нитку не
+    подняла (вкладка не открылась), и задание осталось `claimed` **навсегда** ⇒
+    круг считал промт «в работе» и больше его не брал, а место в круге было занято.
+
+    ⚠️ Трогаем **только** `claimed`. У задания с живой ниткой статус `running` —
+    его не трогаем (промт #1189: «задание, у которого нитка есть и работает,
+    `claimed`/`running` трогать нельзя»).
+
+    Возвращает id снятых заданий (пусто — снимать нечего).
+    """
+    moment = time.time() if now is None else float(now)
+    if not _lock_acquire():
+        return []
+    try:
+        items = load()
+        out: list[str] = []
+        changed = False
+        for item in items:
+            if _status_of(item) != STATUS_CLAIMED:
+                continue
+            since = float(item.get("updated_at") or item.get("created_at") or 0)
+            if not since or (moment - since) < float(timeout_s):
+                continue
+            item["status"] = STATUS_FAILED
+            item["error"] = ("нитка не поднялась за %d минут — задание снято"
+                             % int(float(timeout_s) // 60))
+            item["updated_at"] = int(moment)
+            changed = True
+            out.append(str(item.get("id") or ""))
+        if changed:
+            save(_prune(items))
+        return out
     finally:
         _lock_release()

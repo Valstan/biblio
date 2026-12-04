@@ -131,3 +131,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_fleet_prompt_not_manager.py
       - name: Приёмка «полоса берёт задания из раздела области» (промт #1191)
         run: python3 tools/minimax-project-areas/test_lane_section_single_source.py
+      - name: Приёмка «задание без нитки не висит вечно» (промт #1189)
+        run: python3 tools/minimax-project-areas/test_claimed_task_timeout.py
