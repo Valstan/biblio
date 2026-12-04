@@ -37,10 +37,13 @@ const POOL_SYNC_MINUTES = 10
 export default function App() {
   const [tab, setTab] = useState<TabId>('agents')
   /**
-   * Агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11):
-   * у каждого — своя вкладка с чатом. Закрытие вкладки **не останавливает**
-   * агента: работа идёт, переписка сохраняется, а вкладку можно открыть
-   * снова (кнопка «Открыть чат» во вкладке «Агенты»).
+   * Агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11): у
+   * каждого — своя переписка.
+   *
+   * ⚠️ Заказ владельца 04.12: **отдельных вкладок под каждую сессию больше
+   * нет** — список ниток и диалог живут во вкладке «Агенты» (слева список,
+   * справа чат). Поэтому вкладки в шапке не рисуем, а закрытие нитки
+   * **завершает сессию** (останавливает агента), а не прячет вкладку.
    *
    * ⚠️ Данные едут **в снимке состояния** (мост обслуживает команды по
    * очереди, лишний запрос задерживал другие вкладки), а отдельная
@@ -48,7 +51,8 @@ export default function App() {
    * появился быстро.
    */
   const [agentChats, setAgentChats] = useState<AgentChat[]>([])
-  const [closedChats, setClosedChats] = useState<string[]>([])
+  /** Ключ нитки, выбранной во вкладке «Агенты» (диалог справа). */
+  const [threadKey, setThreadKey] = useState('')
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [settings, setSettings] = useState<Settings | null>(null)
   const [version, setVersion] = useState<ProgramVersion | null>(null)
@@ -303,12 +307,6 @@ export default function App() {
   )
 
   const areas = snapshot?.areas ?? []
-  // Вкладки агентов: закрытые скрыты, но агенты продолжают работать.
-  const visibleChats = agentChats.filter((chat) => !closedChats.includes(chat.key))
-  // Имя агента для его чата: приветствие должно звучать его голосом, а не
-  // голосом Управляющего (живой случай 29.11).
-  const agentTitleOf = (key: string): string =>
-    agentChats.find((chat) => chat.key === key)?.title || ''
 
   // ── индикатор «жив ли МиниГен» (23.11, вопрос владельца) ──────────────
   // Показываем в шапке, на любой вкладке: сколько демонов живо, кто ими
@@ -350,24 +348,8 @@ export default function App() {
             {item.label}
           </button>
         ))}
-        {/* ⚠️ Вкладки агентов, запущенных **внутри** «МиниГена» (заказ
-            владельца 28.11). Закрытая вкладка **не останавливает** агента:
-            работа идёт, переписка сохраняется, вкладку можно открыть снова. */}
-        {visibleChats.map((chat) => (
-          <button
-            key={chat.key}
-            className={tab === chat.key ? 'tab active' : 'tab'}
-            onClick={() => setTab(chat.key as TabId)}
-            title={
-              chat.pending
-                ? `${chat.title} — ждёт вашего ответа`
-                : `${chat.title} — чат агента`
-            }
-          >
-            {chat.title}
-            {chat.pending ? ' •' : ''}
-          </button>
-        ))}
+        {/* ⚠️ Отдельных вкладок под каждую сессию больше нет (заказ владельца
+            04.12): список ниток и диалог живут во вкладке «Агенты». */}
       </nav>
 
       {error && <div className="banner bad">⚠ {error}</div>}
@@ -427,17 +409,16 @@ export default function App() {
             run={run}
             busy={busy}
             agentChats={agentChats}
+            selectedKey={threadKey}
+            onSelectThread={setThreadKey}
             onOpenChat={(key) => {
-              setClosedChats((list) => list.filter((item) => item !== key))
-              setTab(key as TabId)
+              // ⚠️ Открыть чат = выбрать нитку в списке (диалог справа).
+              // Отдельных вкладок под сессии больше нет (заказ владельца 04.12).
+              setThreadKey(key)
+              setTab('agents')
             }}
-            onCloseChat={(key) => setClosedChats((list) => [...list, key])}
             onRefreshChats={() => void loadAgentChats()}
           />
-        )}
-        {/* Чат агента, запущенного внутри «МиниГена». */}
-        {tab.startsWith('agent:') && (
-          <ChatTab chat={tab} agentTitle={agentTitleOf(tab)} />
         )}
         {/* ⚠️ «Сутки» (промт КАРМАНА #432): кто работал и обслуживался за
             прошедшие сутки, а кто молчал; какие проекты не обслуживались. */}

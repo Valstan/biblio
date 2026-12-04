@@ -9,6 +9,7 @@ import {
   historyTarget,
   modeTitleOf,
   STATE_QUESTION,
+  STATE_UNFINISHED,
   STATE_WORKING,
   threadRows,
   type ThreadRow
@@ -306,7 +307,7 @@ describe('(в) закрытие с ожидающим вопросом не те
     expect(decision.reason).toBe('')
   })
 
-  it('в подтверждении сказано, что закрывается вместе с сессией', () => {
+  it('в подтверждении сказано, что сессия завершается, а переписка остаётся', () => {
     const rows = threadRows({
       chats: [chat()],
       fleet: fleet({
@@ -323,7 +324,10 @@ describe('(в) закрытие с ожидающим вопросом не те
       })
     })
     const text = closeConfirmText(rows[0])
-    expect(text).toContain('Закрыть нитку')
+    // ⚠️ Заказ владельца 04.12: закрытие = **завершение сессии** (агент
+    // останавливается и перестаёт жечь очки), а не «прятать вкладку».
+    expect(text).toContain('Завершить сессию')
+    expect(text).toContain('перестанет жечь очки')
     expect(text).toContain('Переписка останется на диске')
   })
 
@@ -456,12 +460,47 @@ describe('экран один: вкладок «Агенты» и «Флот» �
   })
 })
 
+describe('заказ владельца 04.12: нитка видна честно — «работает» и «не закончено»', () => {
+  it('идущий ход — состояние «работает», а не «молчит»', () => {
+    const rows = threadRows({ chats: [chat({ busy: true })], fleet: null })
+    expect(rows[0].state).toBe(STATE_WORKING)
+  })
+
+  it('ход, упершийся в лимит шагов, — «не закончено», а не «сделано»', () => {
+    const rows = threadRows({
+      chats: [chat({ busy: false, last_status: 'limit' })],
+      fleet: null
+    })
+    expect(rows[0].state).toBe(STATE_UNFINISHED)
+    expect(rows[0].tone).toBe('warn')
+    expect(rows[0].lastStatus).toBe('limit')
+  })
+
+  it('незаконченная нитка — выше в списке, чем молчащие', () => {
+    const rows = threadRows({
+      chats: [
+        chat({ key: 'agent:zzz', slug: 'zzz', title: 'Молчащая' }),
+        chat({ key: 'agent:aaa', slug: 'aaa', title: 'Брошенная', last_status: 'limit' })
+      ],
+      fleet: null
+    })
+    expect(rows.map((row) => row.title)).toEqual(['Брошенная', 'Молчащая'])
+  })
+
+  it('после ответа владельца «не закончено» больше не про этот ход', () => {
+    const rows = threadRows({
+      chats: [chat({ busy: true, last_status: 'limit' })],
+      fleet: null
+    })
+    expect(rows[0].state).toBe(STATE_WORKING)
+  })
+})
+
 describe('честность списка', () => {
   it('пустой снимок — пустой список, а не выдумка', () => {
     const rows = threadRows({ chats: [], fleet: null })
     expect(rows).toEqual([])
   })
-
   it('нитка без переписки и без сессии закрытию не подлежит — с причиной', () => {
     const row: ThreadRow = {
       key: 'x',
@@ -489,7 +528,9 @@ describe('честность списка', () => {
       where: '',
       memoryMb: 0,
       canSend: false,
-      desktopKey: ''
+      desktopKey: '',
+      busy: false,
+      lastStatus: ''
     }
     const decision = closeDecision(row)
     expect(decision.ok).toBe(false)

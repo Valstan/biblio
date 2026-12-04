@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
 import type { ChatAttachment, ChatMessage, ChatReply, ModelCatalog, ModelEntry, PendingAction } from '@shared/types'
 import { api } from '../api'
 import * as chatStore from './chat-store'
@@ -12,7 +12,8 @@ import {
   dropSentMessage,
   pendingArgs,
   pendingNote,
-  restoreMessages
+  restoreMessages,
+  unfinishedTurn
 } from './chat-view'
 import {
   attachmentLabel,
@@ -331,8 +332,8 @@ export default function ChatTab({
     attachDropped(collectFiles(event.dataTransfer?.files ?? null))
   }
 
-  const send = async () => {
-    const text = input.trim()
+  const send = async (override?: string) => {
+    const text = (override ?? input).trim()
     const files = attachments
     // Отправить можно и без текста: задачу сформулирует мост (промт #90).
     // ⚠️ Пока переписка восстанавливается — отправлять нельзя: ответ моста
@@ -396,6 +397,12 @@ export default function ChatTab({
     setPending(undefined)
     void api.chatReset(chat)
   }
+
+  /**
+   * Ход **не закончен** — по итогу последнего ответа агента (правило — в
+   * `chat-view.ts`, проверяется тестом).
+   */
+  const unfinished = useMemo(() => unfinishedTurn(messages), [messages])
 
   return (
     <section
@@ -463,6 +470,25 @@ export default function ChatTab({
           {modelNote ? ` · ${modelNote}` : ''}
         </div>
       </div>
+
+      {unfinished && (
+        <div className="banner warn">
+          <div className="row">
+            <span>
+              Ход не закончен: агент упёрся в лимит шагов. Работа брошена на
+              полпути — продолжить можно прямо здесь.
+            </span>
+            <button
+              className="primary"
+              onClick={() => void send('Продолжай.')}
+              disabled={busy || loadingHistory}
+              title="Послать агенту «Продолжай» — он продолжит с того же места"
+            >
+              Продолжай
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="chat-log">
         {messages.map((message, index) => (

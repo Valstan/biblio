@@ -213,9 +213,9 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
             className="ghost"
             onClick={() => onClose(row)}
             disabled={busy}
-            title="Закрыть нитку вместе с сессией"
+            title="Завершить сессию: агент остановится и перестанет жечь очки, переписка останется на диске"
           >
-            Закрыть нитку
+            Завершить сессию
           </button>
         </div>
       </div>

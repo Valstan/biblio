@@ -315,13 +315,23 @@ def set_runtime(slug: str, session_id: str = "", pid: int = 0) -> dict[str, Any]
     return entry
 
 
-def touch(min_gap_ms: int = 30_000) -> bool:
+def touch(min_gap_ms: int = 30_000,
+          live_keys: set[str] | None = None) -> bool:
     """Обновить «свежесть» записей — пульс программы.
 
     ⚠️ Пока программа жива, запись считается **работающей**: демоны видят
     агента без своего десктопа и лечат его вход. Без пульса запись протухает
     и область выпадает из-под лечащего (живой случай 29.11: токен протух ⇒
     «вендор ответил 401»).
+
+    ⚠️ **Пульсируются только живые** (`live_keys`): мёртвая запись, которой
+    продолжают обновлять «свежесть», вечно выглядит работающей. Живой случай
+    04.12: в реестре лежало 18 записей, из них 4 — с мёртвым pid; все они
+    пульсировались, и круг не мог поднять нитку ни в одной области («в области
+    X уже идёт нитка») — 23 задания из 24 упали, а работа стояла.
+
+    ⚠️ `live_keys=None` — пульс по-старому, по всем записям. Так зовёт зонд
+    памяти (`minigen_memprobe.py`): он держит **свою** нитку и пульсирует её.
     """
     items = load()
     if not items:
@@ -329,6 +339,9 @@ def touch(min_gap_ms: int = 30_000) -> bool:
     now = int(time.time() * 1000)
     changed = False
     for item in items:
+        key = str(item.get("key") or "")
+        if live_keys is not None and key not in live_keys:
+            continue          # мёртвая запись — её «свежесть» не продлеваем
         seen = int(item.get("seen_at") or 0)
         if now - seen >= min_gap_ms:
             item["seen_at"] = now
@@ -336,3 +349,43 @@ def touch(min_gap_ms: int = 30_000) -> bool:
     if not changed:
         return False
     return save(items)
+
+
+def prune(live_keys: set[str], ttl_ms: int = 180_000) -> list[str]:
+    """Убрать из реестра записи, которых уже нет (мёртвые нитки).
+
+    ⚠️ Отработавшая нитка не должна жить в реестре вечно: она занимает
+    область (круг не может поднять там нитку — ADR-0011: один писатель — одно
+    дерево) и пульсируется как живая (живой случай 04.12: 18 записей, из них
+    4 мёртвые, и 23 задания круга упали с «в области уже идёт нитка»).
+
+    ⚠️ Убираются **только те**, которых нет в `live_keys` **и** чья «свежесть»
+    протухла (`ttl_ms`): запись, которую только что закрыли, не должна исчезнуть
+    раньше времени.
+
+    ⚠️ **Чужая запись** (`agent:fleet-*`) вычищается **только когда её агент
+    мёртв**: живая чужая запись пульсируется и остаётся на месте (ADR-0011: чужое
+    мы не трогаем, им управляет круг). Кто решает «жива» — мост (`_live_agent_keys`),
+    он и знает про pid.
+
+    ⚠️ Переписка не теряется: она лежит в хранилище чатов на диске, а её
+    открыть можно снова.
+    """
+    items = load()
+    if not items:
+        return []
+    now = int(time.time() * 1000)
+    rest: list[dict[str, Any]] = []
+    dead: list[str] = []
+    for item in items:
+        key = str(item.get("key") or "")
+        seen = int(item.get("seen_at") or 0)
+        if key in live_keys or (now - seen) < ttl_ms:
+            rest.append(item)
+            continue
+        dead.append(key)
+    if not dead:
+        return []
+    if not save(rest):
+        return []
+    return dead
