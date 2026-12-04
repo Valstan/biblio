@@ -28,7 +28,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from minigen_code import SKIP_DIRS, is_secret_path
+from minigen_code import SKIP_DIRS, Refusal, is_secret_path
 
 #: Рабочее пространство с репозиториями (по соглашению владельца).
 DEFAULT_WORKSPACE = Path(r"D:\valstan\REPO")
@@ -61,16 +61,19 @@ def repo_path(name: str) -> Path:
     Имя — **одна** папка без разделителей: `sarafan`, `MatricaRMZ`. Всё
     остальное (`..`, `a/b`, абсолютный путь) — отказ, потому что иначе
     «чтение репозиториев» превращается в чтение всего диска.
+
+    ⚠️ Отказ — это `Refusal` (`minigen_code`), а не падение программы:
+    мост отличает отказ от сбоя (живой случай 04.12, промт КАРМАНА #1124).
     """
     raw = (name or "").strip().strip("\\/")
     if not raw or "/" in raw or "\\" in raw or raw in (".", ".."):
-        raise PermissionError("имя репозитория: одна папка без пути")
+        raise Refusal("имя репозитория: одна папка без пути")
     base = workspace_home().resolve()
     candidate = (base / raw).resolve()
     try:
         candidate.relative_to(base)
     except ValueError:
-        raise PermissionError("репозиторий вне рабочего пространства: %s" % name)
+        raise Refusal("репозиторий вне рабочего пространства: %s" % name)
     return candidate
 
 
@@ -142,16 +145,21 @@ def list_repos(detail: bool = True) -> list[dict[str, Any]]:
 
 
 def list_files(name: str, rel: str = "", limit: int = MAX_FILES) -> list[str]:
-    """Файлы репозитория (без тяжёлых и служебных каталогов)."""
+    """Файлы репозитория (без тяжёлых и служебных каталогов).
+
+    ⚠️ Нет такого репозитория — это **отказ** (`Refusal`), а не падение
+    программы: «программа не должна падать на том, чего нет» (промт КАРМАНА
+    #1187, живой случай 04.12 — #1124).
+    """
     root = repo_path(name)
     if not root.is_dir():
-        raise FileNotFoundError("нет такого репозитория: %s" % name)
+        raise Refusal("нет такого репозитория: %s" % name)
     base = (root / rel) if rel else root
     try:
         base = base.resolve()
         base.relative_to(root)
     except (OSError, ValueError):
-        raise PermissionError("путь вне репозитория: %s" % rel)
+        raise Refusal("путь вне репозитория: %s" % rel)
     out: list[str] = []
     for current, dirs, files in os.walk(base):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
@@ -179,7 +187,7 @@ def read_file(name: str, rel: str, start: int = 0, end: int = 0) -> dict[str, An
     try:
         path.relative_to(root.resolve())
     except ValueError:
-        raise PermissionError("путь вне репозитория: %s" % rel)
+        raise Refusal("путь вне репозитория: %s" % rel)
     if not path.is_file():
         return {"error": "нет такого файла: %s/%s" % (name, rel)}
     if is_secret_path(path):
