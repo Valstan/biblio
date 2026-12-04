@@ -36,9 +36,15 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
+
+#: Замок подмены репозитория (см. `workspace`).
+#:
+#: ⚠️ Реентрантный: команда агента может вызвать другую команду `code.*`.
+_WORKSPACE_LOCK = threading.RLock()
 
 # ─────────────────────────────────────────────────────────── репозиторий
 
@@ -202,20 +208,32 @@ def _state_file_for(repo: Path) -> Path:
 def workspace(repo: Path):
     """Работать в другом репозитории — агент в своём (заказ владельца 28.11).
 
-    ⚠️ `REPO`, `WORKTREES` и `STATE_FILE` — модульные. Команды моста идут
-    **по очереди**, поэтому подмена на время команды не наезжает на чужую
-    работу. Отдельная правда тут же разошлась бы с «правкой программы»
-    (как «Режим» с «Автоматом»).
+    ⚠️ `REPO`, `WORKTREES` и `STATE_FILE` — модульные: отдельная правда тут же
+    разошлась бы с «правкой программы» (как «Режим» с «Автоматом»).
+
+    ⚠️ **Живой случай 04.12: правило «команды идут по очереди» перестало быть
+    правдой.** Команды **главного цикла** моста идут по очереди, а ходы
+    агентов — **в своих потоках** (промт КАРМАНА #471: ход агента — это
+    десятки секунд, и нитки круга идут параллельно), а подмена `REPO` —
+    модульная. Два агента в двух репозиториях наезжали друг на друга: агент
+    проекта «ideas» искал не в своём `D:\\valstan\\REPO\\ideas`, а в
+    снапшотах `.tmp/` репозитория МиниГена — и говорил об этом прямо в чате
+    («живая папка мне не видна»). Значит, подмена обязана быть **под
+    замком**: пока идёт команда агента, репозиторий не переключит никто.
+
+    ⚠️ Замок — **реентрантный**: команда агента может вызвать другую команду
+    `code.*` (вложенный `workspace`) — иначе она ждала бы сама себя.
     """
     global REPO, WORKTREES, STATE_FILE
-    old = (REPO, WORKTREES, STATE_FILE)
-    REPO = Path(repo)
-    WORKTREES = _worktrees_dir()
-    STATE_FILE = _state_file_for(REPO)
-    try:
-        yield REPO
-    finally:
-        REPO, WORKTREES, STATE_FILE = old
+    with _WORKSPACE_LOCK:
+        old = (REPO, WORKTREES, STATE_FILE)
+        REPO = Path(repo)
+        WORKTREES = _worktrees_dir()
+        STATE_FILE = _state_file_for(REPO)
+        try:
+            yield REPO
+        finally:
+            REPO, WORKTREES, STATE_FILE = old
 
 MAX_READ = 60_000
 MAX_FILES_LISTED = 400

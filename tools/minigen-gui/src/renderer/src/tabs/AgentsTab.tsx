@@ -45,10 +45,10 @@ interface Props {
   busy: boolean
   /** Агенты, запущенные **внутри** «МиниГена» (заказ владельца 28.11). */
   agentChats: AgentChat[]
-  /** Открыть вкладку чата агента. */
+  /** Открыть чат агента (переход в список ниток, диалог справа). */
   onOpenChat: (key: string) => void
-  /** Закрыть вкладку чата агента (агент продолжает работать). */
-  onCloseChat: (key: string) => void
+  /** Обновить список чатов (после остановки сессии). */
+  onRefreshChats?: () => void
 }
 
 /**
@@ -81,7 +81,7 @@ export default function AgentsTab({
   busy,
   agentChats,
   onOpenChat,
-  onCloseChat
+  onRefreshChats
 }: Props) {
   const [registry, setRegistry] = useState<AgentsSnapshot | null>(null)
   const [channel, setChannel] = useState<KarmanChannel | null>(null)
@@ -383,10 +383,17 @@ export default function AgentsTab({
     }
   }
 
-  /** Остановить агента внутри «МиниГена» (переписка остаётся). */
-  const stopAgent = async (chat: AgentChat) => {    if (!window.confirm(
-      `Остановить агента «${chat.title}»?\n\n` +
-      'Чат закроется, переписка останется. Запустить снова можно в любой момент.'
+  /**
+   * Завершить сессию агента (заказ владельца 04.12: закрытие = остановка,
+   * а не «прятать вкладку» — иначе агент продолжал жечь очки).
+   *
+   * ⚠️ Переписка остаётся на диске: её можно открыть снова.
+   */
+  const stopAgent = async (chat: AgentChat) => {
+    if (!window.confirm(
+      `Завершить сессию агента «${chat.title}»?\n\n` +
+      'Агент остановится и перестанет жечь очки. Переписка останется на диске — ' +
+      'открыть её можно снова.'
     )) return
     setWorking(true)
     try {
@@ -395,10 +402,10 @@ export default function AgentsTab({
         setNote(res.error)
         return
       }
-      onCloseChat(chat.key)
-      setNote(`агент «${chat.title}» остановлен`)
+      onRefreshChats?.()
+      setNote(`сессия агента «${chat.title}» завершена, переписка осталась на диске`)
     } catch (err) {
-      setNote(`не остановили: ${String((err as Error).message || err)}`)
+      setNote(`не завершили: ${String((err as Error).message || err)}`)
     } finally {
       setWorking(false)
     }
@@ -899,7 +906,6 @@ export default function AgentsTab({
                       disabled={working}
                       onAction={(key) => {
                         if (key === 'open-chat') onOpenChat(chat.key)
-                        else if (key === 'close-chat') onCloseChat(chat.key)
                         else if (key === 'stop-agent') void stopAgent(chat)
                         else if (key === 'restart-agent') void restartAgent(chat)
                         else if (key === 'archive-agent') void archiveAgent(chat)

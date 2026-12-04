@@ -109,6 +109,15 @@ AGENT_TASK_POLL_S = 5.0
 #: (тогда повтор идёт сам, без участия окна).
 BASKET_SWEEP_S = 60.0
 
+#: Кулдаун обновления входа области (секунды).
+#:
+#: ⚠️ Вход области протухает раз в 8 часов, и чат, получивший 401, берёт
+#: новый вход сам (живой случай 04.12: у шести чатов последняя реплика —
+#: «вендор ответил 401: invalid access token»). Без кулдауна шесть чатов
+#: подряд выжгли бы у Кармана шесть аккаунтов на один и тот же протухший
+#: вход ⇒ десять минут на область.
+ENTRY_REFRESH_COOLDOWN_S = 600.0
+
 #: Как часто программа смотрит корзины разделов машины и объявляет владельцу
 #: о новых записях (заказ владельца 02.12.2026: «я ничего этого не вижу»).
 BASKET_WATCH_S = 60.0
@@ -346,6 +355,10 @@ class Bridge:
         # подтверждение (заказ владельца 28.11: «чаты с агентами организуй
         # в МиниГене»). Ключ — `agent:<слаг>`.
         self.chats: dict[str, dict[str, Any]] = {}
+        # ⚠️ **Когда область обновляла вход**: кулдаун на область, чтобы
+        # протухший вход не выжигал у Кармана по аккаунту на каждый чат
+        # (см. `ENTRY_REFRESH_COOLDOWN_S`).
+        self._entry_refreshed: dict[str, float] = {}
         self._points: dict[str, dict[str, Any]] = {}
         self._points_at: dict[str, int] = {}
         self._points_lock = threading.Lock()
@@ -2074,25 +2087,100 @@ class Bridge:
         meta = agent_chats.get(key) or {}
         area = self._agent_area(str(meta.get("area") or ""))
         repo = str(meta.get("repo") or "")
-        agent = Agent(self._chat_dispatch(key), tools.TOOLS,
-                      token_provider=self._area_token,
-                      settings_provider=state.read_settings,
-                      # ⚠️ Конституция агента — **в момент вызова**, а не при
-                      # создании чата: чат мог быть заведён раньше, чем агента
-                      # запустили (тогда репозиторий был неизвестен ⇒ чат
-                      # отвечал голосом Управляющего «МиниГена»).
-                      system_provider=lambda: self._agent_system(
-                          str((agent_chats.get(key) or {}).get("repo") or "")))
-        return {"key": key, "agent": agent,
-                # ⚠️ История агента — **память модели** (`{role, content}`), а не
-                # видимая переписка (`{role, text}`): вендор на реплику без
-                # `content` отвечает 400 «no sources available, the input json
-                # is empty (2013)» ⇒ ход умирал, а владелец видел только ошибку
-                # (живой случай 30.11, чат агента «Идеи»). Служебные реплики
-                # («system») в модель не идут — их видит владелец, не модель.
-                "history": chat_store.agent_history(chat_store.load(key)),
-                "area": area, "repo": repo,
-                "pending_from_disk": False}
+        # ⚠️ Запись реестра могла быть **вычищена** (мёртвая нитка — её
+        # убирает `prune`). Тогда область и репозиторий агента берём **из
+        # реестра агентов**: иначе чат пошёл бы в область программы и получил
+        # чужой вход ⇒ «вендор ответил 401» (живой случай 04.12).
+        if not meta and not agent_chats.is_foreign(key):
+            slug = agent_chats.slug_of(key)
+            for item in agents_mod.list_agents():
+                if str(item.get("slug") or "") != slug:
+                    continue
+                repo_slug = str(item.get("repo") or "")
+                repo = repo or (str(agents_mod.work_repo_path(repo_slug))
+                                if repo_slug else "")
+                area = self._agent_area(agents_mod.area_slug(item) or slug)
+                # Запись возвращаем: без неё область выпадает из-под лечащего,
+                # и вход протухает (лечащий лечит то, что видно по реестру).
+                agent_chats.add(slug, title=str(item.get("title") or slug),
+                                area=area, repo=repo, mode=agent_chats.MODE_TAB)
+                meta = agent_chats.get(key) or {}
+                break
+        # ⚠️ Состояние чата — **словарь**: флаг остановки живёт в нём, а не в
+        # мосте. Так перезапуск нитки (новый чат) не «оживляет» ход старого,
+        # который ещё не успел заметить остановку (живой случай 04.12).
+        chat: dict[str, Any] = {
+            "key": key, "stopped": False,
+            # ⚠️ `busy` — **идёт ли сейчас ход**: область занята агентом, пока
+            # ход идёт. Открытая, но отработавшая вкладка область не занимает
+            # (живой случай 04.12: круг не мог поднять нитку ни в одной области
+            # — «в области X уже идёт нитка», 23 задания из 24 упали).
+            "busy": False,
+            # ⚠️ История агента — **память модели** (`{role, content}`), а не
+            # видимая переписка (`{role, text}`): вендор на реплику без
+            # `content` отвечает 400 «no sources available, the input json
+            # is empty (2013)» ⇒ ход умирал, а владелец видел только ошибку
+            # (живой случай 30.11, чат агента «Идеи»). Служебные реплики
+            # («system») в модель не идут — их видит владелец, не модель.
+            "history": chat_store.agent_history(chat_store.load(key)),
+            "area": area, "repo": repo,
+            "pending_from_disk": False,
+        }
+        chat["agent"] = Agent(
+            self._chat_dispatch(key), tools.TOOLS,
+            token_provider=self._area_token,
+            settings_provider=state.read_settings,
+            # ⚠️ Конституция агента — **в момент вызова**, а не при
+            # создании чата: чат мог быть заведён раньше, чем агента
+            # запустили (тогда репозиторий был неизвестен ⇒ чат
+            # отвечал голосом Управляющего «МиниГена»).
+            system_provider=lambda: self._agent_system(
+                str((agent_chats.get(key) or {}).get("repo") or "")),
+            # ⚠️ Закрыл владелец нитку — ход обрывается (живой случай 04.12:
+            # закрытая нитка продолжала жечь очки десятки секунд).
+            stop_check=lambda: bool(chat.get("stopped")),
+            # ⚠️ Протухший вход области — обновляем и повторяем запрос (живой
+            # случай 04.12: шесть чатов закончились «вендор ответил 401:
+            # invalid access token» и висели на полпути).
+            refresh_provider=lambda: self._refresh_area_entry(
+                str(chat.get("area") or "")))
+        return chat
+
+    def _refresh_area_entry(self, area_slug: str) -> bool:
+        """Вход области протух — взять новый (механика одна: переключатель).
+
+        ⚠️ Новый вход берёт **тот же** переключатель, что и лечащий
+        (`minimax-switch.py pull`), — агент не изобретает свой путь.
+
+        ⚠️ Кулдаун на область: без него шесть чатов подряд (живой случай
+        04.12) выжгли бы у Кармана шесть аккаунтов на один и тот же
+        протухший вход.
+        """
+        slug = str(area_slug or "").strip()
+        if not slug:
+            return False
+        now = time.time()
+        last = float(self._entry_refreshed.get(slug) or 0)
+        if now - last < ENTRY_REFRESH_COOLDOWN_S:
+            return False
+        self._entry_refreshed[slug] = now
+        try:
+            result = desktop_mod.switch_account(self.mods, slug)
+        except Exception as exc:  # noqa: BLE001 — вход не обновился
+            try:
+                self.core.log("Панель «МиниГен»: вход области %s не обновился: %s"
+                              % (slug, exc))
+            except Exception:  # noqa: BLE001 — журнал не главное
+                pass
+            return False
+        ok = bool((result or {}).get("ok"))
+        if ok:
+            try:
+                self.core.log("Панель «МиниГен»: вход области %s обновлён — "
+                              "чат продолжает работу" % slug)
+            except Exception:  # noqa: BLE001 — журнал не главное
+                pass
+        return ok
 
     def _agent_area(self, area: str) -> str:
         """Область агента — его; нет своей на этой машине — область программы.
@@ -2192,6 +2280,12 @@ class Bridge:
         # сказать, что делать: без текста задача пустая.
         task = text or self._attachment_task(notes)
         agent = chat["agent"]
+        # ⚠️ Пока идёт ход — область **занята** этим агентом (круг в неё
+        # вторую нитку не поднимает). Ход кончился — область освободилась:
+        # отработавшая вкладка не должна держать область (живой случай 04.12).
+        # «confirm» — агент ждёт владельца: дерево он не трогает ⇒ тоже
+        # свободно.
+        chat["busy"] = True
         try:
             result = agent.ask(list(chat["history"]), task, area_slug,
                                model, note=note, blocks=blocks,
@@ -2200,6 +2294,12 @@ class Bridge:
             chat_store.append({"role": "system", "text": str(exc)}, key)
             return {"status": "unavailable", "error": str(exc),
                     "text": "", "calls": []}
+        finally:
+            chat["busy"] = False
+        # ⚠️ Итог хода помним: окно показывает «не закончено» (ход упился в
+        # лимит шагов), а не «сделано» (живой случай 04.12 — работа висела
+        # на полпути, а выглядела завершённой).
+        chat["last_status"] = str(result.get("status") or "")
         if result.get("status") == "done":
             chat["history"] = self._trim_history(result.get("history") or [])
             if not key:
@@ -2378,8 +2478,15 @@ class Bridge:
         if status == "confirm":
             calls = []
         text = str(result.get("text") or "")
-        if status in ("done", "confirm"):
-            chat_store.append({"role": "assistant", "text": text, "calls": calls}, key)
+        # ⚠️ «limit» и «stopped» — ход **не закончен**, но его виден владелец:
+        # ответ пишется в историю (иначе нитка выглядит молчавшей), а круг
+        # узнаёт, что работа не доведена до конца (живой случай 04.12: ответ
+        # заканчивался «достигнут лимит шагов», а задание считалось сделанным).
+        if status in ("done", "confirm", "limit", "stopped"):
+            # ⚠️ Итог хода пишем **в реплику**: по нему окно видёт, что ход
+            # упился в лимит шагов и работа не закончена (живой случай 04.12).
+            chat_store.append({"role": "assistant", "text": text, "calls": calls,
+                               "status": status}, key)
         elif status in ("unavailable", "error"):
             error = str(result.get("error") or "")
             chat_store.append({"role": "system", "text": error or text}, key)
@@ -2395,7 +2502,12 @@ class Bridge:
         area_slug = str(chat.get("area") or settings.get("modelArea") or "minigen")
         model = str(settings.get("model") or "")
         self.core.refresh_env()
-        result = chat["agent"].confirm(approved, chat["history"], area_slug, model)
+        chat["busy"] = True
+        try:
+            result = chat["agent"].confirm(approved, chat["history"], area_slug, model)
+        finally:
+            chat["busy"] = False
+        chat["last_status"] = str(result.get("status") or "")
         if result.get("status") == "done":
             chat["history"] = self._trim_history(result.get("history") or [])
             if not key:
@@ -2539,6 +2651,98 @@ class Bridge:
                 return int(desk.get("ram_mb") or 0)
         return 0
 
+    def _live_agent_keys(self) -> set[str]:
+        """Ключи записей реестра, за которыми **есть агент** (пульс).
+
+        ⚠️ **Одно правило на программу** — иначе реестр и ядро разъедутся:
+        то, что мост считает живым, должен считать живым и лечащий
+        (`core.agent_run_live`), и круг (`_area_has_live_agent`).
+
+        ⚠️ Что считается живым:
+        - **вкладка в «МиниГене»** — агент живёт в памяти программы, поэтому
+          запись жива, пока **в программе есть его чат** (`self.chats`): чата
+          нет ⇒ агент не работает (мост перезапущен или нитку закрыли);
+        - **без окна** (`mcode exec`) — запись жива, пока **жив процесс**:
+          процесс сам по себе переживает перезапуск программы;
+        - **свой десктоп** — запись **остаётся**: жизнь десктопа видит ядро по
+          процессам (`core.agent_run_live` про десктоп говорит False), а
+          проверять процессы в пульсе дорого (PowerShell на каждый). Поэтому
+          такую запись мы не выкидываем: её убирает владелец кнопкой «Завершить
+          сессию» — вместе с остановкой десктопа.
+
+        ⚠️ Живой случай 04.12: мёртвые записи пульсировались, и круг не мог
+        поднять нитку ни в одной области («в области X уже идёт нитка») — 23
+        задания из 24 упали, а работа стояла на полпути.
+        """
+        live: set[str] = set()
+        chats = getattr(self, "chats", None) or {}
+        for item in agent_chats.load():
+            key = str(item.get("key") or "")
+            if not key:
+                continue
+            mode = agent_chats.mode_of(item)
+            if mode == agent_chats.MODE_HEADLESS:
+                if self._pid_alive(item.get("pid") or 0):
+                    live.add(key)
+                continue
+            if mode == agent_chats.MODE_DESKTOP:
+                # десктоп видит ядро по процессам — запись просто не выкидываем
+                live.add(key)
+                continue
+            if key in chats:
+                live.add(key)
+        return live
+
+    def _busy_agent_keys(self) -> set[str]:
+        """Ключи записей реестра, за которыми **идёт работа** (занятие области).
+
+        ⚠️ **Два правила, и оба нужны** (живой случай 04.12 — 23 задания из
+        24 упали с «в области X уже идёт нитка», а работа стояла):
+        - **есть агент** (`_live_agent_keys`) ⇒ область под присмотром
+          лечащего, её вход обновляется ⇒ чат не отдаёт «вендор ответил
+          401» (живой случай 29.11);
+        - **идёт работа** (этот список) ⇒ область **занята**: второй нитке
+          в неё нельзя.
+
+        ⚠️ Открытая, но **отработавшая** вкладка область не занимает: ход
+        закончен, дерево никто не трогает. Иначе круг не мог бы поднять
+        нитку ни в одной области, пока у владельца открыт хоть один чат.
+
+        ⚠️ Один писатель — одно дерево (ADR-0011) проверяется **в момент
+        работы**: нитка круга и своя вкладка в одной области — см.
+        `_area_has_live_agent` (там же — занятость по «идёт работа»).
+        """
+        busy: set[str] = set()
+        chats = getattr(self, "chats", None) or {}
+        for item in agent_chats.load():
+            key = str(item.get("key") or "")
+            if not key:
+                continue
+            mode = agent_chats.mode_of(item)
+            if mode == agent_chats.MODE_HEADLESS:
+                # безоконный агент работает сам по себе — пока жив процесс
+                if self._pid_alive(item.get("pid") or 0):
+                    busy.add(key)
+                continue
+            if mode == agent_chats.MODE_DESKTOP:
+                # свой десктоп — по процессам (правило ядра), запись его не
+                # считает живым
+                continue
+            chat = chats.get(key)
+            if isinstance(chat, dict) and chat.get("busy"):
+                busy.add(key)
+        return busy
+
+    def _pid_alive(self, pid: int) -> bool:
+        """Жив ли процесс (правило ядра — одна правда на всех)."""
+        try:
+            alive = getattr(self.core, "pid_alive", None)
+            if alive is not None:
+                return bool(alive(int(pid or 0)))
+        except Exception:  # noqa: BLE001 — правило не главное
+            pass
+        return False
+
     def _agent_chats_view(self) -> list[dict[str, Any]]:
         """Кто запущен внутри «МиниГена»: агенты, их чаты и их вопросы.
 
@@ -2557,9 +2761,31 @@ class Bridge:
         # реестра считается **работающей** — демоны (сторож и лечащий) видят
         # агента без своего десктопа и обновляют его вход. Без пульса область
         # выпадает из-под лечащего ⇒ токен протухает ⇒ «вендор ответил 401».
+        #
+        # ⚠️ **Пульсируются только живые** (живой случай 04.12: в реестре
+        # лежало 18 записей, из них 4 — с мёртвым pid; пульс обновлял их всех,
+        # и круг не мог поднять нитку ни в одной области — «в области X уже
+        # идёт нитка», 23 задания из 24 упали, а работа стояла).
         try:
-            agent_chats.touch()
+            agent_chats.touch(live_keys=self._live_agent_keys())
         except Exception:  # noqa: BLE001 — пульс не главное
+            pass
+        # ⚠️ **Мёртвые записи — вон из реестра** (живой случай 04.12: в
+        # реестре лежало 18 записей, из них 4 — с мёртвым pid; круг не мог
+        # поднять нитку ни в одной области — «в области X уже идёт нитка», 23
+        # задания из 24 упали, а работа стояла на полпути).
+        #
+        # ⚠️ Переписка не теряется: она лежит в хранилище чатов на диске, а
+        # открыть её можно снова.
+        try:
+            dead = agent_chats.prune(self._live_agent_keys())
+            for key in dead:
+                try:
+                    self.core.log("Панель «МиниГен»: убрана мёртвая запись агента %s"
+                                  % key)
+                except Exception:  # noqa: BLE001 — журнал не главное
+                    pass
+        except Exception:  # noqa: BLE001 — чистка не главное
             pass
         for item in agent_chats.load():
             key = str(item.get("key") or "")
@@ -2596,6 +2822,14 @@ class Bridge:
                 "pending": state.jsonable(pending) if pending else None,
                 "messages": len(chat_store.load(key)),
                 "open": bool(chat),
+                # ⚠️ **Идёт ли ход** — окно пишет «работает», а не «молчит»
+                # (живой случай 04.12: отработавшая вкладка выглядела так же,
+                # как идущая работа).
+                "busy": bool(isinstance(chat, dict) and chat.get("busy")),
+                # ⚠️ Итог последнего хода: «limit» ⇒ работа **не закончена**
+                # (окно показывает «не закончено» и кнопку «Продолжай»).
+                "last_status": str(chat.get("last_status") or "")
+                if isinstance(chat, dict) else "",
             })
         return out
 
@@ -2657,6 +2891,15 @@ class Bridge:
         entry = agent_chats.get(key) or {}
         mode = agent_chats.mode_of(entry)
         slug = str(entry.get("slug") or agent_chats.slug_of(key))
+        # ⚠️ **Идущий ход обрывается**: закрытая нитка не должна жечь очки
+        # (живой случай 04.12: ход шёл десятки секунд, а владелец уже закрыл
+        # нитку и думал, что она остановлена).
+        #
+        # Флаг остановки живёт **в чате**, а не в мосте: перезапуск нитки
+        # заводит новый чат, и старый ход не должен «ожить» вместе с ним.
+        chat = self.chats.get(key)
+        if isinstance(chat, dict):
+            chat["stopped"] = True
         self.chats.pop(key, None)
         if mode == agent_chats.MODE_HEADLESS:
             stopped = launch_mod.stop_headless(self.core, self.mods, slug)
@@ -2689,20 +2932,99 @@ class Bridge:
         """Взять задания из очереди и поднять по ним нитки (вкладки)."""
         return {"ok": True, "results": self.process_agent_tasks()}
 
-    def _area_has_live_agent(self, area: str, exclude_key: str = "") -> str:
-        """Ключ живого агента в области (пусто — там никого нет).
+    def _thread_idle(self, key: str) -> bool:
+        """Нитка в памяти программы, которая **сейчас ничего не делает**.
 
-        ⚠️ Правило живости — **одно** (`core.agent_run_live`, промт #283:
-        «работает» = «идёт работа»). Если ядро старше и правила нет — считаем
-        живым по факту записи: лишняя нитка в области опаснее лишней осторожности
-        (ADR-0011: один писатель — одно дерево).
+        ⚠️ Область держит **тот, кто пишет**:
+        - **ход идёт** — область занята (вторую нитку в неё не поднимают);
+        - **нитка ждёт ответа владельца** — область занята: ответ продолжит ход,
+          и тогда в дереве будут два писателя (ADR-0011: один писатель — одно
+          дерево);
+        - **ход закончен или ещё не начался** — область **свободна**: дерево
+          никто не трогает, и круг может поднять там нитку.
+
+        ⚠️ Живой случай 04.12: открытые, давно отработавшие вкладки держали
+        области, и круг не мог поднять нитку **ни в одной** («в области X уже
+        идёт нитка») — 23 задания из 24 упали, работа стояла на полпути.
+
+        ⚠️ «Не знаю» — **значит занимает**: чата нет в памяти программы (мост
+        перезапустили) ⇒ осторожность ADR-0011 важнее лишней нитки. Запись
+        без чата протухает и уходит из реестра сама (см. `prune`).
+        """
+        chats = getattr(self, "chats", None) or {}
+        chat = chats.get(str(key))
+        if not isinstance(chat, dict):
+            return False
+        if chat.get("busy"):
+            return False
+        try:
+            pending = chat["agent"].pending_view()
+        except Exception:  # noqa: BLE001 — вопрос не узнали ⇒ считаем, что ждёт
+            return False
+        return not pending
+
+    def _area_has_live_session(self, area: str) -> str:
+        """Живая сессия в области — значит, там **кто-то пишет**.
+
+        ⚠️ Реестр запусков знает pid записи, а он может протухнуть: воркер
+        круга перезапустился, а запись осталась со старым pid ⇒ по реестру
+        область кажется свободной, а писатель в ней живой. Правду о живых
+        сессиях знает **рантайм области**: `core.live_sessions(area)` — «идёт
+        ход или сессия started» (живой случай 04.12: безоконные воркеры круга
+        живы в pozvoni и ideas, а записи реестра — с мёртвыми pid).
+
+        ⚠️ Один писатель — одно дерево (ADR-0011): область с живой сессией
+        **занята**, второй нитке в неё нельзя.
+        """
+        live_sessions = getattr(self.core, "live_sessions", None)
+        if live_sessions is None:
+            return ""
+        try:
+            areas = self.core.areas() or []
+        except Exception:  # noqa: BLE001 — список областей не прочитался
+            return ""
+        for item in areas:
+            if str(item.get("slug") or "") != str(area or ""):
+                continue
+            try:
+                sessions = live_sessions(item) or []
+            except Exception:  # noqa: BLE001 — область не прочиталась
+                return ""
+            for session in sessions:
+                return str(session.get("session_id") or "сессия области")
+            return ""
+        return ""
+
+    def _area_has_live_agent(self, area: str, exclude_key: str = "") -> str:
+        """Ключ агента, который **держит область** (пусто — там никого).
+
+        ⚠️ Правило одно — **у ядра** (`core.agent_run_live`): «есть агент» —
+        это то, что знают и демоны, и круг. Исключение одно: нитка, которая
+        **ничего не делает** (ход закончен, ответа владельца не ждёт), область
+        отпускает — её больше некому ждать (см. `_thread_idle`).
+
+        ⚠️ Занятость — это **«идёт работа»**, а не «есть запись»: открытая, но
+        отработавшая вкладка область не держит. Иначе круг не мог бы поднять
+        нитку ни в одной области, пока у владельца открыт хоть один чат
+        (живой случай 04.12: 23 задания из 24 упали с «в области X уже идёт
+        нитка», а работа стояла на полпути).
+
+        ⚠️ Свой десктоп агента — тоже писатель в этом дереве (ADR-0011: один
+        писатель — одно дерево). Реестр его не считает живым (`agent_run_live`
+        про десктоп говорит False — десктоп видно по процессам), поэтому
+        смотрим процессы сами.
         """
         live = getattr(self.core, "agent_run_live", None)
+        busy = self._busy_agent_keys()
         for item in agent_chats.load():
             key = str(item.get("key") or "")
             if exclude_key and key == exclude_key:
                 continue
             if str(item.get("area") or "") != str(area or ""):
+                continue
+            if key in busy:
+                return key
+            if self._thread_idle(key):
                 continue
             if live is None:
                 return key
@@ -2711,14 +3033,13 @@ class Bridge:
                     return key
             except Exception:  # noqa: BLE001 — не смогли проверить ⇒ считаем живым
                 return key
-            # ⚠️ Свой десктоп агента — тоже писатель в этом дереве (ADR-0011:
-            #    один писатель — одно дерево). Реестр его не считает живым
-            #    (`agent_run_live` про десктоп говорит False — десктоп видно по
-            #    процессам), поэтому смотрим процессы сами.
             if agent_chats.mode_of(item) == agent_chats.MODE_DESKTOP \
                     and self._desktop_in_area(area):
                 return key
-        return ""
+        # ⚠️ Живая **сессия** в области — там пишет рантайм (воркер круга или
+        # десктоп владельца). Реестр про неё не знает (pid записи мог
+        # протухнуть), а писатель — живой ⇒ область занята (ADR-0011).
+        return self._area_has_live_session(area)
 
     def _desktop_in_area(self, area: str) -> bool:
         """Жив ли свой десктоп агента в области (два писателя в дереве — нельзя)."""

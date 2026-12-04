@@ -8,7 +8,8 @@ import {
   greetingMessage,
   pendingArgs,
   pendingNote,
-  restoreMessages
+  restoreMessages,
+  unfinishedTurn
 } from '../src/renderer/src/tabs/chat-view'
 
 /**
@@ -201,5 +202,52 @@ describe('приветствие по чату', () => {
   it('восстановленная переписка начинается с приветствия этого чата', () => {
     const messages = restoreMessages([], { title: 'Идеи' })
     expect(messages[0].text).toContain('Идеи')
+  })
+})
+
+/**
+ * Ход, не доведённый до конца (заказ владельца 04.12).
+ *
+ * ⚠️ Живой случай 04.12: ответ заканчивался «достигнут лимит шагов», а нитка
+ * выглядела сделанной — работа висела на полпути, и владелец не знал, что её
+ * надо продолжать. Теперь ход, упершийся в лимит шагов, виден как
+ * «не закончено» (и есть кнопка «Продолжай»).
+ */
+describe('ход не закончен', () => {
+  it('ход, упершийся в лимит шагов, — не закончен', () => {
+    const messages: ChatMessage[] = [
+      { role: 'user', text: 'почини поиск' },
+      { role: 'assistant', text: 'достигнут лимит шагов (24) — сузьте запрос', status: 'limit' }
+    ]
+    expect(unfinishedTurn(messages)).toBe(true)
+  })
+
+  it('переписка без статуса — по словам: «лимит шагов» тоже не закончен', () => {
+    const messages: ChatMessage[] = [
+      { role: 'user', text: 'почини поиск' },
+      { role: 'assistant', text: 'достигнут лимит шагов (24) — сузьте запрос' }
+    ]
+    expect(unfinishedTurn(messages)).toBe(true)
+  })
+
+  it('обычный ответ — закончен', () => {
+    const messages: ChatMessage[] = [
+      { role: 'user', text: 'почини поиск' },
+      { role: 'assistant', text: 'Готово.', status: 'done' }
+    ]
+    expect(unfinishedTurn(messages)).toBe(false)
+  })
+
+  it('после реплики владельца «не закончено» больше не про этот ход', () => {
+    const messages: ChatMessage[] = [
+      { role: 'user', text: 'почини поиск' },
+      { role: 'assistant', text: 'достигнут лимит шагов (24)', status: 'limit' },
+      { role: 'user', text: 'продолжай' }
+    ]
+    expect(unfinishedTurn(messages)).toBe(false)
+  })
+
+  it('пустая переписка — не «не закончено»', () => {
+    expect(unfinishedTurn([])).toBe(false)
   })
 })

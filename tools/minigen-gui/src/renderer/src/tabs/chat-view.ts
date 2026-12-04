@@ -35,7 +35,33 @@ export interface ChatWho {
   title?: string
 }
 
-/** Приветствие окна: первая реплика переписки. */
+/**
+ * Ход **не закончен** — по итогу последнего ответа агента.
+ *
+ * ⚠️ Живой случай 04.12: ответ заканчивался «достигнут лимит шагов», а нитка
+ * выглядела сделанной: работа висела на полпути, и владелец не знал, что её
+ * надо продолжать. Теперь это видно и есть кнопка «Продолжай».
+ *
+ * ⚠️ Если после последнего ответа владелец уже что-то писал — ход был новый,
+ * и «не закончено» больше не про него.
+ *
+ * ⚠️ Статус (`limit`) — знак от моста; слова «лимит шагов» — запасной путь для
+ * переписок, записанных до того, как статус стал в реплике.
+ */
+export function unfinishedTurn(messages: ChatMessage[]): boolean {
+  const list = messages ?? []
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const message = list[i]
+    if (message.role === 'user') return false
+    if (message.role !== 'assistant') continue
+    return message.status === 'limit' || (message.text || '').includes('лимит шагов')
+  }
+  return false
+}
+
+/**
+ * Приветствие окна: первая реплика переписки.
+ */
 export function greetingText(who?: ChatWho): string {
   const title = (who?.title || '').trim()
   if (title) {
