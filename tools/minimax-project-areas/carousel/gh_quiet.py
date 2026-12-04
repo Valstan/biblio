@@ -10,9 +10,15 @@
 
 Здесь — **одно место** для обоих:
 
-- `pulls(repo, state, limit)` — список PR с кэшем на `TTL` секунд;
+- `pulls(repo, state, limit)` — список PR с кэшем;
 - `find_pr(...)` — поиск PR по пометке промта (общий для полос);
 - `status(folder)` — «грязное» рабочее дерево, тоже без окна.
+
+⚠️ **Кэш лежит на диске, а не в памяти.** Полоса работает **по проходу**:
+смотритель поднимает её, она делает один проход и выходит ⇒ кэш в памяти
+процесса умирал вместе с ним, и список PR брался заново **каждый проход**
+(замерено на живой машине: два вызова `gh` за две минуты — по одному на
+репозиторий).
 
 Модуль **мягкий**: если его нет рядом — вызывающий код работает как раньше
 (как и с остальными модулями карусели).
@@ -22,8 +28,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
+from pathlib import Path
 
 #: Сколько секунд список PR считается свежим.
 #:
@@ -43,13 +51,47 @@ try:
 except (TypeError, ValueError):
     TTL = 1800
 
-#: Кэш: ключ ⇒ (когда взяли, список).
+#: Пометка промта в теле PR — та же, что ищут полосы.
+NEEDLE_RE = re.compile(r"промт\s+кармана\s*#\s*(\d+)", re.IGNORECASE)
+
+#: Где лежит кэш на диске (машинный каталог программы).
+CACHE_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui" / "cache"
+
+#: Кэш в памяти — быстрый путь внутри одного процесса.
 _cache: dict[str, tuple[float, list]] = {}
 
 
 def _no_window() -> int:
     """Флаг «без окна консоли» (Windows). В других ОС — 0."""
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _cache_file(key: str) -> Path:
+    """Файл кэша для ключа (имя безопасно для файловой системы)."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", key)
+    return CACHE_DIR / ("gh-pr-%s.json" % safe)
+
+
+def _slim(prs: list, want_latest: bool) -> list:
+    """Только то, что нужно полосам: номер, «слит ли», номера промтов.
+
+    ⚠️ Тело PR целиком в кэш не кладём: нужен лишь факт «в теле есть пометка
+    промта #N» ⇒ храним **номера промтов**. Файл кэша остаётся маленьким.
+    """
+    out: list[dict] = []
+    for pr in prs:
+        if not isinstance(pr, dict):
+            continue
+        body = ((pr.get("body") or "") + " " + (pr.get("title") or ""))
+        prompts = sorted({int(m) for m in NEEDLE_RE.findall(body)})
+        if not prompts and not want_latest:
+            continue
+        out.append({
+            "number": int(pr.get("number") or 0),
+            "merged_at": pr.get("merged_at") or "",
+            "prompts": prompts,
+        })
+    return out
 
 
 def _fetch(repo: str, state: str, limit: int,
@@ -73,12 +115,41 @@ def _fetch(repo: str, state: str, limit: int,
     return data if isinstance(data, list) else []
 
 
+def _disk_read(key: str) -> list | None:
+    """Список PR из файла кэша (если он свежий)."""
+    path = _cache_file(key)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    at = float(data.get("at") or 0)
+    if time.time() - at >= TTL:
+        return None
+    prs = data.get("prs")
+    return prs if isinstance(prs, list) else None
+
+
+def _disk_write(key: str, prs: list) -> None:
+    """Записать список PR в кэш (атомарно: временный файл ⇒ замена)."""
+    path = _cache_file(key)
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp-%d" % os.getpid())
+        tmp.write_text(json.dumps({"at": time.time(), "prs": prs},
+                                  ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except OSError:
+        pass
+
+
 def pulls(repo: str, state: str = "closed", limit: int = 100,
           sort: str = "updated", direction: str = "desc") -> list:
     """Список PR репозитория — из кэша, если его брали недавно.
 
-    ⚠️ Кэш живёт в процессе полосы: полоса перезапускается ⇒ кэш пуст ⇒
-    первый вопрос идёт в GitHub, дальше — из кэша (десять минут).
+    Кэш **на диске**: полоса живёт одним проходом, кэш в памяти умирал бы
+    вместе с ней (живой случай 05.12).
     """
     if not repo:
         return []
@@ -87,8 +158,14 @@ def pulls(repo: str, state: str = "closed", limit: int = 100,
     now = time.time()
     if hit is not None and now - hit[0] < TTL:
         return hit[1]
-    prs = _fetch(repo, state, limit, sort, direction)
+    disk = _disk_read(key)
+    if disk is not None:
+        _cache[key] = (now, disk)
+        return disk
+    raw = _fetch(repo, state, limit, sort, direction)
+    prs = _slim(raw, want_latest=(sort == "created"))
     _cache[key] = (now, prs)
+    _disk_write(key, prs)
     return prs
 
 
@@ -97,15 +174,13 @@ def find_pr(repo: str, prompt_id: int, state: str = "closed",
     """Номер PR, где в теле или заголовке есть «промт кармана #<id>»."""
     if not repo:
         return 0
-    needle = ("промт кармана #%d" % prompt_id)
     for pr in pulls(repo, state):
         if require_merged and not pr.get("merged_at"):
             continue
         number = int(pr.get("number") or 0)
         if number <= min_number:
             continue
-        body = ((pr.get("body") or "") + " " + (pr.get("title") or "")).lower()
-        if needle in body:
+        if int(prompt_id) in (pr.get("prompts") or []):
             return number
     return 0
 
