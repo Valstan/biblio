@@ -43,6 +43,7 @@ if str(BRIDGE_DIR) not in sys.path:
 import minigen_agent as agent_mod      # noqa: E402
 import minigen_agent_chats as agent_chats   # noqa: E402
 import minigen_bridge as bridge_mod    # noqa: E402
+import minigen_chat_store as chat_store    # noqa: E402
 
 
 class _FakeCore:
@@ -129,6 +130,52 @@ class RegistryPulseAndPruneTest(unittest.TestCase):
 
         self.assertEqual(dead, [], "протухшая — только Really старая запись")
         self.assertEqual(len(agent_chats.load()), 2)
+
+
+class PrunedRecordFindsItsAreaTest(unittest.TestCase):
+    """Запись реестра вычищена — чат берёт область и репозиторий у агента."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self._old = agent_chats.CHATS_FILE
+        self._old_history = chat_store.HISTORY_FILE
+        agent_chats.CHATS_FILE = root / "agent-chats.json"
+        chat_store.HISTORY_FILE = root / "chat-history.json"
+        self.bridge = bridge_mod.Bridge.__new__(bridge_mod.Bridge)
+        self.bridge.core = _FakeCore()
+        self.bridge.chats = {}
+        self.bridge.mods = {}
+
+    def tearDown(self) -> None:
+        agent_chats.CHATS_FILE = self._old
+        chat_store.HISTORY_FILE = self._old_history
+        self.tmp.cleanup()
+
+    def test_the_area_comes_from_the_agent_registry(self) -> None:
+        """⚠️ Живой случай 04.12: запись вычищена ⇒ без запасного пути чат пошёл бы
+        в область **программы** и получил чужой вход ⇒ «вендор ответил 401»."""
+        original = bridge_mod.agents_mod.list_agents
+        original_area = bridge_mod.state.area_by_slug
+        bridge_mod.agents_mod.list_agents = lambda: [
+            {"slug": "ideas", "title": "Идеи", "area": "ideas",
+             "repo": "Valstan/ideas"}
+        ]
+        # ⚠️ Область должна быть **известна машине** — иначе программа честно
+        # берёт область программы (свой вход), а это ровно тот случай, из
+        # которого рождался «вендор ответил 401».
+        bridge_mod.state.area_by_slug = lambda mods, slug: slug
+        try:
+            chat = self.bridge._new_chat("agent:ideas")
+        finally:
+            bridge_mod.agents_mod.list_agents = original
+            bridge_mod.state.area_by_slug = original_area
+
+        self.assertEqual(chat["area"], "ideas",
+                         "область агента, а не область программы")
+        entry = agent_chats.get("agent:ideas")
+        self.assertIsNotNone(entry, "запись реестра должна вернуться")
+        self.assertEqual(entry.get("area"), "ideas")
 
 
 class LiveAndDeadForeignTest(unittest.TestCase):
