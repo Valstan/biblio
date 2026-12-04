@@ -2778,6 +2778,20 @@ class Bridge:
             except Exception:  # noqa: BLE001 — журнал не главное
                 pass
             return {"id": task_id, "ok": False, "error": why}
+        # ⚠️ Промт КАРМАНА #1189: задание могли снять (таймаут в программе или
+        #    разблокировка в круге), пока мы к нему шли ⇒ нитку **не поднимаем**:
+        #    иначе она работала бы в дереве, где промт уже вернули в очередь ⇒
+        #    два писателя на одно дерево (ADR-0011).
+        status = agent_tasks.status_of(task_id)
+        if status != agent_tasks.STATUS_CLAIMED:
+            why = ("задание уже не «claimed» (статус: %s) — нитку не поднимаем"
+                   % (status or "задания нет в очереди"))
+            try:
+                self.core.log("Панель «МиниГен»: нитка в %s не поднята — %s"
+                              % (area, why))
+            except Exception:  # noqa: BLE001 — журнал не главное
+                pass
+            return {"id": task_id, "ok": False, "error": why}
         # ⚠️ Статус «в работе» ставит **открытие вкладки** (см.
         # `_raise_tab_thread`): пока вкладка не открыта — задание «принято», и
         # круг ждёт. Иначе круг счёл бы нитку поднятой там, где программа её
@@ -2876,6 +2890,15 @@ class Bridge:
         """Цикл очереди заданий: раз в `every` секунд."""
         while not stop.wait(max(1.0, float(every))):
             try:
+                # ⚠️ Промт КАРМАНА #1189: задание, взятое без нитки, не должно
+                #    держать место вечно. Проверка идёт **до** проверки очереди:
+                #    «взятых без нитки» в очереди как раз нет (они `claimed`).
+                for task_id in agent_tasks.reap_claimed():
+                    try:
+                        self.core.log("Панель «МиниГен»: задание %s взято, но нитка не "
+                                      "поднялась — снято (таймаут)" % task_id[:12])
+                    except Exception:  # noqa: BLE001 — журнал не главное
+                        pass
                 if not agent_tasks.pending():
                     continue
                 self.process_agent_tasks(background=True)
