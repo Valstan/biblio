@@ -1,4 +1,4 @@
-﻿import { describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import type { ChatMessage, ToolCall } from '../src/shared/types'
 import {
   appendAssistant,
