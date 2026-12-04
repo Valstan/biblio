@@ -134,6 +134,11 @@ def prepare(cfg: dict):
     core.LAUNCH_MODE_DEFAULT = "tab"
     core.LANES = [{
         "n": 1,
+        # Живой случай 04.12: без «section» каркас брал место под ОБЛАСТЬЮ
+        # («karman»), а воркер - под РАЗДЕЛОМ («KARMAN») => одно место в
+        # реестре занималось дважды (см. fleet_slots.key). Полоса называет себя
+        # разделом: одна запись, одно место.
+        "section": section,
         "slug": cfg.get("area") or section,
         "title": cfg.get("title") or section,
         "folder": cfg.get("clone") or "",

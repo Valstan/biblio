@@ -83,6 +83,8 @@ jobs:
         run: python3 tools/minimax-project-areas/test_carousel_free_lane.py
       - name: Приёмка круга флота (D-267 — порядок проектов и потолок мест)
         run: python3 tools/minimax-project-areas/test_fleet_circle.py
+      - name: Приёмка «место в реестре — один ключ на полосу» (живой случай 04.12)
+        run: python3 tools/minimax-project-areas/test_fleet_slot_key.py
       - name: Приёмка переключателей в списке областей (промт #177)
         run: python3 tools/minimax-project-areas/test_driver_switch_177.py
       - name: Приёмка «всегда автомат» — колонка «Режим» убрана, колонки переименованы (промт #182)

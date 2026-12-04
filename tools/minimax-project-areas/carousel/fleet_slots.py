@@ -186,6 +186,22 @@ def live_count(live: dict = None) -> int:
 
 # ────────────────────────────────────────────────────────── заявки на слот
 
+def key(section: str) -> str:
+    """Канонический ключ места в реестре.
+
+    Живой случай 04.12: одна полоса брала место ДВУМЯ ключами - имя раздела
+    КАРМАНА (им берёт воркер) и область (им берёт каркас). Две записи =>
+    место считалось дважды: при 4 живых агентах «свободных мест» показывало
+    0, а при 5 живых второй бросок (каркас) отказывал => шестой агент не
+    поднимался никогда (потолок 6 из D-266/D-267 работал как 5).
+
+    Ключ канонический: раздел и область, отличающиеся только регистром, - одно
+    и то же место. Заодно чинит старую машину: ключи приводятся к канону при
+    чтении, поэтому две старые записи схлопываются в одну.
+    """
+    return str(section or "").strip().casefold()
+
+
 def claims() -> dict:
     data = _read_json(SLOTS_FILE, {})
     out = {}
@@ -196,7 +212,7 @@ def claims() -> dict:
         ts = float(rec.get("ts") or 0)
         if not ts or (now - ts) > CLAIM_TTL_SEC:
             continue          # заявка сгорела — место вернулось
-        out[section] = rec
+        out[key(section)] = rec
     return out
 
 
@@ -214,8 +230,9 @@ def _effective_count(live: dict, cl: dict, exclude: str = "",
     и есть «место занято», поэтому они считают все.
     """
     total = sum(len(v) for v in live.values())
+    ex = key(exclude) if exclude else ""
     for section, rec in cl.items():
-        if exclude and section == exclude:
+        if ex and key(section) == ex:
             continue
         if skip_reserved and rec.get("reserved"):
             continue
@@ -241,11 +258,12 @@ def claim(section: str, area: str = "", circle: bool = False) -> bool:
         data = _read_json(SLOTS_FILE, {})
         cl = claims()
         limit = cap()
-        if _effective_count(live, cl, exclude=section,
+        sect = key(section)
+        if _effective_count(live, cl, exclude=sect,
                             skip_reserved=circle) >= limit:
             return False
-        cl[section] = {"ts": time.time(), "area": area, "pid": os.getpid(),
-                       "reserved": False}
+        cl[sect] = {"ts": time.time(), "area": area, "pid": os.getpid(),
+                    "reserved": False, "section": str(section or "")}
         data["claims"] = cl
         data["cap"] = limit
         data["updated"] = time.time()
@@ -269,8 +287,8 @@ def reserve(section: str, area: str = "") -> bool:
     try:
         data = _read_json(SLOTS_FILE, {})
         cl = claims()
-        cl[section] = {"ts": time.time(), "area": area, "pid": os.getpid(),
-                       "reserved": True}
+        cl[key(section)] = {"ts": time.time(), "area": area, "pid": os.getpid(),
+                            "reserved": True, "section": str(section or "")}
         data["claims"] = cl
         data["cap"] = cap()
         data["updated"] = time.time()
@@ -287,8 +305,9 @@ def release(section: str) -> None:
     try:
         data = _read_json(SLOTS_FILE, {})
         cl = claims()
-        if section in cl:
-            cl.pop(section, None)
+        sect = key(section)
+        if sect in cl:
+            cl.pop(sect, None)
             data["claims"] = cl
             data["updated"] = time.time()
             _write_json(SLOTS_FILE, data)
@@ -328,7 +347,8 @@ def main() -> int:
     if st["claims"]:
         print("Заявки на место (сессия ещё не появилась):")
         for section, rec in sorted(st["claims"].items()):
-            print("   %-14s область %-12s ts=%s" % (section, rec.get("area") or "—",
+            print("   %-14s область %-12s ts=%s" % (rec.get("section") or section,
+                                                   rec.get("area") or "—",
                                                    int(rec.get("ts") or 0)))
     print("Каталог: %s" % st["home"])
     return 0
