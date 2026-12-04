@@ -183,7 +183,11 @@ python C:\Users\valstan\bin\matrica-night-carousel.py     ← полоса «М�
 
 ## Проверка
 
-- локально: `python tools/minimax-project-areas/test_night_watchdog.py` — 16/16;
+- локально: `python tools/minimax-project-areas/carousel/night_watchdog.py` — 16/16;
+- локально: **живой отчёт с машины** (тот же `--status`, только чтение): «Смотритель
+  ночных полос: НЕ запущен» (до раскатки — так и должно быть) и все три полосы
+  видны **живыми** по настоящему раскладу (`C:\Users\valstan\bin\carousel\*.py`)
+  ⇒ смотритель смотрит машину так, как надо;
 - локально: `python tools/minigen-gui/bridge/tests/test_daemons.py` — 22/22;
 - локально: соседние приёмки — `test_rollout_check`, `test_rollout_keeps_supervisor`,
   `test_rollout_covers_runtime_files`, `test_rollout_keeps_api`,
