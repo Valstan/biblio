@@ -1473,6 +1473,22 @@ def cleanup_area(lane: dict, keep_sid: str = "") -> None:
             % (lane["n"], len(old)))
 
 
+def _lane_lock():
+    """Модуль замка полосы (`lane_lock.py`) — рядом с каркасом.
+
+    None — файла нет (на машине он ещё не раскатан): тогда подъём идёт без
+    замка, и это пишется в журнал словами, а не молча.
+    """
+    path = Path(__file__).resolve().parent / "lane_lock.py"
+    try:
+        spec = importlib.util.spec_from_file_location("lane_lock", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001 — замка нет
+        return None
+
+
 def worker_alive() -> bool:
     """Жив ли рабочий процесс карусели (для режима «смотритель»).
 
@@ -1806,11 +1822,33 @@ def main() -> int:
 
     if args.watch:
         log("=== смотритель карусели запущен ===")
+        # ⚠️ Промт КАРМАНА #1190: подъём рабочего процесса — **под замком**
+        #    полосы (`lane_lock.py`). Замок общий с машинным смотрителем
+        #    (`night_watchdog.py`): два надзирателя (этот и тот) не должны
+        #    поднять две полосы ⇒ два писателя в одном дереве (ADR-0011).
+        lock = _lane_lock()
+        key = Path(SCRIPT_PATH).stem
         while True:
             if not worker_alive():
                 log("СМОТРИТЕЛЬ: рабочий процесс не найден — поднимаю заново")
-                subprocess.Popen([sys.executable, str(SCRIPT_PATH)],
-                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if lock is None:
+                    # Замка нет (файл не раскатан) — поднимаем как раньше, но
+                    # честно говорим, что без замка.
+                    log("СМОТРИТЕЛЬ: замок полосы недоступен — поднимаю без замка")
+                    subprocess.Popen([sys.executable, str(SCRIPT_PATH)],
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                else:
+                    res = lock.start_worker(key, Path(SCRIPT_PATH),
+                                            alive_check=worker_alive,
+                                            python=sys.executable)
+                    if res.get("ok") and not res.get("already"):
+                        log("СМОТРИТЕЛЬ: рабочий процесс поднят (pid %s)"
+                            % res.get("pid"))
+                    elif res.get("ok"):
+                        log("СМОТРИТЕЛЬ: полосу уже подняли — вторую не поднимаю")
+                    else:
+                        log("СМОТРИТЕЛЬ: поднять не смог (%s)"
+                            % (res.get("error") or "причина неизвестна"))
                 time.sleep(90)
             time.sleep(60)
         return 0

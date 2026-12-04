@@ -55,7 +55,11 @@ class DaemonMatchingTest(unittest.TestCase):
         original = daemons.daemon_pids_all
         daemons.daemon_pids_all = lambda: {"minimax-autheal.py": [1],
                                            "minimax-netwatch.py": [1],
-                                           "minimax-sessionwatch.py": [1]}
+                                           "minimax-sessionwatch.py": [1],
+                                           # ⚠️ Смотритель ночных полос (промт
+                                           # #1190) — тоже демон: его поднимает
+                                           # и сторожит надзиратель демонов.
+                                           "carousel/night_watchdog.py": [1]}
         original_view = daemons.supervisor_view
         daemons.supervisor_view = lambda: None      # надзирателя нет — смотрим сами
         _reset_status_cache()
@@ -65,8 +69,8 @@ class DaemonMatchingTest(unittest.TestCase):
             daemons.daemon_pids_all = original
             daemons.supervisor_view = original_view
             _reset_status_cache()
-        self.assertEqual(result["total"], 3)
-        self.assertEqual(result["alive_count"], 3)
+        self.assertEqual(result["total"], len(daemons.DAEMONS))
+        self.assertEqual(result["alive_count"], len(daemons.DAEMONS))
         for item in result["daemons"]:
             self.assertIn("name", item)
             self.assertIn("role", item)
