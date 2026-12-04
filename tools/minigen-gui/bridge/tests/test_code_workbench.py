@@ -10,7 +10,10 @@
 - **правка идёт в ветку, а не в master** (коммит и PR отклоняют master);
 - **полный цикл в мини-репозитории**: ветка → правка → проверки → коммит;
 - **проверки не роняют программу**, когда нужной папки нет (промт КАРМАНА
-  #1187: `code.tests` → `NotADirectoryError: [WinError 267]`).
+  #1187: `code.tests` → `NotADirectoryError: [WinError 267]`);
+- **отказ инструмента — не падение программы** (промт КАРМАНА #1124: отказ по
+  пути не должен уходить в КАРМАН как «ошибка программы «МиниГен»: починить
+  код»).
 
 Тесты идут на временном git-репозитории: боевой репозиторий не трогают.
 """
@@ -28,6 +31,8 @@ BRIDGE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BRIDGE_DIR))
 
 import minigen_code as code  # noqa: E402
+import minigen_repos as repos  # noqa: E402
+import minigen_bridge as bridge_mod  # noqa: E402
 
 
 def make_repo(path: Path) -> None:
@@ -300,6 +305,69 @@ class ChecksLayoutTest(unittest.TestCase):
                         "нет приёмки записи конфига: %s" % (repo / code.CHECKS_RACE))
         self.assertTrue((repo / code.CHECKS_BRIDGE).is_dir(),
                         "нет папки тестов моста: %s" % (repo / code.CHECKS_BRIDGE))
+
+
+class RefusalIsNotCrashTest(unittest.TestCase):
+    """Отказ инструмента — **не** падение программы (промт КАРМАНА #1124).
+
+    ⚠️ Живой случай 04.12: `code.list` с путём вне рабочего дерева отвечал
+    исключением `PermissionError`; мост ловил **любое** исключение, считал
+    его падением программы (`__crash__`) и отправлял в КАРМАН задачу «ошибка
+    программы «МиниГен»: починить код» — про обычный отказ, который правкой
+    кода не чинится. Живой отпечаток в состоянии ошибок программы:
+    `code.list: PermissionError: путь вне рабочего дерева: …` (01.12).
+
+    Правило промта #185 («исключение моста — это сбой программы») остаётся в
+    силе для **настоящих** сбоев: их вид `crash` и задача «починить код».
+    """
+
+    def setUp(self) -> None:
+        self.bridge = bridge_mod.Bridge.__new__(bridge_mod.Bridge)
+        self.bridge.handlers = self.bridge._build_handlers()
+
+    def test_refusal_is_a_permission_error_by_nature(self) -> None:
+        """Отказ остаётся `PermissionError` — обратная совместимость."""
+        self.assertTrue(issubclass(code.Refusal, PermissionError))
+
+    def test_path_outside_repo_is_a_refusal(self) -> None:
+        with self.assertRaises(code.Refusal):
+            code.resolve_in_repo("../outside.txt")
+
+    def test_code_list_refusal_is_not_a_crash(self) -> None:
+        result = self.bridge.dispatch("code.list", {"path": "../outside"})
+        self.assertIn("error", result)
+        self.assertNotIn("__crash__", result,
+                         "отказ по пути — не падение программы")
+        self.assertTrue(result.get("__failed__"))
+
+    def test_code_read_search_patch_refuse_without_a_crash(self) -> None:
+        for cmd, args in (("code.read", {"path": "../outside.txt"}),
+                          ("code.search", {"query": "value", "path": "../outside"}),
+                          ("code.patch", {"path": "../outside.txt",
+                                          "find": "a", "replace": "b"})):
+            result = self.bridge.dispatch(cmd, args)
+            self.assertIn("error", result, cmd)
+            self.assertNotIn("__crash__", result, cmd)
+
+    def test_repos_refusal_is_not_a_crash(self) -> None:
+        result = self.bridge.dispatch("repos.read", {"repo": "..", "path": "x.txt"})
+        self.assertIn("error", result)
+        self.assertNotIn("__crash__", result)
+
+    def test_missing_repository_is_a_refusal(self) -> None:
+        """«Нет такого репозитория» — тоже отказ, а не падение."""
+        with self.assertRaises(code.Refusal):
+            repos.list_files("no-such-repository-for-test")
+
+    def test_a_real_bug_is_still_a_crash(self) -> None:
+        """Настоящий сбой программы отчётность не отменяет (промт #185)."""
+        def boom(_args: dict) -> dict:
+            raise RuntimeError("сломалось по-настоящему")
+
+        self.bridge.handlers["code.list"] = boom
+        result = self.bridge.dispatch("code.list", {})
+        self.assertTrue(result.get("__crash__"), result)
+        self.assertIn("RuntimeError", result["error"])
 
 
 class BranchNameTest(unittest.TestCase):
