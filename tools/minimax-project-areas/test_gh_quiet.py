@@ -7,6 +7,8 @@
 Проверяем:
 
 - список PR берётся **из кэша**: два обращения подряд ⇒ **один** вызов `gh`;
+- кэш **переживает перезапуск полосы** (полоса живёт одним проходом ⇒ кэш
+  лежит на диске, а не в памяти);
 - кэш живёт **полчаса** (и настраивается переменной окружения);
 - вызов `gh` идёт **без окна** (`CREATE_NO_WINDOW`);
 - поиск PR по пометке промта уважает «слитый» и порог номера.
@@ -17,9 +19,10 @@
 from __future__ import annotations
 
 import importlib.util
-import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -44,6 +47,11 @@ class QuietGitHubTest(unittest.TestCase):
         self.calls: list[dict] = []
         self._orig_run = subprocess.run
         self._orig_ttl = ghq.TTL
+        self._orig_dir = ghq.CACHE_DIR
+        # ⚠️ Кэш полосы — машинный каталог программы; в приёмке пишем
+        # во временную папку, чтобы не трогать живое состояние.
+        self._tmp = Path(tempfile.mkdtemp(prefix="gh-quiet-test-"))
+        ghq.CACHE_DIR = self._tmp
 
         def fake_run(cmd, **kwargs):
             self.calls.append({"cmd": cmd, **kwargs})
@@ -59,7 +67,9 @@ class QuietGitHubTest(unittest.TestCase):
     def tearDown(self) -> None:
         subprocess.run = self._orig_run
         ghq.TTL = self._orig_ttl
+        ghq.CACHE_DIR = self._orig_dir
         ghq._cache.clear()
+        shutil.rmtree(self._tmp, ignore_errors=True)
 
     # ── кэш: главное (заказ владельца — не лить запросы)
 
@@ -68,6 +78,24 @@ class QuietGitHubTest(unittest.TestCase):
         ghq.pulls("Valstan/biblio", "closed")
         ghq.pulls("Valstan/biblio", "closed")
         self.assertEqual(len(self.calls), 1, "список PR брали из GitHub заново")
+
+    def test_cache_survives_process_restart(self) -> None:
+        """Полоса живёт одним проходом ⇒ кэш должен пережить перезапуск.
+
+        ⚠️ Живой случай 05.12: кэш в памяти умирал вместе с процессом
+        полосы ⇒ список PR брался заново каждый проход.
+        """
+        ghq.pulls("Valstan/biblio", "closed")
+        ghq._cache.clear()          # simulates a new lane process
+        ghq.pulls("Valstan/biblio", "closed")
+        self.assertEqual(len(self.calls), 1,
+                         "новая полоса снова спросила GitHub — кэш не на диске")
+
+    def test_cache_is_on_disk(self) -> None:
+        """Кэш лежит файлом в машинном каталоге программы."""
+        ghq.pulls("Valstan/biblio", "closed")
+        files = list(ghq.CACHE_DIR.glob("gh-pr-*.json"))
+        self.assertTrue(files, "файла кэша нет — кэш держится только в памяти")
 
     def test_cache_is_half_an_hour(self) -> None:
         """По умолчанию список считается свежим полчаса."""
@@ -92,6 +120,7 @@ class QuietGitHubTest(unittest.TestCase):
         """Кэш истёк ⇒ список берётся снова."""
         ghq.pulls("Valstan/biblio", "closed")
         ghq.TTL = 0
+        ghq._cache.clear()
         ghq.pulls("Valstan/biblio", "closed")
         self.assertEqual(len(self.calls), 2)
 
@@ -127,6 +156,13 @@ class QuietGitHubTest(unittest.TestCase):
         """Старый PR ниже порога не считается."""
         self.assertEqual(
             ghq.find_pr("Valstan/biblio", 7, "closed", min_number=42), 0)
+
+    def test_find_pr_after_restart(self) -> None:
+        """После «перезапуска полосы» ответ тот же — из кэша на диске."""
+        self.assertEqual(ghq.find_pr("Valstan/biblio", 7, "closed"), 42)
+        ghq._cache.clear()
+        self.assertEqual(ghq.find_pr("Valstan/biblio", 7, "closed"), 42)
+        self.assertEqual(len(self.calls), 1)
 
 
 if __name__ == "__main__":
