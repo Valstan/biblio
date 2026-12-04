@@ -567,7 +567,8 @@ def git_dirty(folder: str) -> list:
         pass
     try:
         proc = subprocess.run(["git", "-C", folder, "status", "--porcelain"],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=60,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001
         return []
     if proc.returncode != 0:
