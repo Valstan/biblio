@@ -86,6 +86,17 @@ class ModelUnavailable(RuntimeError):
     """Модель недоступна — чат должен честно сказать об этом."""
 
 
+def _is_unauthorized(exc: Exception) -> bool:
+    """Отказ вендора из-за **входа** (а не из-за сети или очков).
+
+    ⚠️ Живой случай 04.12: у шести чатов последняя реплика — «вендор ответил
+    401: {"error":"invalid access token"}». Вход области протух (8 ч) ⇒ чат
+    можно починить: взять новый вход и повторить запрос.
+    """
+    text = str(exc)
+    return "вендор ответил 401" in text or "invalid access token" in text
+
+
 # ───────────────────────────────────────────────────── конфиг провайдера
 
 def provider_config(area_slug: str) -> dict[str, Any]:
@@ -257,7 +268,9 @@ class Agent:
                  tools: list[dict[str, Any]],
                  token_provider: Callable[[str], str] | None = None,
                  settings_provider: Callable[[], dict[str, Any]] | None = None,
-                 system_provider: Callable[[], str] | None = None):
+                 system_provider: Callable[[], str] | None = None,
+                 stop_check: Callable[[], bool] | None = None,
+                 refresh_provider: Callable[[], bool] | None = None):
         self.dispatch = dispatch
         self.tools = tools
         self.token_provider = token_provider
@@ -267,6 +280,54 @@ class Agent:
         # (заказ владельца 28.11: «чат с агентом»).
         self.system_provider = system_provider
         self.pending: dict[str, Any] | None = None
+        # ⚠️ Проверка «остановить ход» (живой случай 04.12: закрытая нитка
+        # продолжала жечь очки — ход шёл в фоне десятки секунд, а владелец
+        # уже закрыл нитку и думал, что она остановлена).
+        #
+        # ⚠️ Проверка идёт **между** шагами хода: уже отправленный вендору
+        # запрос не отменить, но следующего шага не будет — очки перестанут
+        # уходить сразу.
+        self.stop_check = stop_check
+        # ⚠️ Обновление входа области (живой случай 04.12: у шести чатов
+        # последняя реплика — «вендор ответил 401: invalid access token»:
+        # вход области протух, чат не повторил запрос и остался сломанным).
+        self.refresh_provider = refresh_provider
+
+    def _refresh_token(self, cfg: dict[str, Any]) -> bool:
+        """Обновить вход области и перечитать токен (один раз).
+
+        ⚠️ Механика входа одна: новый вход берёт **лечащий/переключатель**
+        (`refresh_provider`), агент его не изобретает.
+
+        ⚠️ Повтор — **один**: если и со свежим входом вендор отказал, значит
+        дело не во входе — дальше крутить нечего (и очки не жечь).
+        """
+        if self.refresh_provider is None:
+            return False
+        try:
+            if not self.refresh_provider():
+                return False
+        except Exception:  # noqa: BLE001 — обновление не должно ронять ход
+            return False
+        if self.token_provider is None:
+            return False
+        try:
+            token = self.token_provider(str(cfg.get("area") or ""))
+        except Exception:  # noqa: BLE001 — токен не прочитался — повтора нет
+            return False
+        if not token:
+            return False
+        cfg["token"] = token
+        return True
+
+    def stopped(self) -> bool:
+        """Просят ли остановить этот ход (владелец закрыл нитку)."""
+        if self.stop_check is None:
+            return False
+        try:
+            return bool(self.stop_check())
+        except Exception:  # noqa: BLE001 — проверка не должна ронять ход
+            return False
 
     def _system(self) -> str:
         """Системный промпт этого агента (по умолчанию — knowledge-pack)."""
@@ -300,6 +361,9 @@ class Agent:
         объявляет, не выдумываются.
         """
         cfg = provider_config(area_slug)
+        # ⚠️ Область в конфиге запроса: по ней берём **свежий** вход, когда
+        # вендор ответил 401 (см. `_refresh_token`).
+        cfg["area"] = area_slug
         if self.token_provider:
             token = self.token_provider(area_slug)
             if token:
@@ -446,7 +510,16 @@ class Agent:
             data = chat_completion([{"role": "user", "content": user}], system, [],
                                    cfg, timeout=timeout)
         except ModelUnavailable as exc:
-            return {"ok": False, "why": "модель недоступна: %s" % exc}
+            # ⚠️ 401 — протухший вход: обновляем и повторяем один раз (см.
+            # `_loop` — та же механика).
+            if _is_unauthorized(exc) and self._refresh_token(cfg):
+                try:
+                    data = chat_completion([{"role": "user", "content": user}], system, [],
+                                           cfg, timeout=timeout)
+                except ModelUnavailable as exc2:
+                    return {"ok": False, "why": "модель недоступна: %s" % exc2}
+            else:
+                return {"ok": False, "why": "модель недоступна: %s" % exc}
         _blocks, text, _calls = parse_message(data)
         result = treatment.parse_decision(text)
         result["model"] = cfg.get("model") or ""
@@ -702,17 +775,38 @@ class Agent:
         limit = int(rounds or MAX_ROUNDS)
         for _ in range(limit):
             if budget is not None and int(budget.get("left", 1)) <= 0:
-                return {"status": "done",
+                # ⚠️ Статус **«limit»**, а не «done»: работа не закончена — ход
+                # упёрся в бюджет шагов. Живой случай 04.12: ответ заканчивался
+                # «достигнут лимит шагов», а нитка считалась сделанной ⇒ круг
+                # не продолжал её, и работа висела на полпути.
+                return {"status": "limit",
                         "text": "достигнут лимит шагов (%d) — сузьте запрос: "
                                 "назови файл или конкретную функцию" % MAX_ROUNDS,
+                        "calls": calls, "history": messages}
+            # ⚠️ Владелец закрыл нитку — ход останавливается **между** шагами
+            # (живой случай 04.12: закрытая нитка продолжала жечь очки).
+            if self.stopped():
+                return {"status": "stopped", "text": "ход остановлен: нитка закрыта",
                         "calls": calls, "history": messages}
             if budget is not None:
                 budget["left"] = int(budget.get("left", 1)) - 1
             try:
                 raw = chat_completion(messages, prompt, payload, cfg)
             except ModelUnavailable as exc:
-                return {"status": "unavailable", "error": str(exc),
-                        "calls": calls, "text": ""}
+                # ⚠️ **401 — протухший вход области**: обновляем вход и повторяем
+                # запрос один раз. Иначе чат остаётся сломанным («вендор
+                # ответил 401»), а работа висит на полпути (живой случай 04.12:
+                # так закончили шесть чатов — gonba, matricarmz, minigen,
+                # pozvoni, sarafan, trener).
+                if _is_unauthorized(exc) and self._refresh_token(cfg):
+                    try:
+                        raw = chat_completion(messages, prompt, payload, cfg)
+                    except ModelUnavailable as exc2:
+                        return {"status": "unavailable", "error": str(exc2),
+                                "calls": calls, "text": ""}
+                else:
+                    return {"status": "unavailable", "error": str(exc),
+                            "calls": calls, "text": ""}
             blocks, text, tool_calls = parse_message(raw)
             messages.append({"role": "assistant", "content": blocks})
             if not tool_calls:

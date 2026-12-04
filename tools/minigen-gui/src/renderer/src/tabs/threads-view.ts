@@ -100,6 +100,19 @@ export interface ThreadRow {
   canSend: boolean
   /** Ключ области живого десктопа (`p-brain2`) — для команд десктопа. */
   desktopKey: string
+  /**
+   * Идёт ли сейчас ход агента (мост знает — он его ведёт).
+   *
+   * ⚠️ Заказ владельца 04.12: работающая и отработавшая нитки выглядели
+   * одинаково («всё молчит») — теперь видно, кто работает.
+   */
+  busy: boolean
+  /**
+   * Итог последнего хода (`done` / `limit` / `stopped` / …).
+   *
+   * ⚠️ `limit` ⇒ работа **не закончена** (ход уперся в лимит шагов).
+   */
+  lastStatus: string
 }
 
 /** Вход сборки списка. */
@@ -135,6 +148,14 @@ export const STATE_DEAD = 'воркер упал'
 export const STATE_QUESTION = 'есть вопрос'
 /** Нитка не запущена. */
 export const STATE_IDLE = 'не запущена'
+/**
+ * Ход уперся в лимит шагов — работа **не закончена**.
+ *
+ * ⚠️ Живой случай 04.12: ответ заканчивался «достигнут лимит шагов», а нитка
+ * выглядела сделанной: работа висела на полпути, и владелец не знал, что её
+ * надо продолжать.
+ */
+export const STATE_UNFINISHED = 'не закончено'
 /** Нитка вне программы (её ведёт круг). */
 export const MODE_OUTSIDE = 'вне программы'
 
@@ -156,9 +177,12 @@ export function modeTitleOf(mode: string | undefined, foreign: boolean): string 
   return DASH
 }
 
-/** Тон состояния нитки (словарь флота + «есть вопрос»). */
+/** Тон состояния нитки (словарь флота + «есть вопрос» + «не закончено»). */
 export function threadTone(state: string): Tone {
   if (state === STATE_QUESTION) return 'warn'
+  // ⚠️ «Не закончено» — работа брошена на полпути: это **предупреждение**,
+  // а не спокойное «молчит» (живой случай 04.12).
+  if (state === STATE_UNFINISHED) return 'warn'
   return stateTone(state)
 }
 
@@ -205,6 +229,8 @@ export function threadRows(input: ThreadInput): ThreadRow[] {
       memoryMb: 0,
       canSend: false,
       desktopKey: '',
+      busy: false,
+      lastStatus: '',
       ...seed
     }
     rows.push(row)
@@ -247,7 +273,9 @@ export function threadRows(input: ThreadInput): ThreadRow[] {
       messages: Number(chat.messages || 0),
       sessionId: (chat.session_id || '').trim(),
       source: 'program',
-      history: 'chat'
+      history: 'chat',
+      busy: Boolean(chat.busy),
+      lastStatus: (chat.last_status || '').trim()
     })
     if (row.sessionId) bySession.set(row.sessionId, row)
     remember(row)
@@ -312,7 +340,9 @@ export function threadRows(input: ThreadInput): ThreadRow[] {
       chatKey: (chat.key || '').trim(),
       pending: Boolean(chat.pending),
       messages: Number(chat.messages || 0),
-      sessionId: (chat.session_id || '').trim() || row.sessionId
+      sessionId: (chat.session_id || '').trim() || row.sessionId,
+      busy: Boolean(chat.busy),
+      lastStatus: (chat.last_status || '').trim() || row.lastStatus
     })
     // ⚠️ Нитка круга, поднятая **внутри программы** (вкладкой), — её
     // переписка в хранилище чатов; нитка вне программы — в сессии области.
@@ -428,12 +458,26 @@ export function threadRows(input: ThreadInput): ThreadRow[] {
   // ── (6) Честное состояние ниток программы ─────────────────────────────────
   for (const row of rows) {
     if (row.foreign) continue
+    // ⚠️ **Идёт ход** — нитка работает (заказ владельца 04.12: работающая и
+    // отработавшая выглядели одинаково).
+    if (row.busy) {
+      row.state = STATE_WORKING
+      row.tone = threadTone(row.state)
+      continue
+    }
     if (row.sessionId && row.state === STATE_IDLE) {
       row.state = STATE_IDLE_WORKER
       row.tone = threadTone(row.state)
     }
     if (row.pending) {
       row.state = STATE_QUESTION
+      row.tone = threadTone(row.state)
+      continue
+    }
+    // ⚠️ Ход упился в лимит шагов — работа **не закончена**: показываем это
+    // и предлагаем продолжить (живой случай 04.12).
+    if (row.lastStatus === 'limit') {
+      row.state = STATE_UNFINISHED
       row.tone = threadTone(row.state)
     }
   }
@@ -451,8 +495,11 @@ export function sortThreads(rows: ThreadRow[]): ThreadRow[] {
   const rank = (state: string): number => {
     if (state === STATE_WORKING) return 0
     if (state === STATE_QUESTION) return 1
-    if (state === STATE_WAITING || state === STATE_STARTING) return 2
-    return 3
+    // ⚠️ «Не закончено» — рядом с теми, кто ждёт: это работа, которую надо
+    // довести (живой случай 04.12).
+    if (state === STATE_UNFINISHED) return 2
+    if (state === STATE_WAITING || state === STATE_STARTING) return 3
+    return 4
   }
   return [...rows].sort((a, b) => {
     const diff = rank(a.state) - rank(b.state)
@@ -576,13 +623,13 @@ export function closePlan(row: ThreadRow | null | undefined): ClosePlan {
  */
 export function closeConfirmText(row: ThreadRow): string {
   const lines = [
-    `Закрыть нитку «${row.title}»?`,
+    `Завершить сессию «${row.title}»?`,
     ''
   ]
   if (row.chatKey) {
-    lines.push('Нитка остановится, а её переписка уйдёт из списка.')
+    lines.push('Агент остановится и перестанет жечь очки, а нитка уйдёт из списка.')
   } else {
-    lines.push('Сессия нитки закроется, а переписка уйдёт из списка.')
+    lines.push('Сессия нитки закроется, а нитка уйдёт из списка.')
   }
   if (row.worktree || row.branch) {
     lines.push(`Рабочее дерево: ${row.worktree || DASH}${row.branch ? ` (ветка ${row.branch})` : ''}`)

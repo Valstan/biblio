@@ -104,6 +104,13 @@ def _clean(message: Any) -> dict[str, Any] | None:
         out["calls"] = clean_calls
     if clean_attachments:
         out["attachments"] = clean_attachments
+    # ⚠️ Итог хода (`done` / `limit` / `stopped` / …) — **пометка в истории**:
+    # по ней окно видит, что ход уперся в лимит шагов и работа **не
+    # закончена** (живой случай 04.12: ответ заканчивался «достигнут лимит
+    # шагов», а нитка выглядела сделанной).
+    status = str(message.get("status") or "").strip()
+    if status:
+        out["status"] = status
     at = message.get("at")
     out["at"] = int(at) if isinstance(at, (int, float)) else _now()
     return out

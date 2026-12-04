@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
 import type { ChatAttachment, ChatMessage, ChatReply, ModelCatalog, ModelEntry, PendingAction } from '@shared/types'
 import { api } from '../api'
 import * as chatStore from './chat-store'
@@ -331,8 +331,8 @@ export default function ChatTab({
     attachDropped(collectFiles(event.dataTransfer?.files ?? null))
   }
 
-  const send = async () => {
-    const text = input.trim()
+  const send = async (override?: string) => {
+    const text = (override ?? input).trim()
     const files = attachments
     // Отправить можно и без текста: задачу сформулирует мост (промт #90).
     // ⚠️ Пока переписка восстанавливается — отправлять нельзя: ответ моста
@@ -396,6 +396,27 @@ export default function ChatTab({
     setPending(undefined)
     void api.chatReset(chat)
   }
+
+  /**
+   * Ход **не закончен** — по итогу последнего ответа агента.
+   *
+   * ⚠️ Живой случай 04.12: ответ заканчивался «достигнут лимит шагов», а
+   * нитка выглядела сделанной: работа висела на полпути, и владелец не знал,
+   * что её надо продолжать. Теперь это видно и есть кнопка «Продолжай».
+   *
+   * ⚠️ Если после последнего ответа владелец уже что-то писал — ход был
+   * новый, и «не закончено» больше не про него.
+   */
+  const unfinished = useMemo(() => {
+    const list = messages ?? []
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const message = list[i]
+      if (message.role === 'user') return false
+      if (message.role !== 'assistant') continue
+      return message.status === 'limit' || message.text.includes('лимит шагов')
+    }
+    return false
+  }, [messages])
 
   return (
     <section
@@ -463,6 +484,25 @@ export default function ChatTab({
           {modelNote ? ` · ${modelNote}` : ''}
         </div>
       </div>
+
+      {unfinished && (
+        <div className="banner warn">
+          <div className="row">
+            <span>
+              Ход не закончен: агент упёрся в лимит шагов. Работа брошена на
+              полпути — продолжить можно прямо здесь.
+            </span>
+            <button
+              className="primary"
+              onClick={() => void send('Продолжай.')}
+              disabled={busy || loadingHistory}
+              title="Послать агенту «Продолжай» — он продолжит с того же места"
+            >
+              Продолжай
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="chat-log">
         {messages.map((message, index) => (

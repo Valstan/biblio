@@ -59,10 +59,15 @@ interface Props {
   busy: boolean
   /** Агенты, запущенные **внутри** «МиниГена» и нитки круга флота. */
   agentChats: AgentChat[]
-  /** Открыть вкладку чата агента (старая точка входа — ведёт в тот же чат). */
+  /**
+   * Нитка, выбранная снаружи (заказ владельца 04.12: «Открыть чат» ведёт
+   * в список ниток, а не в отдельную вкладку).
+   */
+  selectedKey?: string
+  /** Выбрать нитку (диалог справа). */
+  onSelectThread?: (key: string) => void
+  /** Открыть чат агента (переход в список ниток и выбор этой нитки). */
   onOpenChat: (key: string) => void
-  /** Закрыть вкладку чата агента. */
-  onCloseChat: (key: string) => void
   /** Обновить список чатов (после остановки нитки). */
   onRefreshChats?: () => void
 }
@@ -73,8 +78,9 @@ export default function ThreadsTab({
   run,
   busy,
   agentChats,
+  selectedKey = '',
+  onSelectThread,
   onOpenChat,
-  onCloseChat,
   onRefreshChats
 }: Props) {
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null)
@@ -90,6 +96,15 @@ export default function ThreadsTab({
   const [desktopNote, setDesktopNote] = useState('')
   const [selected, setSelected] = useState('')
   const [closing, setClosing] = useState(false)
+
+  /** Выбрать нитку: и список, и окно — одно и то же состояние. */
+  const select = useCallback(
+    (key: string) => {
+      setSelected(key)
+      onSelectThread?.(key)
+    },
+    [onSelectThread]
+  )
 
   const load = useCallback(async () => {
     const [fleetResult, machineResult, desktopResult] = await Promise.allSettled([
@@ -146,11 +161,17 @@ export default function ThreadsTab({
   }, [rows, selected])
 
   useEffect(() => {
-    if (!selected && rows.length > 0) setSelected(rows[0].key)
+    if (!selected && rows.length > 0) select(rows[0].key)
     if (selected && !rows.some((row) => row.key === selected)) {
-      setSelected(rows[0]?.key ?? '')
+      select(rows[0]?.key ?? '')
     }
-  }, [rows, selected])
+  }, [rows, selected, select])
+
+  // ⚠️ Нитку могут выбрать **снаружи** (кнопка «Открыть чат» в реестре
+  // агентов) — тогда диалог справа показывает именно её.
+  useEffect(() => {
+    if (selectedKey && selectedKey !== selected) select(selectedKey)
+  }, [selectedKey, selected, select])
 
   /**
    * Закрыть нитку: остановить её и убрать переписку из списка.
@@ -177,11 +198,10 @@ export default function ThreadsTab({
           setNote(res.error)
           return
         }
-        // ⚠️ Чат уходит из списка чатов окна — иначе «закрытие» было бы
-        // только остановкой процесса, а переписка так и висела бы в списке.
-        if (plan.chatKey) onCloseChat(plan.chatKey)
-        setNote(`нитка «${row.title}» остановлена, переписка убрана из списка`)
-        setSelected('')
+        // ⚠️ Нитка уходит из списка сама: мост убирает её запись из реестра.
+        // Список обновляем сразу — иначе остановленная нитка ещё висит.
+        setNote(`нитка «${row.title}» остановлена, переписка осталась на диске`)
+        select('')
         onRefreshChats?.()
         await run(() => api.snapshot())
         return
@@ -197,10 +217,8 @@ export default function ThreadsTab({
         setNote(`сессию не закрыли: ${res.error}`)
         return
       }
-      // ⚠️ Чат вкладки круга (если он открыт в окне) тоже уходит из списка.
-      if (plan.chatKey) onCloseChat(plan.chatKey)
-      setNote(`сессия нитки «${row.title}» закрыта, переписка убрана из списка`)
-      setSelected('')
+      setNote(`сессия нитки «${row.title}» закрыта, переписка осталась на диске`)
+      select('')
       await load()
     } catch (err) {
       setNote(`закрыть не вышло: ${String((err as Error).message || err)}`)
@@ -325,7 +343,7 @@ export default function ThreadsTab({
         busy={busy}
         agentChats={agentChats}
         onOpenChat={onOpenChat}
-        onCloseChat={onCloseChat}
+        onRefreshChats={onRefreshChats}
       />
     </section>
   )
