@@ -556,10 +556,19 @@ def save_state(st: dict) -> None:
 # ────────────────────────────────────────────────────────── текст задания
 
 def git_dirty(folder: str) -> list:
-    """Незакоммиченные изменения в рабочей папке полосы (для предупреждения в задании)."""
+    """Незакоммиченные изменения в рабочей папке полосы (для предупреждения в задании).
+
+    ⚠️ Живой случай 05.12: `git` звался без `CREATE_NO_WINDOW` ⇒ окно
+    терминала на каждую проверку. Теперь — тихо (см. `gh_quiet.status`).
+    """
+    try:
+        return _gh_quiet().status(folder)
+    except Exception:  # noqa: BLE001 — модуля нет ⇒ работаем как раньше
+        pass
     try:
         proc = subprocess.run(["git", "-C", folder, "status", "--porcelain"],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=60,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001
         return []
     if proc.returncode != 0:
@@ -722,6 +731,14 @@ def lane_snapshot(lane: dict) -> dict:
 #: Модуль счётчика слотов (грузим один раз).
 _SLOTS = None
 
+#: Модуль тихих обращений к GitHub (грузим один раз).
+#:
+#: ⚠️ Живой случай 05.12: `gh` звался без `CREATE_NO_WINDOW` ⇒ каждое
+#: обращение открывало окно терминала, а список PR брался по разу на
+#: каждый промт ⇒ поток запросов без нужды. Модуль рядом: если его нет —
+#: работаем как раньше (см. `_gh_quiet`).
+_GH_QUIET = None
+
 #: Режим запуска нитки по умолчанию для каруселей смены (промт #471).
 #:
 #: ⚠️ Переключатель — **машинный** (поле `launch` в конфиге областей): режим
@@ -756,6 +773,18 @@ def launch_mode_of(area: str) -> str:
         return mod.mode_for_area(area, default=LAUNCH_MODE_DEFAULT)
     except Exception:  # noqa: BLE001
         return LAUNCH_MODE_DEFAULT
+
+
+def _gh_quiet():
+    """Модуль тихих обращений к GitHub рядом с каракасом (может отсутствовать — не беда)."""
+    global _GH_QUIET
+    if _GH_QUIET is None:
+        spec = importlib.util.spec_from_file_location(
+            "gh_quiet", str(Path(__file__).resolve().parent / "gh_quiet.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _GH_QUIET = mod
+    return _GH_QUIET
 
 
 def _slots_module():
@@ -957,12 +986,23 @@ def merged_pr_for(prompt_id: int, min_number: int = 0) -> int:
     `min_number` — порог номера PR: для ДОРАБОТКИ старый (уже слитый) PR не
     считается выполнением, выполнением считается только PR, созданный после
     начала доработки.
+
+    ⚠️ Живой случай 05.12: список PR брался из GitHub на каждый вызов ⇒
+    поток запросов и окна терминала. Теперь — тихо и из кэша
+    (`gh_quiet.find_pr`).
     """
+    try:
+        return int(_gh_quiet().find_pr(REPO, prompt_id, "closed",
+                                       min_number=min_number,
+                                       require_merged=True) or 0)
+    except Exception:  # noqa: BLE001 — модуля нет ⇒ работаем как раньше
+        pass
     try:
         proc = subprocess.run(
             ["gh", "api", "repos/%s/pulls?state=closed&per_page=100&sort=updated&direction=desc"
              % REPO],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+            capture_output=True, encoding="utf-8", errors="replace", timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001
         return 0
     if proc.returncode != 0:
@@ -987,9 +1027,14 @@ def merged_pr_for(prompt_id: int, min_number: int = 0) -> int:
 def latest_pr_number() -> int:
     """Максимальный номер PR в репозитории — порог для доработки."""
     try:
+        return int(_gh_quiet().latest_pr_number(REPO) or 0)
+    except Exception:  # noqa: BLE001 — модуля нет ⇒ работаем как раньше
+        pass
+    try:
         proc = subprocess.run(
             ["gh", "api", "repos/%s/pulls?state=all&per_page=1&sort=created&direction=desc" % REPO],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+            capture_output=True, encoding="utf-8", errors="replace", timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if proc.returncode != 0:
             return 0
         prs = json.loads(proc.stdout or "[]")

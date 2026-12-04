@@ -86,6 +86,13 @@ FILES = ("minigen_core.py", "minimax-netwatch.py", "minimax-sessionwatch.py",
          # сторожа из каталога уровнем выше, обёртки — каркас рядом с собой.
          "carousel/matrica-night-carousel.py",
          "carousel/minigen-night-carousel.py",
+         # 05.12 (живой случай: «много окон терминала открывается с gh»):
+         # полосы спрашивали GitHub на каждый промт и **без** `CREATE_NO_WINDOW`
+         # ⇒ каждое обращение открывало окно консоли, а список PR брался по
+         # разу на каждый промт ⇒ поток запросов. Модуль рядом с полосами:
+         # тихий вызов + кэш списка PR на полчаса. Мягкий: без него полосы
+         # работают как раньше.
+         "carousel/gh_quiet.py",
          # 30.11 (D-267): круглосуточный флот — управляющий кругом,
          # воркер проекта, общий счётчик слотов, реестр круга, клиент КАРМАНА.
          "carousel/fleet_carousel.py",
@@ -162,7 +169,8 @@ FILES = ("minigen_core.py", "minimax-netwatch.py", "minimax-sessionwatch.py",
 
 def master_file(name: str, ref: str = "origin/master") -> bytes:
     r = subprocess.run(["git", "-C", str(REPO), "show", ref + ":" + REL + "/" + name],
-                       capture_output=True)
+                       capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if r.returncode != 0 or not r.stdout.strip():
         raise SystemExit("не прочитал из " + ref + ": " + name)
     return r.stdout
@@ -321,7 +329,8 @@ def _git_out(args: list[str]) -> str:
     """Вывод git-команды (пусто — команда не сработала)."""
     try:
         res = subprocess.run(["git", "-C", str(REPO)] + args,
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, text=True, timeout=60,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return ""
     if res.returncode != 0:
@@ -333,7 +342,8 @@ def _git_ok(args: list[str]) -> bool:
     """True — команда git отработала успешно (код 0)."""
     try:
         res = subprocess.run(["git", "-C", str(REPO)] + args,
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, text=True, timeout=60,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return False
     return res.returncode == 0
@@ -541,7 +551,8 @@ def install_program() -> bool:
         # запасной путь: сборка без метки — коммит рабочего дерева
         try:
             res = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
-                                 capture_output=True, text=True, timeout=15)
+                                 capture_output=True, text=True, timeout=15,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             commit = (res.stdout or "").strip()
         except Exception:  # noqa: BLE001
             commit = ""
