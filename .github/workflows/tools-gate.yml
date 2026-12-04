@@ -129,3 +129,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_passport_rebind_on_rotate.py
       - name: Приёмка «нитка агента — не сессия Управляющего» (живой случай 02.12)
         run: python3 tools/minimax-project-areas/test_fleet_prompt_not_manager.py
+      - name: Приёмка «полоса берёт задания из раздела области» (промт #1191)
+        run: python3 tools/minimax-project-areas/test_lane_section_single_source.py
