@@ -54,7 +54,7 @@ Updated: 2026-12-04 (пятьдесят шестая смена — **промт
 
 ### Проверено
 
-- локально: `python tools/minimax-project-areas/test_night_watchdog.py` — 15/15;
+- локально: `python tools/minimax-project-areas/test_night_watchdog.py` — 16/16;
 - локально: приёмка **ловит сломанного смотрителя** (с подменённым «ничего не
   поднимающим» замком полоса не поднимается) ⇒ проверка не «зелёная всегда»;
 - локально: `python tools/minigen-gui/bridge/tests/test_daemons.py` — 22/22 (счётчик
@@ -88,7 +88,7 @@ Updated: 2026-12-04 (пятьдесят шестая смена — **промт
   (новый), `carousel/matrica-night-carousel.py` (подъём под замком),
   `bridge/minigen_daemons.py` (демон + `NO_CRASH_REPORT` + опознание демона),
   `minigen_rollout.py` (раскатка: файлы, остановка, проверка подъёма, срок ожидания),
-  новая приёмка `tools/minimax-project-areas/test_night_watchdog.py` (15 проверок) и её
+  новая приёмка `tools/minimax-project-areas/test_night_watchdog.py` (16 проверок) и её
   регистрация в гейте, `docs/brain/LENS.md`, разбор в `docs/experts/`.
 - **Что сказал критик:** замечаний нет — регрессия закрыта тестом (в том числе на
   «сломанном смотрителе»).

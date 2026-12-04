@@ -234,8 +234,11 @@ def check_once(procs: list[tuple[int, str]] | None = None,
 def status(procs: list[tuple[int, str]] | None = None) -> int:
     """Отчёт: какие полосы живы и кто смотрит."""
     procs = list_python_processes() if procs is None else procs
+    # ⚠️ Сам отчёт (`--status`) — процесс с именем смотрителя в командной строке.
+    # Без исключения отчёт называл бы смотрителем самого себя.
     watchers = [pid for pid, command in procs
-                if "night_watchdog" in str(command or "").lower()]
+                if "night_watchdog" in str(command or "").lower()
+                and pid != os.getpid()]
     print("=" * 78)
     print("Смотритель ночных полос: %s"
           % ("жив (pid %s)" % ", ".join(str(p) for p in watchers)

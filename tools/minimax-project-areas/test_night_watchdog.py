@@ -244,6 +244,12 @@ class NightWatchdogTest(unittest.TestCase):
         self.assertTrue(self.mod.watchdog_alive(procs),
                         "живой смотритель виден даже при старом файле pid")
 
+    def test_the_status_report_is_not_a_watchdog(self) -> None:
+        """⚠️ Отчёт (`--status`) не должен называть смотрителем сам себя."""
+        procs = [(os.getpid(), "python night_watchdog.py --status")]
+        self.assertFalse(self.mod.watchdog_alive(procs),
+                         "процесс отчёта — не смотритель")
+
     # ──────────────────────────────── (г) состояние полосы не трогаем
 
     def test_the_lane_state_survives_the_watchdog(self) -> None:

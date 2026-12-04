@@ -132,7 +132,7 @@ python C:\Users\valstan\bin\matrica-night-carousel.py     ← полоса «М�
 
 ## Регрессия
 
-`tools/minimax-project-areas/test_night_watchdog.py` (15 проверок; живой код
+`tools/minimax-project-areas/test_night_watchdog.py` (16 проверок; живой код
 смотрителя, замка, надзирателя демонов и раскатки, машинные файлы — во временном
 каталоге; живая машина о пробе не узнаёт):
 
@@ -149,7 +149,11 @@ python C:\Users\valstan\bin\matrica-night-carousel.py     ← полоса «М�
 - **(е)** новые файлы едут на машину раскаткой, и раскатка про него знает;
 - **(ж)** приёмка **ловит сломанного смотрителя**: с подменённым «ничего не
   поднимающим» замком полоса не поднимается — значит, проверка (а) зависит от
-  настоящего подъёма, а не от «зелёного всегда».
+  настоящего подъёма, а не от «зелёного всегда»;
+- **(з)** живого смотрителя видно **по самому процессу**, а не по файлу pid: файл
+  pid пишется один раз и через пять минут «протухает» ⇒ проверка по нему объявила
+  бы живого смотрителя мёртвым и подняла **второго** (дефект прошлой нитки);
+  и процесс отчёта (`--status`) смотрителем **не считается**.
 
 Файл зарегистрирован в гейте CI (`.github/workflows/tools-gate.yml`, шаг
 «Приёмка «полоса не умирает вместе с родителем» (промт #1190)»).
@@ -179,7 +183,7 @@ python C:\Users\valstan\bin\matrica-night-carousel.py     ← полоса «М�
 
 ## Проверка
 
-- локально: `python tools/minimax-project-areas/test_night_watchdog.py` — 15/15;
+- локально: `python tools/minimax-project-areas/test_night_watchdog.py` — 16/16;
 - локально: `python tools/minigen-gui/bridge/tests/test_daemons.py` — 22/22;
 - локально: соседние приёмки — `test_rollout_check`, `test_rollout_keeps_supervisor`,
   `test_rollout_covers_runtime_files`, `test_rollout_keeps_api`,
