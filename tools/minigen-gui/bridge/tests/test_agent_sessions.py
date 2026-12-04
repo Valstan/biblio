@@ -69,6 +69,13 @@ class _NoPending:
         return None
 
 
+class _Pending:
+    """Агент, который ждёт ответа владельца."""
+
+    def pending_view(self):
+        return {"tool": "code.write", "args": {}, "reason": "нужно подтверждение"}
+
+
 class RegistryPulseAndPruneTest(unittest.TestCase):
     """Реестр: пульс — только живым, мёртвые записи — вон."""
 
@@ -122,6 +129,99 @@ class RegistryPulseAndPruneTest(unittest.TestCase):
 
         self.assertEqual(dead, [], "протухшая — только Really старая запись")
         self.assertEqual(len(agent_chats.load()), 2)
+
+
+class LiveAndDeadForeignTest(unittest.TestCase):
+    """Чужая запись (круг флота): живая — остаётся, мёртвая — вон."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self._old = agent_chats.CHATS_FILE
+        agent_chats.CHATS_FILE = root / "agent-chats.json"
+        self.bridge = bridge_mod.Bridge.__new__(bridge_mod.Bridge)
+        self.bridge.core = _FakeCore()
+        self.bridge.chats = {}
+        self.alive_pids: set[int] = set()
+
+    def tearDown(self) -> None:
+        agent_chats.CHATS_FILE = self._old
+        self.tmp.cleanup()
+
+    def _pid_alive(self, pid: int) -> bool:
+        return int(pid) in self.alive_pids
+
+    def test_a_dead_foreign_record_is_pruned(self) -> None:
+        """⚠️ Мёртвый воркер круга не должен висеть в списке вечно."""
+        agent_chats.add_foreign("trener", title="тренер", area="trener",
+                                mode="headless")
+        items = agent_chats.load()
+        for item in items:
+            item["pid"] = 4242
+        agent_chats.save(items)
+        self.bridge._pid_alive = self._pid_alive
+
+        dead = agent_chats.prune(self.bridge._live_agent_keys(), ttl_ms=0)
+
+        self.assertEqual(dead, ["agent:fleet-trener"])
+        self.assertEqual(agent_chats.get("agent:fleet-trener"), None)
+
+    def test_a_live_foreign_record_stays(self) -> None:
+        """Живой воркер круга — его запись не трогаем (ADR-0011)."""
+        agent_chats.add_foreign("trener", title="тренер", area="trener",
+                                mode="headless")
+        items = agent_chats.load()
+        for item in items:
+            item["pid"] = 4242
+        agent_chats.save(items)
+        self.alive_pids.add(4242)
+        self.bridge._pid_alive = self._pid_alive
+
+        dead = agent_chats.prune(self.bridge._live_agent_keys(), ttl_ms=0)
+
+        self.assertEqual(dead, [], "живую чужую запись не выкидываем")
+        self.assertIsNotNone(agent_chats.get("agent:fleet-trener"))
+
+
+class LiveSessionHoldsTheAreaTest(unittest.TestCase):
+    """Живая сессия в области — область занята (даже если запись протухла)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self._old = agent_chats.CHATS_FILE
+        agent_chats.CHATS_FILE = root / "agent-chats.json"
+        self.bridge = bridge_mod.Bridge.__new__(bridge_mod.Bridge)
+        self.bridge.core = _FakeCore()
+        self.bridge.chats = {}
+
+    def tearDown(self) -> None:
+        agent_chats.CHATS_FILE = self._old
+        self.tmp.cleanup()
+
+    def test_a_live_session_holds_the_area(self) -> None:
+        """⚠️ Живой случай 04.12: воркер круга в pozvoni/ideas жив, а запись
+        реестра — с мёртвым pid ⇒ по реестру область свободна, а писатель
+        живой (ADR-0011: один писатель — одно дерево)."""
+        agent_chats.add("pozvoni", title="Позвоню", area="pozvoni", mode="tab")
+        # запись реестра мертва (пид погас) ⇒ по реестру область свободна
+        self.bridge.core.dead.add("agent:pozvoni")
+        self.bridge.core.areas = lambda: [{"slug": "pozvoni"}]
+        self.bridge.core.live_sessions = lambda area: [
+            {"session_id": "mvs_dbde30a3", "title": "задание"}]
+
+        held = self.bridge._area_has_live_agent("pozvoni")
+
+        self.assertEqual(held, "mvs_dbde30a3",
+                         "живая сессия в области держит область")
+
+    def test_without_a_live_session_the_area_is_free(self) -> None:
+        agent_chats.add("trener", title="тренер", area="trener", mode="tab")
+        self.bridge.core.dead.add("agent:trener")
+        self.bridge.core.areas = lambda: [{"slug": "trener"}]
+        self.bridge.core.live_sessions = lambda area: []
+
+        self.assertEqual(self.bridge._area_has_live_agent("trener"), "")
 
 
 class ClosingStopsTheTurnTest(unittest.TestCase):
@@ -220,6 +320,15 @@ class FinishedThreadFreesTheAreaTest(unittest.TestCase):
 
         self.assertEqual(self.bridge._area_has_live_agent("ideas"), "",
                          "отработавшая нитка область не держит")
+
+    def test_a_thread_that_waited_for_the_owner_keeps_the_area(self) -> None:
+        """Ответ владельца продолжит ход ⇒ область занята (ADR-0011)."""
+        agent_chats.add("ideas", title="Идеи", area="ideas", mode="tab")
+        chat = self._chat("agent:ideas", busy=False)
+        chat["agent"] = _Pending()
+
+        self.assertEqual(self.bridge._area_has_live_agent("ideas"), "agent:ideas",
+                         "нитка, ждущая ответа, область держит")
 
     def test_a_working_thread_holds_the_area(self) -> None:
         agent_chats.add("ideas", title="Идеи", area="ideas", mode="tab")

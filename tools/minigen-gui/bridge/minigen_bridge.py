@@ -2087,6 +2087,25 @@ class Bridge:
         meta = agent_chats.get(key) or {}
         area = self._agent_area(str(meta.get("area") or ""))
         repo = str(meta.get("repo") or "")
+        # ⚠️ Запись реестра могла быть **вычищена** (мёртвая нитка — её
+        # убирает `prune`). Тогда область и репозиторий агента берём **из
+        # реестра агентов**: иначе чат пошёл бы в область программы и получил
+        # чужой вход ⇒ «вендор ответил 401» (живой случай 04.12).
+        if not meta and not agent_chats.is_foreign(key):
+            slug = agent_chats.slug_of(key)
+            for item in agents_mod.list_agents():
+                if str(item.get("slug") or "") != slug:
+                    continue
+                repo_slug = str(item.get("repo") or "")
+                repo = repo or (str(agents_mod.work_repo_path(repo_slug))
+                                if repo_slug else "")
+                area = self._agent_area(agents_mod.area_slug(item) or slug)
+                # Запись возвращаем: без неё область выпадает из-под лечащего,
+                # и вход протухает (лечащий лечит то, что видно по реестру).
+                agent_chats.add(slug, title=str(item.get("title") or slug),
+                                area=area, repo=repo, mode=agent_chats.MODE_TAB)
+                meta = agent_chats.get(key) or {}
+                break
         # ⚠️ Состояние чата — **словарь**: флаг остановки живёт в нём, а не в
         # мосте. Так перезапуск нитки (новый чат) не «оживляет» ход старого,
         # который ещё не успел заметить остановку (живой случай 04.12).
@@ -2913,17 +2932,24 @@ class Bridge:
         """Взять задания из очереди и поднять по ним нитки (вкладки)."""
         return {"ok": True, "results": self.process_agent_tasks()}
 
-    def _thread_finished(self, key: str) -> bool:
-        """Довела ли нитка свою работу (ход закончен, ждать нечего).
+    def _thread_idle(self, key: str) -> bool:
+        """Нитка в памяти программы, которая **сейчас ничего не делает**.
 
-        ⚠️ Отработавшая нитка область **не занимает**: дерево никто не трогает,
-        и круг может поднять там нитку. Иначе отработавшие сессии держали бы
-        области вечно (живой случай 04.12: 23 задания из 24 упали с «в области
-        X уже идёт нитка», а работа стояла на полпути).
+        ⚠️ Область держит **тот, кто пишет**:
+        - **ход идёт** — область занята (вторую нитку в неё не поднимают);
+        - **нитка ждёт ответа владельца** — область занята: ответ продолжит ход,
+          и тогда в дереве будут два писателя (ADR-0011: один писатель — одно
+          дерево);
+        - **ход закончен или ещё не начался** — область **свободна**: дерево
+          никто не трогает, и круг может поднять там нитку.
+
+        ⚠️ Живой случай 04.12: открытые, давно отработавшие вкладки держали
+        области, и круг не мог поднять нитку **ни в одной** («в области X уже
+        идёт нитка») — 23 задания из 24 упали, работа стояла на полпути.
 
         ⚠️ «Не знаю» — **значит занимает**: чата нет в памяти программы (мост
-        перезапустили) или ход не начался ⇒ осторожность ADR-0011 (один
-        писатель — одно дерево) важнее лишней нитки.
+        перезапустили) ⇒ осторожность ADR-0011 важнее лишней нитки. Запись
+        без чата протухает и уходит из реестра сама (см. `prune`).
         """
         chats = getattr(self, "chats", None) or {}
         chat = chats.get(str(key))
@@ -2935,17 +2961,47 @@ class Bridge:
             pending = chat["agent"].pending_view()
         except Exception:  # noqa: BLE001 — вопрос не узнали ⇒ считаем, что ждёт
             return False
-        if pending:
-            return False
-        return str(chat.get("last_status") or "") == "done"
+        return not pending
+
+    def _area_has_live_session(self, area: str) -> str:
+        """Живая сессия в области — значит, там **кто-то пишет**.
+
+        ⚠️ Реестр запусков знает pid записи, а он может протухнуть: воркер
+        круга перезапустился, а запись осталась со старым pid ⇒ по реестру
+        область кажется свободной, а писатель в ней живой. Правду о живых
+        сессиях знает **рантайм области**: `core.live_sessions(area)` — «идёт
+        ход или сессия started» (живой случай 04.12: безоконные воркеры круга
+        живы в pozvoni и ideas, а записи реестра — с мёртвыми pid).
+
+        ⚠️ Один писатель — одно дерево (ADR-0011): область с живой сессией
+        **занята**, второй нитке в неё нельзя.
+        """
+        live_sessions = getattr(self.core, "live_sessions", None)
+        if live_sessions is None:
+            return ""
+        try:
+            areas = self.core.areas() or []
+        except Exception:  # noqa: BLE001 — список областей не прочитался
+            return ""
+        for item in areas:
+            if str(item.get("slug") or "") != str(area or ""):
+                continue
+            try:
+                sessions = live_sessions(item) or []
+            except Exception:  # noqa: BLE001 — область не прочиталась
+                return ""
+            for session in sessions:
+                return str(session.get("session_id") or "сессия области")
+            return ""
+        return ""
 
     def _area_has_live_agent(self, area: str, exclude_key: str = "") -> str:
         """Ключ агента, который **держит область** (пусто — там никого).
 
         ⚠️ Правило одно — **у ядра** (`core.agent_run_live`): «есть агент» —
         это то, что знают и демоны, и круг. Исключение одно: нитка, которая
-        **довела работу** (ход закончен «сделано»), область отпускает — её
-        больше некому ждать (см. `_thread_finished`).
+        **ничего не делает** (ход закончен, ответа владельца не ждёт), область
+        отпускает — её больше некому ждать (см. `_thread_idle`).
 
         ⚠️ Занятость — это **«идёт работа»**, а не «есть запись»: открытая, но
         отработавшая вкладка область не держит. Иначе круг не мог бы поднять
@@ -2968,7 +3024,7 @@ class Bridge:
                 continue
             if key in busy:
                 return key
-            if self._thread_finished(key):
+            if self._thread_idle(key):
                 continue
             if live is None:
                 return key
@@ -2980,7 +3036,10 @@ class Bridge:
             if agent_chats.mode_of(item) == agent_chats.MODE_DESKTOP \
                     and self._desktop_in_area(area):
                 return key
-        return ""
+        # ⚠️ Живая **сессия** в области — там пишет рантайм (воркер круга или
+        # десктоп владельца). Реестр про неё не знает (pid записи мог
+        # протухнуть), а писатель — живой ⇒ область занята (ADR-0011).
+        return self._area_has_live_session(area)
 
     def _desktop_in_area(self, area: str) -> bool:
         """Жив ли свой десктоп агента в области (два писателя в дереве — нельзя)."""
