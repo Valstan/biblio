@@ -3683,6 +3683,11 @@ class Bridge:
         sections: dict[str, str] = {}
         for area in areas:
             slug = str(area.get("slug") or "")
+            # ⚠️ Главный десктоп (окно владельца) — не полоса: его раздел
+            # КАРМАНА совпадает с разделом области «МОЗГ», и в списке разделов
+            # он показался бы дважды.
+            if area.get("is_main"):
+                continue
             name = self._day_section(area, store)
             if slug and name:
                 sections[slug] = name
@@ -4405,6 +4410,10 @@ class Bridge:
         except Exception:  # noqa: BLE001
             return out
         for area in areas:
+            # ⚠️ Главный десктоп — личное окно владельца: промты флота в него
+            # не отдаём (у него свой раздел «Мозг» и живые личные сессии).
+            if area.get("is_main"):
+                continue
             busy = False
             try:
                 for verdict in state.session_verdicts(self.mods, area) or []:
