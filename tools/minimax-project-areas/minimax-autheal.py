@@ -1068,6 +1068,42 @@ def claim_bonus(switch, area_dir: Path) -> str:
         body.get("claim_result", "?"), status, cell.get("day_no"), cell.get("status"), cell.get("points"))
 
 
+def extend_account(switch, area: dict) -> bool:
+    """Продлить аккаунт дневным бонусом — вместо нового аккаунта из пула.
+
+    ⚠️ Заказ владельца (05.12.2026): «обслуживал этот десктоп автоматически
+    **продлевая аккаунты** минимакса, **меняя их на новые, неиспользованные**»
+    ⇒ порядок: сначала продлить (это бесплатно — пул Кармана не тратится),
+    и только если продление не вышло — брать следующий аккаунт.
+
+    Claim идемпотентен по суткам: повтор вернёт «уже получено» без очков.
+    Продлённым считаем только то, что панель подтвердила: клетка «сегодня»
+    забрана (status 3) и в ней есть очки.
+    """
+    res = claim_bonus(switch, area["dir"])
+    ok = False
+    try:
+        rec = (switch.read_store(area["dir"]).get("records") or {}).get(
+            switch.store_key(area["dir"])) or {}
+        tok = rec.get("accessToken") or ""
+        status, payload = switch.panel(tok) if tok else (0, {})
+        cell = switch.today_cell(payload) if payload else {}
+        ok = bool(status == 200
+                  and switch.claimed(cell)
+                  and int(cell.get("points") or 0) > 0)
+    except Exception:  # noqa: BLE001 — панель не ответила ⇒ продления нет
+        ok = False
+    log("%s: продление аккаунта (claim) — %s ⇒ %s" % (
+        area["title"], res, "продлён" if ok else "не продлён"))
+    if ok:
+        # Отказ снят: аккаунт снова с очками. Пометку «последнего лечения»
+        # двигаем ⇒ сторож сессий отдаст «Продолжай» ровно один раз.
+        _state.setdefault("failure", {}).pop(area["slug"], None)
+        _state["last_heal"][area["slug"]] = time.time()
+        save_cooldowns()
+    return ok
+
+
 def desktop_running(slug: str) -> bool:
     """Запущен ли сейчас десктоп области.
 
@@ -1494,11 +1530,19 @@ def heal(area: dict, switch, force: bool = False) -> bool:
         log("%s: лечить нечего (%s)" % (area["title"], diag["reason"]))
         return False
 
+    # ⚠️ Сначала **продлить** текущий аккаунт (заказ владельца 05.12.2026:
+    # «продлевая аккаунты минимакса, меняя их на новые, неиспользованные»):
+    # дневной бонус даёт очки без расхода пула Кармана. Продлилось — новый
+    # аккаунт не нужен, нить продолжит сторож сессий.
+    if diag["verdict"] in ("ОТКАЗ ПО ОЧКАМ", "ПОЧТИ БЕЗ ОЧКОВ"):
+        if extend_account(switch, area):
+            log("%s: аккаунт продлён (claim) — новый аккаунт не беру" % area["title"])
+            return False
+
     log("%s: %s (%s) — беру следующий аккаунт у Кармана" % (
         area["title"], diag["verdict"], diag["reason"]))
     ok, _why = renew(switch, area, burst)
     return ok
-
 
 # ────────────────────────────────────────────────────────── режимы
 

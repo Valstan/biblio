@@ -108,6 +108,54 @@ def test_watcher_does_not_touch_owner_sessions():
     assert actions == [], actions
 
 
+def test_account_extended_before_rotation():
+    """Продление аккаунта (claim) — раньше, чем новый аккаунт из пула."""
+    class _FakeResp:
+        def __init__(self, text):
+            self._text = text
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self._text.encode("utf-8")
+
+    class _FakeSwitch:
+        """Подмена механики входа: панель отвечает «бонус забран, очки есть»."""
+
+        PANEL_BASE = "https://example.invalid/signin"
+        SIGNIN_TZ = "Europe%2FMoscow"
+
+        def read_store(self, area):
+            return {"records": {"k": {"accessToken": "tok"}}}
+
+        def store_key(self, area):
+            return "k"
+
+        def _open_direct_then_proxy(self, req, timeout=20):
+            return _FakeResp('{"claim_result": "ok"}')
+
+        def panel(self, token):
+            return 200, {"data": {"days": [{"is_today": True, "status": 3, "points": 1000}]}}
+
+        def today_cell(self, payload):
+            return (payload.get("data") or {}).get("days", [{}])[0]
+
+        def claimed(self, cell):
+            return int(cell.get("status") or 0) == 3
+
+    area = {"slug": "main", "title": core.MAIN_TITLE, "dir": core.MAIN_DIR}
+    # Продление обязано быть чистой функцией состояния: отказ снимается.
+    autheal._state.setdefault("failure", {})["main"] = {"at": 1, "why": "отказ по очкам"}
+    ok = autheal.extend_account(_FakeSwitch(), area)
+    assert ok is True, "аккаунт с забранным бонусом должен продлеваться"
+    assert "main" not in (autheal._state.get("failure") or {}), "отказ снят"
+    autheal._state.setdefault("failure", {}).pop("main", None)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):
