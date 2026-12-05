@@ -171,10 +171,18 @@ export const api = {
     call<DesktopSendResult>('desktop.send_result', { token }),
   /** Сменить аккаунт MiniMax для области (пул токенов КАРМАНА). */
   desktopSwitchAccount: (area: string) =>
-    call<{ ok?: boolean; code?: number; why?: string; log?: string; error?: string }>(
-      'desktop.switch_account',
-      { area }
-    ),
+    call<{
+      ok?: boolean
+      code?: number
+      why?: string
+      log?: string
+      error?: string
+      /** Откуда взят аккаунт: «пул КАРМАНА» или «своя ротация». */
+      source?: string
+      /** Эпоха входа не сменилась ⇒ десктоп подхватит новый вход сам. */
+      seamless?: boolean
+      restart_needed?: boolean
+    }>('desktop.switch_account', { area }),
   journal: (params: { limit?: number; contains?: string; tag?: string }) =>
     call<{ lines: JournalLine[]; path: string }>('journal.read', params),
   stats: (days: number) => call<Stats>('stats.summary', { days }),
