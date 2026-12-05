@@ -111,6 +111,13 @@ POOL_EMPTY_BACKOFF = 600 # Карман ответил «свободных ак
                           # нужен, чтобы поймать момент, когда владелец добавит аккаунты вручную.
 BURST_WINDOW = 180         # окно подсчёта «активационной лавины», сек
 BURST_LIMIT = 5            # столько аккаунтов на проект за окно ⇒ аларм и стоп
+# ⚠️ Паузы на **фатальные** причины (живой случай 05.12: очки кончились ночью,
+# у Кармана не было адреса или токена — и лечащий молотил одну и ту же причину
+# 20+ раз за 10 минут, а владелец узнал об этом только из журнала).
+FATAL_PULL_BACKOFF = 1800  # нет адреса или токена Кармана — ждём полчаса (сам не
+                            # починится: нужен ключ владельца).
+PULL_REFUSAL_BACKOFF = 300 # отказ Кармана (не «пул пуст») — короткая пауза, чтобы
+                            # не молочить одну и ту же причину.
 LIVE_SWITCH = True       # смена аккаунта без перезапуска десктопа (заказ владельца)
 ACTIVATE_TIMEOUT = 150     # сколько ждём, пока десктоп поднимется и войдёт
 ACTIVATION_POLL = 5        # шаг опроса состояния десктопа, сек
@@ -816,6 +823,21 @@ def pull_account(switch, area: dict):
         for line in buf.getvalue().strip().splitlines():
             log("%s: %s" % (area["title"], line))
         if rc != 0:
+            if rc == 5:
+                # ⚠️ **Фатальная причина**: у Кармана нет адреса или токена.
+                # Повторять бессмысленно (живой случай 05.12: 20+ попыток за
+                # 10 минут с одной и той же причиной) ⇒ длинная пауза, и
+                # владельцу говорим прямо: нужен ключ.
+                #
+                # ⚠️ Код 4 **уже занят** («Карман N раз подряд отдал негодный
+                # токен»): путать их нельзя — у первого причина фатальная, у
+                # второго пул просто не выдал живого.
+                _state["backoff"][area["slug"]] = {
+                    "until": time.time() + FATAL_PULL_BACKOFF,
+                    "why": "у Кармана нет адреса или токена — нужен ключ (вход владельца)"}
+                save_cooldowns()
+                return rc, ("у Кармана нет адреса или токена — нужен ключ; "
+                            "ждём %d мин" % (FATAL_PULL_BACKOFF // 60))
             if rc == 2:
                 # Свободных аккаунтов нет. У Кармана аккаунты возвращаются на
                 # НОЧНОМ сбросе (00:00 / 03:00 МСК), а не «каждые полчаса»:
@@ -838,6 +860,16 @@ def pull_account(switch, area: dict):
             # rc == 1 — это отказ или сеть, а НЕ «пул пуст» (пул пуст — это rc == 2
             # с честным текстом выше). Причина отказа напечатана строкой выше:
             # 21.11 сеть была убита прокси, а в журнале читалось «пул пуст».
+            # ⚠️ Пауза — короткая: отказ может быть сетевым и пройти сам. Но
+            # без паузы лечащий молочил бы одну и ту же причину каждые 15 секунд
+            # (живой случай 05.12).
+            _state["backoff"][area["slug"]] = {
+                "until": time.time() + PULL_REFUSAL_BACKOFF,
+                "why": "Карман ответил отказом — ждём %d мин" % (PULL_REFUSAL_BACKOFF // 60)}
+            save_cooldowns()
+            if rc == 4:
+                return rc, ("Карман %d раз подряд отдал негодный токен — ждём и "
+                            "пробуем снова" % MAX_PULL_TRIES)
             return rc, "Карман ответил отказом — причина в строке выше"
         rec = (switch.read_store(area["dir"]).get("records") or {}).get(switch.store_key(area["dir"])) or {}
         exp = int(rec.get("expiresAtMs") or 0)
@@ -1168,6 +1200,28 @@ def restart_area(slug: str) -> None:
 # хода был частью отправки «Продолжай» в сессию; без сообщений разбирать нечего.
 
 
+def rotate_local(switch, area: dict) -> tuple:
+    """Своя ротация: живой аккаунт из области, где владелец **не работает**.
+
+    ⚠️ Механика входа — **одна** (`minimax-switch.py`): мы её зовём, а не
+    переписываем. Это **последний довод**: сначала — пул Кармана.
+
+    Возвращает (ok, описание).
+    """
+    rotate = getattr(switch, "rotate_from_donor", None)
+    if rotate is None:
+        return False, ""
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            ok, why = rotate(Path(area["dir"]))
+    except Exception as exc:  # noqa: BLE001 — чужой сбой — не наш отказ
+        return False, "своя ротация не вышла: %s" % exc
+    for line in buf.getvalue().strip().splitlines():
+        log("%s: %s" % (area["title"], line))
+    return bool(ok), str(why or "")
+
+
 def renew(switch, area: dict, burst: list = None) -> tuple:
     """Поставить области новый аккаунт.
 
@@ -1204,15 +1258,23 @@ def renew(switch, area: dict, burst: list = None) -> tuple:
     was_logged_out = bool(login_lost(area["dir"]))
     rc, why = pull_account(switch, area)
     if rc != 0:
-        log("%s: %s — ждём, повторов не гоним" % (area["title"], why))
-        core = _core()
-        if core is not None:
-            try:
-                core.report("warn", "heal", "%s: %s — ждём, повторов не гоним"
-                            % (area["title"], why))
-            except Exception:  # noqa: BLE001
-                pass
-        return False, why
+        # ⚠️ Пул не дал ⇒ **своя ротация**: живой аккаунт из области, где
+        # владелец **не работает**. Это последний довод, но он **спасает
+        # работу**, когда пула нет (живой случай 05.12: очки кончились ночью,
+        # пул был недоступен — и работа встала намертво).
+        rot_ok, rot_why = rotate_local(switch, area)
+        if rot_ok:
+            rc, why = 0, rot_why
+        else:
+            log("%s: %s — ждём, повторов не гоним" % (area["title"], why))
+            core = _core()
+            if core is not None:
+                try:
+                    core.report("warn", "heal", "%s: %s — ждём, повторов не гоним"
+                                % (area["title"], why))
+                except Exception:  # noqa: BLE001
+                    pass
+            return False, why
     log("%s: аккаунт получен (%s)" % (area["title"], why))
     core = _core()
     if core is not None:
