@@ -58,6 +58,19 @@ now_ms = mtime.now_ms
 
 BIN = Path(r"C:\Users\valstan\bin")
 AREAS_ROOT = Path(os.environ.get("MINIMAX_AREAS_ROOT", r"C:\Users\valstan\.minimax-areas"))
+#: **Главный десктоп** — окно, в котором владелец работает сам (заказ владельца
+#: 05.12.2026: «пусть МиниГен обслуживает этот десктоп автоматически — продлевает
+#: аккаунты, меняет на новые, переавторизовывает»). Он **не область**: у него
+#: свой каталог данных и он запускается БЕЗ `--user-data-dir` (иначе single-
+#: instance lock схватит основной экземпляр). Но обслуживать его надо так же,
+#: как области, ⇒ он описан здесь тем же словарём, что и область, и добавлен
+#: в `areas()`. Переопределяется переменной окружения — на другой машине путь
+#: главного десктопа другой.
+MAIN_DIR = Path(os.environ.get("MINIMAX_MAIN_DIR") or (Path.home() / ".minimax"))
+MAIN_SLUG = "main"
+MAIN_TITLE = "МОЗГ (главный десктоп)"
+#: Рабочая папка главного десктопа (её открывает приложение при старте).
+MAIN_FOLDER = os.environ.get("MINIMAX_MAIN_FOLDER", r"D:\valstan\REPO\brain_matrica")
 CONFIG = BIN / "mcode-project-areas.json"
 NET_CONFIG = BIN / "minigen-net.json"
 MCODE = Path(os.environ.get("APPDATA", "")) / "npm" / "mcode.cmd"
@@ -539,6 +552,42 @@ def _int_or(value, default: int) -> int:
         return int(default)
 
 
+def main_area() -> dict:
+    """Главный десктоп как единица обслуживания.
+
+    ⚠️ Заказ владельца 05.12.2026: «пусть МиниГен меняет здесь в этом десктопе
+    аккаунты автоматически и бесшовно… обслуживал этот десктоп автоматически,
+    продлевая аккаунты, меняя их на новые неиспользованные… переавторизовывать
+    десктопы, чтобы программировать на них бесконечно».
+
+    Отличие от области: у него **свой** каталог данных (`~/.minimax`), он
+    запускается без `--user-data-dir`, и его нельзя «остановить и поднять
+    заново скриптом области» — перезапуск главного десктоп�� закрывает окно
+    владельца (см. `restart_main_desktop`).
+
+    Водитель — «Управление МиниГеном»: сторож сессий в нём смотрит, но
+    **действует только после смены аккаунта** («Продолжай» в сессии, упавшей
+    по очкам). Личные сессии владельца сторож не закрывает, не ротирует и не
+    оживляет — это личное окно, а не полоса флота.
+    """
+    return {
+        "slug": MAIN_SLUG,
+        "title": MAIN_TITLE,
+        "folder": MAIN_FOLDER,
+        # Раздел КАРМАНА, у которого МиниГен просит аккаунт для этого десктопа
+        # (заголовок X-MiniMax-Project) ⇒ расход идёт по проекту «Мозг».
+        "karman": "brain_matrica",
+        "autoheal": AUTOHEAL_ALWAYS,
+        "driver": DRIVER_AUTOMATON,
+        "launch": "tab",
+        "dir": MAIN_DIR,
+        "is_main": True,
+        #: Имя цели для `minimax-switch.py` (`pull main --apply`) — главный
+        #: десктоп лежит вне AREAS_ROOT, и каталога `p-main` там нет.
+        "area_arg": MAIN_SLUG,
+    }
+
+
 def areas() -> list:
     """Области из конфига проектов: slug, каталог данных, рабочая папка."""
     data = read_state(CONFIG)
@@ -572,6 +621,11 @@ def areas() -> list:
             "launch": str(p.get("launch") or "").strip().lower(),
             "dir": AREAS_ROOT / ("p-" + slug),
         })
+    # ⚠️ Главный десктоп — **после** областей: он тоже обслуживается, но его
+    # каталог данных не под `AREAS_ROOT`, и он запускается иначе (см.
+    # `main_area`). В списке он последний, чтобы порядок областей не менялся.
+    if MAIN_DIR.is_dir():
+        out.append(main_area())
     return out
 
 
@@ -860,9 +914,140 @@ def running_areas() -> set:
     # от перечисления процессов: он должен работать и там, где его нет.
     for slug in agent_run_areas():
         result.add("p-" + slug)
+    # ⚠️ Главный десктоп — **не область**: он запускается без
+    # `--user-data-dir`, поэтому в списке областей его нет. Но обслуживать его
+    # надо так же ⇒ в «работающих» он попадает под своим именем каталога
+    # данных (`.minimax`), иначе лечащий и сторож сессий его не видят.
+    if main_desktop_running():
+        result.add(MAIN_DIR.name)
     _RUNNING_CACHE["ts"] = now
     _RUNNING_CACHE["set"] = set(result)
     return set(result)
+
+
+# ───────────────────────────────────── главный десктоп (обслуживание)
+
+_MAIN_PROC_CACHE = {"ts": 0.0, "ids": [], "main_pid": 0}
+MAIN_PROC_TTL = 20.0
+#: Программа MiniMax Code (тот же .exe, что и у областей).
+MAIN_EXE = Path(os.environ.get(
+    "MINIMAX_MAIN_EXE",
+    r"C:\Users\valstan\AppData\Local\Programs\MiniMax Code\MiniMax Code.exe"))
+
+
+def main_desktop_processes() -> list:
+    """PID'ы процессов главного десктопа.
+
+    ⚠️ Отличие от области: у главного десктопа **нет** `--user-data-dir` в
+    `.minimax-areas` ⇒ отсекаем по этой подстроке, а не ищем свою. В списке
+    попадают и дочерние процессы (renderer/gpu/crashpad) — это нужно для
+    добивания дерева при перезапуске.
+    """
+    now = time.time()
+    if now - _MAIN_PROC_CACHE["ts"] < MAIN_PROC_TTL:
+        return list(_MAIN_PROC_CACHE["ids"])
+    # ⚠️ ОДИН вызов PowerShell на проверку: сторож сессий ходит каждые ~10 с,
+    # а лишние PowerShell-процессы — это и мигающие окна, и нагрузка
+    # (урок 23.11). Поэтому в одном запросе собираем и PID'ы, и признак
+    # «главный процесс» (`--type=` ⇒ дочерний).
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='MiniMax Code.exe'\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine -notmatch 'minimax-areas' } | "
+        "ForEach-Object { if ($_.CommandLine -match '--type=') { \"$($_.ProcessId)`tchild\" } "
+        "else { \"$($_.ProcessId)`tmain\" } }"
+    )
+    ids: list = []
+    main_pid = 0
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True, text=True, timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        for line in (out.stdout or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split("\t")
+            if parts[0].strip().isdigit():
+                pid = int(parts[0].strip())
+                ids.append(pid)
+                if len(parts) > 1 and parts[1].strip() == "main" and not main_pid:
+                    main_pid = pid
+    except Exception:  # noqa: BLE001 — перечисление процессов не вышло
+        ids = []
+    _MAIN_PROC_CACHE["ts"] = now
+    _MAIN_PROC_CACHE["ids"] = ids
+    _MAIN_PROC_CACHE["main_pid"] = main_pid
+    return list(ids)
+
+
+def main_desktop_running() -> bool:
+    """Жив ли главный десктоп (окно владельца)."""
+    return bool(main_desktop_processes())
+
+
+def kill_main_desktop() -> int:
+    """Добить дерево процессов главного десктопа (главный + дети)."""
+    ids = main_desktop_processes()
+    for pid in ids:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                       capture_output=True, text=True, errors="replace", timeout=90,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return len(ids)
+
+
+def wait_main_desktop_stopped(timeout: int = 40) -> bool:
+    """Ушёл ли главный десктоп на самом деле."""
+    deadline = time.time() + timeout
+    while True:
+        _MAIN_PROC_CACHE["ts"] = 0.0
+        if not main_desktop_processes():
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(2)
+
+
+def start_main_desktop() -> bool:
+    """Поднять главный десктоп (если он уже жив — ничего не делаем)."""
+    if main_desktop_running():
+        return True
+    if not MAIN_EXE.exists():
+        return False
+    args = [str(MAIN_EXE)]
+    if MAIN_FOLDER and Path(MAIN_FOLDER).is_dir():
+        args.append(MAIN_FOLDER)
+    try:
+        subprocess.Popen(args, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    except Exception:  # noqa: BLE001
+        return False
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        _MAIN_PROC_CACHE["ts"] = 0.0
+        if main_desktop_running():
+            return True
+        time.sleep(2)
+    return False
+
+
+def restart_main_desktop() -> bool:
+    """Перезапуск главного десктопа: закрыть окно → поднять заново.
+
+    ⚠️ Это **окно владельца**: перезапуск закрывает то, в котором он работает.
+    Поэтому его делают только когда иначе нельзя — вход в десктоп потерян,
+    а новый токен ему некуда положить (иначе рантайм подхватывает новый токен
+    сам, без перезапуска — «бесшовная» подмена).
+
+    Возвращает True, если окно поднялось.
+    """
+    if not main_desktop_running():
+        return False
+    kill_main_desktop()
+    if not wait_main_desktop_stopped(40):
+        return False
+    time.sleep(3)
+    return start_main_desktop()
 
 
 # ────────────────────────────────────────────────────────── база рантайма

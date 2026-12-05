@@ -62,6 +62,13 @@ if str(_HERE) not in sys.path:
 import minigen_time as mtime  # noqa: E402
 
 AREAS_ROOT = Path(os.environ.get("MINIMAX_AREAS_ROOT", r"C:\Users\valstan\.minimax-areas"))
+#: **Главный десктоп** — окно владельца (не область: свой каталог данных, запуск
+#: без `--user-data-dir`). Заказ владельца 05.12.2026: МиниГен обслуживает и его
+#: — берёт аккаунт у КАРМАНА, ставит вход, переавторизовывает. Имя «main»
+#: принимается в командах (`pull main --apply`) рядом с именами областей.
+MAIN_DIR = Path(os.environ.get("MINIMAX_MAIN_DIR") or (Path.home() / ".minimax"))
+MAIN_SLUG = "main"
+MAIN_PROJECT = "brain_matrica"
 PROJECTS_JSON = Path(os.environ.get("MINIMAX_PROJECTS_JSON", r"C:\Users\valstan\bin\mcode-project-areas.json"))
 SECRETS_ENV = Path(os.environ.get("MINIMAX_SECRETS_ENV", str(Path.home() / ".brain_matrica" / "secrets.env")))
 
@@ -252,17 +259,49 @@ def area_titles() -> dict:
     try:
         data = json.loads(PROJECTS_JSON.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
-    return {p["slug"]: p.get("title", p["slug"]) for p in data.get("projects", [])}
+        data = {}
+    titles = {p["slug"]: p.get("title", p["slug"]) for p in data.get("projects", [])}
+    titles.setdefault(MAIN_SLUG, "МОЗГ (главный десктоп)")
+    return titles
+
+
+def resolve_area(name: str) -> Path:
+    """Имя области → её каталог данных.
+
+    ⚠️ Принимаются: `p-<slug>` (область), `main` (главный десктоп) и
+    **абсолютный путь** (главный десктоп лежит вне `AREAS_ROOT`, и его нельзя
+    назвать `p-...`: такого каталога в `AREAS_ROOT` нет).
+    """
+    raw = str(name or "").strip()
+    if not raw:
+        return AREAS_ROOT / raw
+    if raw == MAIN_SLUG:
+        return MAIN_DIR
+    cand = Path(raw)
+    if cand.is_absolute():
+        return cand
+    return AREAS_ROOT / raw
+
+
+def is_main_area(area: Path) -> bool:
+    """Это главный десктоп, а не область?"""
+    try:
+        return Path(area).resolve() == MAIN_DIR.resolve()
+    except OSError:
+        return Path(area).name == MAIN_DIR.name
 
 
 def list_areas() -> list:
     out = []
-    if not AREAS_ROOT.exists():
-        return out
-    for area in sorted(AREAS_ROOT.iterdir()):
-        if area.is_dir() and store_path(area).exists():
-            out.append(area)
+    if AREAS_ROOT.exists():
+        for area in sorted(AREAS_ROOT.iterdir()):
+            if area.is_dir() and store_path(area).exists():
+                out.append(area)
+    # ⚠️ Главный десктоп — не область (лежит вне AREAS_ROOT), но он тоже
+    # обслуживается ⇒ в инвентаре он должен быть, иначе «кто занял этот
+    # токен» его не увидит.
+    if MAIN_DIR.is_dir() and store_path(MAIN_DIR).exists() and MAIN_DIR not in out:
+        out.append(MAIN_DIR)
     return out
 
 
@@ -297,9 +336,36 @@ def running_areas() -> set:
                 found.add(line)
     except Exception:  # noqa: BLE001
         pass
+    # ⚠️ Главный десктоп: у него нет `--user-data-dir` с `minimax-areas`, он
+    # запускается обычным способом ⇒ в список областей по процессам он не
+    # попадает. Добавляем по имени его каталога данных (`.minimax`), чтобы
+    # «работает» означало и его.
+    if _main_desktop_alive():
+        found.add(MAIN_DIR.name)
     _RUNNING_CACHE["ts"] = now
     _RUNNING_CACHE["set"] = found
     return found
+
+
+def _main_desktop_alive() -> bool:
+    """Жив ли главный десктоп (окно владельца) — без импорта ядра МиниГена."""
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='MiniMax Code.exe'\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine -notmatch 'minimax-areas' } | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True, text=True, timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    for line in (out.stdout or "").splitlines():
+        if line.strip().isdigit():
+            return True
+    return False
 
 
 def live_record(area: Path):
@@ -332,7 +398,9 @@ def account_state(area: Path, running: set = None) -> dict:
     meta = read_meta(area)
     app = read_app_state(area)
     app_status = app.get("status") or ""
-    slug = area.name.replace("p-", "")
+    # ⚠️ Главный десктоп: имя каталога данных у него `.minimax`, а не `p-...`
+    # ⇒ для отчётов и панели у него своё имя — `main`.
+    slug = MAIN_SLUG if is_main_area(area) else area.name.replace("p-", "")
     st = {
         "area": area.name,
         "slug": slug,
@@ -576,7 +644,12 @@ def area_project(area: Path) -> str:
     Раньше здесь было отрезание префикса `p-` (p-brain → brain) — из-за
     этого Карман видел все расходы под одним проектом. Теперь имя раздела
     берётся из конфига областей, и у каждого проекта оно своё.
+
+    ⚠️ Главный десктоп — не область: его раздел в КАРМАНе (`brain_matrica`,
+    «Мозг»), иначе расход по главному окну шёл бы в чужой проект.
     """
+    if is_main_area(area):
+        return MAIN_PROJECT
     slug = area.name[2:] if area.name.startswith("p-") else area.name
     return karman_projects().get(slug, slug)
 
@@ -722,7 +795,7 @@ def cmd_best(args) -> int:
 
 
 def cmd_install(args) -> int:
-    area = AREAS_ROOT / args.area
+    area = resolve_area(args.area)
     if not area.exists():
         print("нет области %s" % area, file=sys.stderr)
         return 1
@@ -748,8 +821,8 @@ def cmd_install(args) -> int:
 
 
 def cmd_move(args) -> int:
-    src = AREAS_ROOT / args.src
-    dst = AREAS_ROOT / args.dst
+    src = resolve_area(args.src)
+    dst = resolve_area(args.dst)
     for a in (src, dst):
         if not a.exists():
             print("нет области %s" % a, file=sys.stderr)
@@ -788,7 +861,7 @@ def cmd_pull(args) -> int:
     ответил: «никаких refresh, работаем на access до отказа»), токены обратно не
     возвращаем — учёт, статистика и ротация в зоне Кармана.
     """
-    area = AREAS_ROOT / args.area
+    area = resolve_area(args.area)
     if not area.exists():
         print("нет области %s" % area, file=sys.stderr)
         return 1
