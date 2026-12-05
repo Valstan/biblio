@@ -18,12 +18,19 @@
 """
 
 import importlib.util
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+
+#: Каталог данных главного десктопа — **временный**: проверка не должна зависеть
+#: от машины (на CI этого каталога нет) и не должна трогать живое состояние.
+_TMP_MAIN = tempfile.mkdtemp(prefix="minigen-main-test-")
+os.environ["MINIMAX_MAIN_DIR"] = _TMP_MAIN
 
 
 def _load(name, file):
@@ -66,6 +73,12 @@ def test_switch_resolves_main():
     assert switch.is_main_area(core.AREAS_ROOT / "p-brain2") is False
     # Проект для Кармана у главного десктопа — «Мозг», а не «main».
     assert switch.area_project(core.MAIN_DIR) == "brain_matrica"
+
+
+def test_main_dir_is_configurable():
+    """Каталог главного десктопа задаётся переменной окружения (машина — одна, но путь — её)."""
+    assert str(core.MAIN_DIR) == _TMP_MAIN
+    assert os.environ["MINIMAX_MAIN_DIR"] == _TMP_MAIN
 
 
 def test_healer_watches_main():
