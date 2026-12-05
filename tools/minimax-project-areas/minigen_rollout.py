@@ -773,7 +773,6 @@ def daemon_pids_from_journal() -> list[int]:
 
 def stop_daemons() -> int:
     """Остановить демонов — и тех, кого WMI не видит.
-
     ⚠️ Живой случай 24.11: демоны, поднятые с повышенными правами, WMI не
     показывает ⇒ обычная остановка их пропускала, а новый надзиратель (с
     правами пониже) считал, что демонов нет, и поднимал **вторые** копии
@@ -807,6 +806,68 @@ def stop_daemons() -> int:
         if terminate_pid(pid):
             stopped += 1
             print("   остановлен демон (pid %d)" % pid)
+    return stopped
+
+
+# ────────────────────────────────────────────── рабочие процессы полос смены
+
+#: Скрипты полос смены (каждая — долгоживущий рабочий процесс).
+LANE_SCRIPTS = ("minigen-night-carousel.py", "sarafan-night-carousel.py",
+                "matrica-night-carousel.py")
+
+
+def lane_processes() -> list[tuple[int, str]]:
+    """Живые процессы полос смены: (pid, командная строка)."""
+    ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+          "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+          "Where-Object { $_.CommandLine -like '*night-carousel.py*' } | "
+          "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }")
+    res = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                         capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", timeout=60,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    out: list[tuple[int, str]] = []
+    for line in (res.stdout or "").splitlines():
+        line = line.strip()
+        if "|" not in line:
+            continue
+        pid_text, _, cmd = line.partition("|")
+        try:
+            pid = int(pid_text.strip())
+        except ValueError:
+            continue
+        out.append((pid, cmd.strip()))
+    return out
+
+
+def lane_workers_to_stop(processes: list[tuple[int, str]]) -> list[int]:
+    """Какие процессы полос надо остановить, чтобы правка **доехала**.
+
+    ⚠️ Живой случай 05.12: полоса смены — **долгоживущий** процесс (её
+    поднимает смотритель, только если она не жива). Раскатка меняла файлы, но
+    полоса продолжала работать на **старом** коде ⇒ правка не действовала:
+    окна от `gh` и поток запросов остались, хотя код на диске был новый.
+
+    Одноразовые проходы (`--once`) и отчёты (`--status`) не трогаем: они и
+    так короткие.
+    """
+    pids: list[int] = []
+    for pid, cmd in processes:
+        if not any(name in cmd for name in LANE_SCRIPTS):
+            continue
+        if "--once" in cmd or "--status" in cmd:
+            continue
+        pids.append(pid)
+    return pids
+
+
+def stop_lane_workers() -> int:
+    """Остановить рабочие процессы полос смены (их поднимет смотритель)."""
+    stopped = 0
+    for pid in lane_workers_to_stop(lane_processes()):
+        if terminate_pid(pid):
+            stopped += 1
+            print("   остановлена полоса (pid %d)" % pid)
     return stopped
 
 
@@ -1279,6 +1340,13 @@ def main() -> int:
     if not stopped_daemons:
         print("   демонов не было (или их не видно)")
     time.sleep(6)
+
+    print("--- остановка полос смены (иначе они продолжат работу на старом коде) ---")
+    # ⚠️ Живой случай 05.12: полоса — долгоживущий процесс, и раскатка его не
+    # трогала ⇒ правка оставалась на диске, а работа шла на старом коде.
+    stopped_lanes = stop_lane_workers()
+    if not stopped_lanes:
+        print("   полос не было (или их не видно)")
 
     print("--- фоновые менеджеры программы (старые и установленный) ---")
     # Раскатка ставит новую программу — старый её экземпляр (и копии из дерева
