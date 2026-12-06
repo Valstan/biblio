@@ -168,6 +168,56 @@ def process_snapshot(fresh: bool = False) -> dict:
     return out
 
 
+#: Точечный запрос процессов по именам — **быстро**: не вся машина, а только
+#: нужные имена.
+#:
+#: ⚠️ Живой случай 05.12: «живой десктоп» (промт КАРМАНА #511) опирался на
+#: общий снимок машины (`process_snapshot`) — тот берёт **все** процессы и
+#: перф-счётчики, отвечает 10+ секунд, а при неудаче возвращает пусто. Десктоп
+#: при этом **пропадал из снимка молча**: владелец видел «открытых десктопов
+#: нет», хотя его окно было на экране. Отдельный запрос по имени — это
+#: «сразу», и он не тянет за собой весь снимок машины.
+_PS_BY_NAME = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$procs = @()
+foreach ($n in @(%s)) {
+  Get-CimInstance Win32_Process -Filter "Name='$n'" | ForEach-Object {
+    $procs += [pscustomobject]@{
+      pid = [int]$_.ProcessId
+      ppid = [int]$_.ParentProcessId
+      name = $_.Name
+      cmd = [string]$_.CommandLine
+      ram = [int]($_.WorkingSetSize / 1MB)
+    }
+  }
+}
+[pscustomobject]@{ procs = @($procs) } | ConvertTo-Json -Depth 3 -Compress
+"""
+
+
+def processes_by_name(names, timeout: int = 20) -> tuple:
+    """Процессы по именам — **точечный** запрос (быстро, без всей машины).
+
+    Возвращает `(процессы, ошибка)`.
+
+    ⚠️ Ошибка — это **не пустой список молча**: «таких процессов нет» и
+    «спросить не удалось» — разные вещи, и путать их нельзя. Иначе сломанный
+    запрос выглядит как «десктопов нет» (живой случай 05.12).
+    """
+    wanted = [str(name or "").replace("'", "''") for name in (names or [])]
+    wanted = [name for name in wanted if name]
+    if not wanted:
+        return [], "не названы процессы"
+    script = _PS_BY_NAME % ", ".join("'%s'" % name for name in wanted)
+    data = _run_powershell(script, timeout=timeout)
+    if not data:
+        return [], "PowerShell не ответил (или ответ пустой)"
+    procs = data.get("procs") or []
+    if isinstance(procs, dict):
+        procs = [procs]
+    return [proc for proc in procs if isinstance(proc, dict)], ""
+
+
 def ram_of_pid(procs: list, pid: int) -> int:
     """Сколько памяти ест процесс (МБ); 0 — процесса нет или он не найден."""
     try:

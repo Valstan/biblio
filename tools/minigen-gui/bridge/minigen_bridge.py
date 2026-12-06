@@ -1051,10 +1051,21 @@ class Bridge:
     def _ps_script(self, name: str) -> Path:
         return self.core.BIN / name
 
+    def _is_main(self, slug: str) -> bool:
+        """Главный десктоп (`main`) — не область: свой запуск, свой каталог."""
+        return str(slug or "").strip().lower() == str(getattr(self.core, "MAIN_SLUG", "main"))
+
     def cmd_start(self, args: dict[str, Any]) -> dict[str, Any]:
         slug = str(args.get("slug") or "")
         if not slug:
             return {"error": "не указана область"}
+        # ⚠️ Главный десктоп запускается НЕ скриптом области (у него нет
+        # `--user-data-dir` в `.minimax-areas`), а как обычное окно программы.
+        if self._is_main(slug):
+            started = bool(self.core.start_main_desktop())
+            self.core.log("Панель «МиниГен»: главный десктоп — старт%s" % (
+                " (окно поднялось)" if started else " (окно не поднялось)"))
+            return {"ok": started, "started": started, "out": "", "err": ""}
         script = self._ps_script("mcode-project-start.ps1")
         if not script.is_file():
             return {"error": "нет скрипта запуска: %s" % script}
@@ -1073,6 +1084,14 @@ class Bridge:
         slug = str(args.get("slug") or "")
         if not slug:
             return {"error": "не указана область"}
+        # ⚠️ Главный десктоп: стоп-скрипт области его не трогает (нет
+        # `--user-data-dir` с `p-<slug>`) ⇒ останавливаем его сами.
+        if self._is_main(slug):
+            killed = int(self.core.kill_main_desktop())
+            stopped = bool(self.core.wait_main_desktop_stopped(30))
+            self.core.log("Панель «МиниГен»: главный десктоп — стоп%s" % (
+                "" if stopped else " (НЕ ушёл!)"))
+            return {"ok": stopped, "killed": killed, "out": "", "err": ""}
         script = self._ps_script("mcode-project-stop.ps1")
         if not script.is_file():
             return {"error": "нет скрипта остановки: %s" % script}
@@ -1094,6 +1113,11 @@ class Bridge:
         slug = str(args.get("slug") or "")
         if not slug or not self.mods.get("autheal"):
             return {"error": "нечем перезапускать"}
+        if self._is_main(slug):
+            running = bool(self.core.restart_main_desktop())
+            self.core.log("Панель «МиниГен»: главный десктоп — перезапуск%s" % (
+                "" if running else " (не поднялся)"))
+            return {"ok": running, "running": running}
         self.mods["autheal"].restart_area(slug)
         running = bool(self.mods["autheal"].area_process_ids(slug))
         self.core.log("Панель «МиниГен»: десктоп %s — перезапуск%s" % (
@@ -1105,7 +1129,10 @@ class Bridge:
         switch = self.core.BIN / "minimax-switch.py"
         if not switch.is_file():
             return {"error": "нет %s" % switch}
-        res = _run([sys.executable, str(switch), "pull", "p-" + slug, "--apply"],
+        # ⚠️ Цель для `pull`: у области это `p-<slug>`, у главного десктопа —
+        # `main` (он лежит вне каталога областей).
+        target = "main" if self._is_main(slug) else "p-" + slug
+        res = _run([sys.executable, str(switch), "pull", target, "--apply"],
                    timeout=300)
         self.core.log("Панель «МиниГен»: область %s — новый вход (токен)" % slug)
         return {"ok": res["ok"], "out": res["out"], "err": res["err"]}
@@ -3656,6 +3683,11 @@ class Bridge:
         sections: dict[str, str] = {}
         for area in areas:
             slug = str(area.get("slug") or "")
+            # ⚠️ Главный десктоп (окно владельца) — не полоса: его раздел
+            # КАРМАНА совпадает с разделом области «МОЗГ», и в списке разделов
+            # он показался бы дважды.
+            if area.get("is_main"):
+                continue
             name = self._day_section(area, store)
             if slug and name:
                 sections[slug] = name
@@ -4378,6 +4410,10 @@ class Bridge:
         except Exception:  # noqa: BLE001
             return out
         for area in areas:
+            # ⚠️ Главный десктоп — личное окно владельца: промты флота в него
+            # не отдаём (у него свой раздел «Мозг» и живые личные сессии).
+            if area.get("is_main"):
+                continue
             busy = False
             try:
                 for verdict in state.session_verdicts(self.mods, area) or []:

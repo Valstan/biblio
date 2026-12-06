@@ -89,12 +89,54 @@ SUBS_LOG = Path(os.environ.get("LOCALAPPDATA", "")) / "Happ" / "logs" / "subscri
 # ⚠️ 23.11: порты в тоннеле были перееханы на 13090/13091, а и МиниГен, и
 # скрипты владельца ждали 11080/11081 ⇒ «резерв» не поднимался НИКОГДА, и при
 # смерти Happ все области MiniMax оставались без сети.
+# ⚠️ 05.12 (живой случай): резерв не поднимался **никогда** — и по двум
+# причинам сразу:
+#   * путь к ядру был устаревший (`vpn\xray26327\xtunnel.exe`), а ядро лежит
+#     прямо в `vpn\` (так его и поднимает скрипт владельца `vpn\start-tunnel.ps1`);
+#   * ядро — это **Xray**, а ему нужна подкоманда: `run -c <конфиг>`, а не
+#     `-config <конфиг>`. Со старыми аргументами он печатает справку и выходит.
+# Теперь путь ищется по списку (первый — где ядро лежит сейчас), запуск —
+# теми же аргументами, что у скрипта владельца.
 RESERVE_DIR = Path(r"C:\Users\valstan\vpn")
-RESERVE_XRAY = RESERVE_DIR / "xray26327" / "xtunnel.exe"
+#: Где искать своё ядро тоннеля: сначала где оно лежит у владельца, потом
+#: прежняя раскладка (на случай, если тоннель вернут в подпапку).
+RESERVE_XRAY_CANDIDATES = (
+    RESERVE_DIR / "xtunnel.exe",
+    RESERVE_DIR / "xray26327" / "xtunnel.exe",
+)
+#: Как звать ядро: Xray требует подкоманду `run` и `-c <конфиг>`.
+RESERVE_RUN_ARGS = ("run", "-c")
 RESERVE_CONFIG = RESERVE_DIR / "config.json"
 RESERVE_UPSTREAMS = RESERVE_DIR / "upstreams"   # набор реальных апстримов (*.json)
 RESERVE_SOCKS_PORT = 11080
 RESERVE_HTTP_PORT = 11081
+
+
+def reserve_xray() -> Path | None:
+    """Путь к своему ядру тоннеля (`None` — ядра нет).
+
+    ⚠️ Ищем **по списку**, а не по одному жёсткому пути: раскладка папки
+    владельца менялась (`vpn\\xtunnel.exe` → `vpn\\xray26327\\xtunnel.exe` →
+    обратно), и жёсткий путь ронял резерв молча — «нет своего тоннеля» в
+    журнале каждые три минуты. Переопределение — переменной окружения
+    `MINIMAX_RESERVE_XRAY` (для машин с другой раскладкой).
+    """
+    override = os.environ.get("MINIMAX_RESERVE_XRAY", "").strip()
+    if override:
+        path = Path(override)
+        return path if path.is_file() else None
+    for candidate in RESERVE_XRAY_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def reserve_xray_hint() -> str:
+    """Что искали (для честного сообщения)."""
+    override = os.environ.get("MINIMAX_RESERVE_XRAY", "").strip()
+    if override:
+        return override
+    return ", ".join(str(path) for path in RESERVE_XRAY_CANDIDATES)
 
 RECOVER_COOLDOWN = 600      # секунд между попытками восстановления
 # Негодный сервер Happ возвращается в список через 6 ч (нода могла подняться).
@@ -705,8 +747,8 @@ def rotate_reserve() -> dict:
     upstreams = sorted(RESERVE_UPSTREAMS.glob("*.json")) if RESERVE_UPSTREAMS.is_dir() else []
     if not upstreams:
         return {"ok": False, "why": "нет набора апстримов (%s)" % RESERVE_UPSTREAMS}
-    if not RESERVE_XRAY.is_file():
-        return {"ok": False, "why": "нет своего xray (%s)" % RESERVE_XRAY}
+    if reserve_xray() is None:
+        return {"ok": False, "why": "нет своего xray (%s)" % reserve_xray_hint()}
     for alt in upstreams:
         try:
             shutil.copy2(alt, RESERVE_CONFIG)
@@ -735,8 +777,15 @@ def _restart_reserve_tunnel() -> None:
                    capture_output=True, text=True, timeout=60,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     time.sleep(2)
+    exe = reserve_xray()
+    if exe is None:
+        core.log("СЕТЬ: свой тоннель не запустился: нет ядра (%s)" % reserve_xray_hint())
+        return
     try:
-        subprocess.Popen([str(RESERVE_XRAY), "-config", str(RESERVE_CONFIG)],
+        # ⚠️ 05.12: Xray требует подкоманду: `run -c <конфиг>` (так же, как в
+        # `vpn\start-tunnel.ps1` владельца). Со старыми аргументами (`-config`)
+        # ядро печатало справку и выходило ⇒ резерв «не поднимался».
+        subprocess.Popen([str(exe)] + list(RESERVE_RUN_ARGS) + [str(RESERVE_CONFIG)],
                          cwd=str(RESERVE_DIR), stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -769,8 +818,8 @@ def ensure_reserve() -> dict:
     """
     if port_listening(RESERVE_HTTP_PORT):
         return {"ok": True, "why": "резерв уже слушает %d" % RESERVE_HTTP_PORT}
-    if not RESERVE_XRAY.is_file() or not RESERVE_CONFIG.is_file():
-        return {"ok": False, "why": "нет своего тоннеля (%s)" % RESERVE_XRAY}
+    if reserve_xray() is None or not RESERVE_CONFIG.is_file():
+        return {"ok": False, "why": "нет своего тоннеля (%s)" % reserve_xray_hint()}
     core.log("СЕТЬ: резерв (%d) не слушает — поднимаю свой тоннель" % RESERVE_HTTP_PORT)
     _restart_reserve_tunnel()
     if _wait_port(RESERVE_HTTP_PORT, 30):

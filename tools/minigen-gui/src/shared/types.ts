@@ -434,11 +434,25 @@ export interface DesktopArea {
   sessions: SessionVerdict[]
 }
 
+/** Как прошёл поиск живых десктопов — мост отвечает честно. */
+export interface DesktopScan {
+  /** Удалось ли узнать **сейчас**. */
+  ok: boolean
+  /** Причина неудачи (пусто — всё в порядке). */
+  why: string
+  /** Список прошлый: запрос не удался, десктоп мог и не закрыться. */
+  stale: boolean
+  /** Идёт ли запрос прямо сейчас. */
+  scanning: boolean
+}
+
 /** Снимок «живого десктопа» (ответ моста `desktop.discover`). */
 export interface DesktopSnapshot {
   areas: DesktopArea[]
   /** Области, где MiniMax Code запущен **сейчас**. */
   desktops: DesktopArea[]
+  /** Как прошёл поиск десктопов (неудача — с причиной). */
+  scan?: DesktopScan
   /** Где программа ищет области. */
   root: string
   /** Откуда взялся список — словами (для окна и для отчёта). */

@@ -111,6 +111,13 @@ POOL_EMPTY_BACKOFF = 600 # Карман ответил «свободных ак
                           # нужен, чтобы поймать момент, когда владелец добавит аккаунты вручную.
 BURST_WINDOW = 180         # окно подсчёта «активационной лавины», сек
 BURST_LIMIT = 5            # столько аккаунтов на проект за окно ⇒ аларм и стоп
+# ⚠️ Паузы на **фатальные** причины (живой случай 05.12: очки кончились ночью,
+# у Кармана не было адреса или токена — и лечащий молотил одну и ту же причину
+# 20+ раз за 10 минут, а владелец узнал об этом только из журнала).
+FATAL_PULL_BACKOFF = 1800  # нет адреса или токена Кармана — ждём полчаса (сам не
+                            # починится: нужен ключ владельца).
+PULL_REFUSAL_BACKOFF = 300 # отказ Кармана (не «пул пуст») — короткая пауза, чтобы
+                            # не молочить одну и ту же причину.
 LIVE_SWITCH = True       # смена аккаунта без перезапуска десктопа (заказ владельца)
 ACTIVATE_TIMEOUT = 150     # сколько ждём, пока десктоп поднимется и войдёт
 ACTIVATION_POLL = 5        # шаг опроса состояния десктопа, сек
@@ -369,7 +376,7 @@ def _fmt(ms) -> str:
 # ────────────────────────────────────────────────────────── области
 
 def all_areas() -> list:
-    """Все проектные области из конфига с их флагами."""
+    """Все проектные области из конфига с их флагами + главный десктоп."""
     out = []
     for p in config().get("projects", []):
         slug = p["slug"]
@@ -381,6 +388,19 @@ def all_areas() -> list:
             "autoheal": bool(p.get("autoheal")),
             "dir": AREAS_ROOT / ("p-" + slug),
         })
+    # ⚠️ **Главный десктоп** (заказ владельца 05.12.2026): «пусть МиниГен
+    # обслуживает этот десктоп автоматически — продлевает аккаунты, меняет на
+    # новые неиспользованные, переавторизовывает, чтобы программировать бесконечно».
+    # Он не область (свой каталог данных, запуск без `--user-data-dir`), но
+    # обслуживается теми же руками ⇒ единица обслуживания со словом «main».
+    core = _core()
+    if core is not None:
+        try:
+            main = core.main_area()
+            if Path(main["dir"]).is_dir():
+                out.append(main)
+        except Exception:  # noqa: BLE001 — ядро сломано: главный просто не виден
+            pass
     return out
 
 
@@ -665,8 +685,29 @@ def token_expiry_ms(area_dir: Path) -> int:
     return exp
 
 
+def is_main_dir(area_dir: Path) -> bool:
+    """Это каталог данных главного десктопа (а не области)?"""
+    core = _core()
+    if core is None:
+        return False
+    try:
+        return Path(area_dir).resolve() == Path(core.MAIN_DIR).resolve()
+    except OSError:
+        return Path(area_dir).name == Path(core.MAIN_DIR).name
+
+
 def our_account(area_dir: Path) -> bool:
-    """Есть ли у области аккаунт, выданный Карманом (значит, его можно переавторизовать)."""
+    """Есть ли у области аккаунт, выданный Карманом (значит, его можно переавторизовать).
+
+    ⚠️ **Главный десктоп — всегда «наш»** (заказ владельца 05.12.2026:
+    «пусть МиниГен обслуживает этот десктоп автоматически… меняя их на новые
+    неиспользованные… переавторизовывать десктопы, чтобы программировать на них
+    бесконечно»). Пока в главном десктопе личный вход владельца, он всё равно
+    обслуживается: когда очки кончатся или вход пропадёт, МиниГен берёт
+    аккаунт у Кармана и переавторизовывает десктоп.
+    """
+    if is_main_dir(area_dir):
+        return True
     switch = load_switch()
     try:
         meta = switch.read_meta(area_dir) or {}
@@ -806,7 +847,10 @@ def pull_account(switch, area: dict):
     Возвращает (rc, описание). rc = 0 — аккаунт стоит и годен.
     """
     for attempt in range(1, MAX_PULL_TRIES + 1):
-        args = argparse.Namespace(area="p-" + area["slug"], apply=True, note=True)
+        # ⚠️ Цель для `minimax-switch.py`: у области это `p-<slug>`, у главного
+        # десктопа — `main` (он лежит вне AREAS_ROOT, каталога `p-main` нет).
+        target = area.get("area_arg") or ("p-" + area["slug"])
+        args = argparse.Namespace(area=target, apply=True, note=True)
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
@@ -816,6 +860,21 @@ def pull_account(switch, area: dict):
         for line in buf.getvalue().strip().splitlines():
             log("%s: %s" % (area["title"], line))
         if rc != 0:
+            if rc == 5:
+                # ⚠️ **Фатальная причина**: у Кармана нет адреса или токена.
+                # Повторять бессмысленно (живой случай 05.12: 20+ попыток за
+                # 10 минут с одной и той же причиной) ⇒ длинная пауза, и
+                # владельцу говорим прямо: нужен ключ.
+                #
+                # ⚠️ Код 4 **уже занят** («Карман N раз подряд отдал негодный
+                # токен»): путать их нельзя — у первого причина фатальная, у
+                # второго пул просто не выдал живого.
+                _state["backoff"][area["slug"]] = {
+                    "until": time.time() + FATAL_PULL_BACKOFF,
+                    "why": "у Кармана нет адреса или токена — нужен ключ (вход владельца)"}
+                save_cooldowns()
+                return rc, ("у Кармана нет адреса или токена — нужен ключ; "
+                            "ждём %d мин" % (FATAL_PULL_BACKOFF // 60))
             if rc == 2:
                 # Свободных аккаунтов нет. У Кармана аккаунты возвращаются на
                 # НОЧНОМ сбросе (00:00 / 03:00 МСК), а не «каждые полчаса»:
@@ -838,6 +897,16 @@ def pull_account(switch, area: dict):
             # rc == 1 — это отказ или сеть, а НЕ «пул пуст» (пул пуст — это rc == 2
             # с честным текстом выше). Причина отказа напечатана строкой выше:
             # 21.11 сеть была убита прокси, а в журнале читалось «пул пуст».
+            # ⚠️ Пауза — короткая: отказ может быть сетевым и пройти сам. Но
+            # без паузы лечащий молочил бы одну и ту же причину каждые 15 секунд
+            # (живой случай 05.12).
+            _state["backoff"][area["slug"]] = {
+                "until": time.time() + PULL_REFUSAL_BACKOFF,
+                "why": "Карман ответил отказом — ждём %d мин" % (PULL_REFUSAL_BACKOFF // 60)}
+            save_cooldowns()
+            if rc == 4:
+                return rc, ("Карман %d раз подряд отдал негодный токен — ждём и "
+                            "пробуем снова" % MAX_PULL_TRIES)
             return rc, "Карман ответил отказом — причина в строке выше"
         rec = (switch.read_store(area["dir"]).get("records") or {}).get(switch.store_key(area["dir"])) or {}
         exp = int(rec.get("expiresAtMs") or 0)
@@ -1031,13 +1100,61 @@ def claim_bonus(switch, area_dir: Path) -> str:
         body.get("claim_result", "?"), status, cell.get("day_no"), cell.get("status"), cell.get("points"))
 
 
+def extend_account(switch, area: dict) -> bool:
+    """Продлить аккаунт дневным бонусом — вместо нового аккаунта из пула.
+
+    ⚠️ Заказ владельца (05.12.2026): «обслуживал этот десктоп автоматически
+    **продлевая аккаунты** минимакса, **меняя их на новые, неиспользованные**»
+    ⇒ порядок: сначала продлить (это бесплатно — пул Кармана не тратится),
+    и только если продление не вышло — брать следующий аккаунт.
+
+    Claim идемпотентен по суткам: повтор вернёт «уже получено» без очков.
+    Продлённым считаем только то, что панель подтвердила: клетка «сегодня»
+    забрана (status 3) и в ней есть очки.
+    """
+    res = claim_bonus(switch, area["dir"])
+    ok = False
+    try:
+        rec = (switch.read_store(area["dir"]).get("records") or {}).get(
+            switch.store_key(area["dir"])) or {}
+        tok = rec.get("accessToken") or ""
+        status, payload = switch.panel(tok) if tok else (0, {})
+        cell = switch.today_cell(payload) if payload else {}
+        ok = bool(status == 200
+                  and switch.claimed(cell)
+                  and int(cell.get("points") or 0) > 0)
+    except Exception:  # noqa: BLE001 — панель не ответила ⇒ продления нет
+        ok = False
+    log("%s: продление аккаунта (claim) — %s ⇒ %s" % (
+        area["title"], res, "продлён" if ok else "не продлён"))
+    if ok:
+        # Отказ снят: аккаунт снова с очками. Пометку «последнего лечения»
+        # двигаем ⇒ сторож сессий отдаст «Продолжай» ровно один раз.
+        _state.setdefault("failure", {}).pop(area["slug"], None)
+        _state["last_heal"][area["slug"]] = time.time()
+        save_cooldowns()
+    return ok
+
+
 def desktop_running(slug: str) -> bool:
     """Запущен ли сейчас десктоп области.
 
     ⚠️ 18.11: откат (перезапуск области) открывал окно десктопа, который
     владелец закрыл, потому что в этой области он не работает. Перезапуск
     должен чинить ТОЛЬКО то, что сломано, — поднимать закрытое окно нельзя.
+
+    ⚠️ Главный десктоп (`main`) — не область: он запускается без
+    `--user-data-dir`, поэтому по `p-<slug>` его не найти. Проверяем его
+    собственным способом (процессы главного окна).
     """
+    if slug == "main":
+        core = _core()
+        if core is None:
+            return False
+        try:
+            return bool(core.main_desktop_running())
+        except Exception:  # noqa: BLE001
+            return False
     try:
         switch = load_switch()
         return ("p-" + slug) in (switch.running_areas() or set())
@@ -1093,7 +1210,24 @@ def restart_area(slug: str) -> None:
     строй. Теперь после каждой команды ПРОВЕРЯЕМ результат:
       - после «стоп» — что процесс действительно ушёл (иначе добиваем дерево);
       - после «старт» — что окно поднялось (иначе «Продолжай» уйдёт в никуда).
+
+    ⚠️ **Главный десктоп** (`main`) — отдельный путь: его нельзя остановить
+    скриптом области (у него нет `--user-data-dir` в `.minimax-areas`), и он
+    закрывает ОКНО ВЛАДЕЛЬЦА. Поэтому перезапускаем его ядром МиниГена
+    (`restart_main_desktop`) и только когда иначе нельзя — когда вход потерян.
     """
+    if slug == "main":
+        core = _core()
+        if core is None:
+            log("СЕССИИ: главный десктоп — ядро МиниГена недоступно, перезапуск не делаю")
+            return
+        try:
+            ok = core.restart_main_desktop()
+        except Exception as exc:  # noqa: BLE001
+            log("СЕССИИ: перезапуск главного десктопа не удался (%s)" % exc)
+            return
+        log("СЕССИИ: главный десктоп перезапущен (%s)" % ("окно поднялось" if ok else "окно не поднялось"))
+        return
     ps = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"]
     # ⚠️ CREATE_NO_WINDOW обязателен: лечащий идёт отсоединённо (консоли у него
     # нет), а дочерний powershell без этого флага получает свою консоль — на
@@ -1168,6 +1302,28 @@ def restart_area(slug: str) -> None:
 # хода был частью отправки «Продолжай» в сессию; без сообщений разбирать нечего.
 
 
+def rotate_local(switch, area: dict) -> tuple:
+    """Своя ротация: живой аккаунт из области, где владелец **не работает**.
+
+    ⚠️ Механика входа — **одна** (`minimax-switch.py`): мы её зовём, а не
+    переписываем. Это **последний довод**: сначала — пул Кармана.
+
+    Возвращает (ok, описание).
+    """
+    rotate = getattr(switch, "rotate_from_donor", None)
+    if rotate is None:
+        return False, ""
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            ok, why = rotate(Path(area["dir"]))
+    except Exception as exc:  # noqa: BLE001 — чужой сбой — не наш отказ
+        return False, "своя ротация не вышла: %s" % exc
+    for line in buf.getvalue().strip().splitlines():
+        log("%s: %s" % (area["title"], line))
+    return bool(ok), str(why or "")
+
+
 def renew(switch, area: dict, burst: list = None) -> tuple:
     """Поставить области новый аккаунт.
 
@@ -1204,15 +1360,23 @@ def renew(switch, area: dict, burst: list = None) -> tuple:
     was_logged_out = bool(login_lost(area["dir"]))
     rc, why = pull_account(switch, area)
     if rc != 0:
-        log("%s: %s — ждём, повторов не гоним" % (area["title"], why))
-        core = _core()
-        if core is not None:
-            try:
-                core.report("warn", "heal", "%s: %s — ждём, повторов не гоним"
-                            % (area["title"], why))
-            except Exception:  # noqa: BLE001
-                pass
-        return False, why
+        # ⚠️ Пул не дал ⇒ **своя ротация**: живой аккаунт из области, где
+        # владелец **не работает**. Это последний довод, но он **спасает
+        # работу**, когда пула нет (живой случай 05.12: очки кончились ночью,
+        # пул был недоступен — и работа встала намертво).
+        rot_ok, rot_why = rotate_local(switch, area)
+        if rot_ok:
+            rc, why = 0, rot_why
+        else:
+            log("%s: %s — ждём, повторов не гоним" % (area["title"], why))
+            core = _core()
+            if core is not None:
+                try:
+                    core.report("warn", "heal", "%s: %s — ждём, повторов не гоним"
+                                % (area["title"], why))
+                except Exception:  # noqa: BLE001
+                    pass
+            return False, why
     log("%s: аккаунт получен (%s)" % (area["title"], why))
     core = _core()
     if core is not None:
@@ -1428,11 +1592,19 @@ def heal(area: dict, switch, force: bool = False) -> bool:
         log("%s: лечить нечего (%s)" % (area["title"], diag["reason"]))
         return False
 
+    # ⚠️ Сначала **продлить** текущий аккаунт (заказ владельца 05.12.2026:
+    # «продлевая аккаунты минимакса, меняя их на новые, неиспользованные»):
+    # дневной бонус даёт очки без расхода пула Кармана. Продлилось — новый
+    # аккаунт не нужен, нить продолжит сторож сессий.
+    if diag["verdict"] in ("ОТКАЗ ПО ОЧКАМ", "ПОЧТИ БЕЗ ОЧКОВ"):
+        if extend_account(switch, area):
+            log("%s: аккаунт продлён (claim) — новый аккаунт не беру" % area["title"])
+            return False
+
     log("%s: %s (%s) — беру следующий аккаунт у Кармана" % (
         area["title"], diag["verdict"], diag["reason"]))
     ok, _why = renew(switch, area, burst)
     return ok
-
 
 # ────────────────────────────────────────────────────────── режимы
 

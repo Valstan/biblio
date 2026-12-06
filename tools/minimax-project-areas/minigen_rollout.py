@@ -86,6 +86,13 @@ FILES = ("minigen_core.py", "minimax-netwatch.py", "minimax-sessionwatch.py",
          # сторожа из каталога уровнем выше, обёртки — каркас рядом с собой.
          "carousel/matrica-night-carousel.py",
          "carousel/minigen-night-carousel.py",
+         # 05.12 (живой случай: «много окон терминала открывается с gh»):
+         # полосы спрашивали GitHub на каждый промт и **без** `CREATE_NO_WINDOW`
+         # ⇒ каждое обращение открывало окно консоли, а список PR брался по
+         # разу на каждый промт ⇒ поток запросов. Модуль рядом с полосами:
+         # тихий вызов + кэш списка PR на полчаса. Мягкий: без него полосы
+         # работают как раньше.
+         "carousel/gh_quiet.py",
          # 30.11 (D-267): круглосуточный флот — управляющий кругом,
          # воркер проекта, общий счётчик слотов, реестр круга, клиент КАРМАНА.
          "carousel/fleet_carousel.py",
@@ -162,7 +169,8 @@ FILES = ("minigen_core.py", "minimax-netwatch.py", "minimax-sessionwatch.py",
 
 def master_file(name: str, ref: str = "origin/master") -> bytes:
     r = subprocess.run(["git", "-C", str(REPO), "show", ref + ":" + REL + "/" + name],
-                       capture_output=True)
+                       capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if r.returncode != 0 or not r.stdout.strip():
         raise SystemExit("не прочитал из " + ref + ": " + name)
     return r.stdout
@@ -177,6 +185,15 @@ NIGHT_WATCHDOG = "night_watchdog.py"
 #: Классические демоны программы (их тройка — в `bridge/minigen_daemons.py`).
 CLASSIC_DAEMONS = ("minimax-netwatch.py", "minimax-sessionwatch.py",
                    "minimax-autheal.py")
+
+#: Сколько ждать демонов **готовности** (потолок).
+#:
+#: ⚠️ Живой случай 05.12: ждали фиксированные 140 с и сразу смотрели ⇒ на
+#: загруженной машине раскатка объявляла «2 из 3» и «ЕСТЬ ОШИБКИ», хотя
+#: демоны поднимались через минуту. Теперь ждём готовности; потолок — 5 минут
+#: (демоны встают по очереди с паузой 20 с, четыре демона ⇒ ~80 с плюс
+#: подъём на загруженной машине).
+DAEMON_WAIT_MAX = 300
 
 #: Как опознать демона по командной строке (путь машины — с обратными
 #: слэшами ⇒ приводим к прямым; смотритель лежит в подкаталоге `carousel/`).
@@ -321,7 +338,8 @@ def _git_out(args: list[str]) -> str:
     """Вывод git-команды (пусто — команда не сработала)."""
     try:
         res = subprocess.run(["git", "-C", str(REPO)] + args,
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, text=True, timeout=60,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return ""
     if res.returncode != 0:
@@ -333,7 +351,8 @@ def _git_ok(args: list[str]) -> bool:
     """True — команда git отработала успешно (код 0)."""
     try:
         res = subprocess.run(["git", "-C", str(REPO)] + args,
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, text=True, timeout=60,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return False
     return res.returncode == 0
@@ -541,7 +560,8 @@ def install_program() -> bool:
         # запасной путь: сборка без метки — коммит рабочего дерева
         try:
             res = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
-                                 capture_output=True, text=True, timeout=15)
+                                 capture_output=True, text=True, timeout=15,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             commit = (res.stdout or "").strip()
         except Exception:  # noqa: BLE001
             commit = ""
@@ -753,7 +773,6 @@ def daemon_pids_from_journal() -> list[int]:
 
 def stop_daemons() -> int:
     """Остановить демонов — и тех, кого WMI не видит.
-
     ⚠️ Живой случай 24.11: демоны, поднятые с повышенными правами, WMI не
     показывает ⇒ обычная остановка их пропускала, а новый надзиратель (с
     правами пониже) считал, что демонов нет, и поднимал **вторые** копии
@@ -787,6 +806,68 @@ def stop_daemons() -> int:
         if terminate_pid(pid):
             stopped += 1
             print("   остановлен демон (pid %d)" % pid)
+    return stopped
+
+
+# ────────────────────────────────────────────── рабочие процессы полос смены
+
+#: Скрипты полос смены (каждая — долгоживущий рабочий процесс).
+LANE_SCRIPTS = ("minigen-night-carousel.py", "sarafan-night-carousel.py",
+                "matrica-night-carousel.py")
+
+
+def lane_processes() -> list[tuple[int, str]]:
+    """Живые процессы полос смены: (pid, командная строка)."""
+    ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+          "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+          "Where-Object { $_.CommandLine -like '*night-carousel.py*' } | "
+          "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }")
+    res = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                         capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", timeout=60,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    out: list[tuple[int, str]] = []
+    for line in (res.stdout or "").splitlines():
+        line = line.strip()
+        if "|" not in line:
+            continue
+        pid_text, _, cmd = line.partition("|")
+        try:
+            pid = int(pid_text.strip())
+        except ValueError:
+            continue
+        out.append((pid, cmd.strip()))
+    return out
+
+
+def lane_workers_to_stop(processes: list[tuple[int, str]]) -> list[int]:
+    """Какие процессы полос надо остановить, чтобы правка **доехала**.
+
+    ⚠️ Живой случай 05.12: полоса смены — **долгоживущий** процесс (её
+    поднимает смотритель, только если она не жива). Раскатка меняла файлы, но
+    полоса продолжала работать на **старом** коде ⇒ правка не действовала:
+    окна от `gh` и поток запросов остались, хотя код на диске был новый.
+
+    Одноразовые проходы (`--once`) и отчёты (`--status`) не трогаем: они и
+    так короткие.
+    """
+    pids: list[int] = []
+    for pid, cmd in processes:
+        if not any(name in cmd for name in LANE_SCRIPTS):
+            continue
+        if "--once" in cmd or "--status" in cmd:
+            continue
+        pids.append(pid)
+    return pids
+
+
+def stop_lane_workers() -> int:
+    """Остановить рабочие процессы полос смены (их поднимет смотритель)."""
+    stopped = 0
+    for pid in lane_workers_to_stop(lane_processes()):
+        if terminate_pid(pid):
+            stopped += 1
+            print("   остановлена полоса (pid %d)" % pid)
     return stopped
 
 
@@ -1260,6 +1341,13 @@ def main() -> int:
         print("   демонов не было (или их не видно)")
     time.sleep(6)
 
+    print("--- остановка полос смены (иначе они продолжат работу на старом коде) ---")
+    # ⚠️ Живой случай 05.12: полоса — долгоживущий процесс, и раскатка его не
+    # трогала ⇒ правка оставалась на диске, а работа шла на старом коде.
+    stopped_lanes = stop_lane_workers()
+    if not stopped_lanes:
+        print("   полос не было (или их не видно)")
+
     print("--- фоновые менеджеры программы (старые и установленный) ---")
     # Раскатка ставит новую программу — старый её экземпляр (и копии из дерева
     # репозитория) должны уйти, иначе порт :8097 достанется старому коду.
@@ -1301,16 +1389,29 @@ def main() -> int:
             ok = False
         print("--- фоновый режим из установленного места ---")
         if start_installed_manager():
-            # демоны поднимаются с паузой (20 с) по очереди — сторож может
+            # Демоны поднимаются с паузой (20 с) по очереди — сторож может
             # поднять себя сам, вторая копия не нужна. Демонов теперь **четыре**
-            # (промт #1190: смотритель ночных полос) ⇒ на паузу уходит 80 с
-            # (4 × 20 с) плюс сам подъём ⇒ ждём 140 с: иначе раскатка ругается
-            # «не все демоны поднялись», хотя они поднимутся через минуту.
-            time.sleep(140)
-            alive = daemons_alive()
-            classic = [a for a in alive
-                       if a.rsplit("/", 1)[-1] in CLASSIC_DAEMONS]
-            watch = [a for a in alive if a.endswith(NIGHT_WATCHDOG)]
+            # (промт #1190: смотритель ночных полос).
+            #
+            # ⚠️ Живой случай 05.12: ждали **фиксированные** 140 с и сразу
+            # смотрели — на загруженной машине (только что поднялся API, сеть)
+            # последний демон успевал позже ⇒ раскатка честно писала «2 из 3» и
+            # «ЕСТЬ ОШИБКИ», хотя демоны поднимались через минуту ⇒ владелец
+            # видел «застрявшее» обновление при живой программе.
+            # Теперь ждём **готовности**: все демоны на месте — идём дальше;
+            # не поднялись за потолок — говорим честно.
+            deadline = time.time() + DAEMON_WAIT_MAX
+            alive: list[str] = []
+            classic: list[str] = []
+            watch: list[str] = []
+            while time.time() < deadline:
+                alive = daemons_alive()
+                classic = [a for a in alive
+                           if a.rsplit("/", 1)[-1] in CLASSIC_DAEMONS]
+                watch = [a for a in alive if a.endswith(NIGHT_WATCHDOG)]
+                if len(classic) == 3 and watch:
+                    break
+                time.sleep(10)
             print("   живых демонов: %d из 3%s" % (
                 len(classic), (" (" + ", ".join(classic) + ")") if classic else ""))
             if len(classic) != 3:

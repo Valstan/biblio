@@ -45,6 +45,14 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 FLEET_HOME = Path(os.environ.get("FLEET_HOME", r"C:\Users\valstan\bin\fleet"))
+
+#: Модуль тихих обращений к GitHub (грузим один раз).
+#:
+#: ⚠️ Живой случай 05.12: `gh` звался без `CREATE_NO_WINDOW` ⇒ каждое
+#: обращение открывало окно терминала, а список PR брался по разу на
+#: каждый промт ⇒ поток запросов без нужды. Модуль рядом: если его нет —
+#: работаем как раньше (см. `_gh_quiet`).
+_GH_QUIET = None
 LOCAL = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\valstan\AppData\Local")) / "mcode-web"
 
 #: Сколько холостых проходов подряд ⇒ воркер выходит (Управляющий его поднимет снова).
@@ -229,15 +237,38 @@ def prepare(cfg: dict):
     return core
 
 
+def _gh_quiet():
+    """Модуль тихих обращений к GitHub рядом с каракасом (может отсутствовать — не беда)."""
+    global _GH_QUIET
+    if _GH_QUIET is None:
+        spec = importlib.util.spec_from_file_location(
+            "gh_quiet", str(Path(__file__).resolve().parent / "gh_quiet.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _GH_QUIET = mod
+    return _GH_QUIET
+
+
 def _pr_for(core, repo: str, prompt_id: int, min_number: int, state: str = "open") -> int:
-    """Номер PR с пометкой промта (merged или open)."""
+    """Номер PR с пометкой промта (merged или open).
+
+    ⚠️ Живой случай 05.12: список PR брался из GitHub на каждый вызов ⇒
+    поток запросов и окна терминала. Теперь — тихо и из кэша
+    (`gh_quiet.find_pr`).
+    """
     if not repo:
         return 0
+    try:
+        return int(_gh_quiet().find_pr(repo, prompt_id, state,
+                                       min_number=min_number) or 0)
+    except Exception:  # noqa: BLE001 — модуля нет ⇒ работаем как раньше
+        pass
     try:
         proc = subprocess.run(
             ["gh", "api", "repos/%s/pulls?state=%s&per_page=100&sort=updated&direction=desc"
              % (repo, state)],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+            capture_output=True, encoding="utf-8", errors="replace", timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001
         return 0
     if proc.returncode != 0:

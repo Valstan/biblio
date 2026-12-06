@@ -45,6 +45,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -62,6 +63,13 @@ if str(_HERE) not in sys.path:
 import minigen_time as mtime  # noqa: E402
 
 AREAS_ROOT = Path(os.environ.get("MINIMAX_AREAS_ROOT", r"C:\Users\valstan\.minimax-areas"))
+#: **Главный десктоп** — окно владельца (не область: свой каталог данных, запуск
+#: без `--user-data-dir`). Заказ владельца 05.12.2026: МиниГен обслуживает и его
+#: — берёт аккаунт у КАРМАНА, ставит вход, переавторизовывает. Имя «main»
+#: принимается в командах (`pull main --apply`) рядом с именами областей.
+MAIN_DIR = Path(os.environ.get("MINIMAX_MAIN_DIR") or (Path.home() / ".minimax"))
+MAIN_SLUG = "main"
+MAIN_PROJECT = "brain_matrica"
 PROJECTS_JSON = Path(os.environ.get("MINIMAX_PROJECTS_JSON", r"C:\Users\valstan\bin\mcode-project-areas.json"))
 SECRETS_ENV = Path(os.environ.get("MINIMAX_SECRETS_ENV", str(Path.home() / ".brain_matrica" / "secrets.env")))
 
@@ -252,17 +260,49 @@ def area_titles() -> dict:
     try:
         data = json.loads(PROJECTS_JSON.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
-    return {p["slug"]: p.get("title", p["slug"]) for p in data.get("projects", [])}
+        data = {}
+    titles = {p["slug"]: p.get("title", p["slug"]) for p in data.get("projects", [])}
+    titles.setdefault(MAIN_SLUG, "МОЗГ (главный десктоп)")
+    return titles
+
+
+def resolve_area(name: str) -> Path:
+    """Имя области → её каталог данных.
+
+    ⚠️ Принимаются: `p-<slug>` (область), `main` (главный десктоп) и
+    **абсолютный путь** (главный десктоп лежит вне `AREAS_ROOT`, и его нельзя
+    назвать `p-...`: такого каталога в `AREAS_ROOT` нет).
+    """
+    raw = str(name or "").strip()
+    if not raw:
+        return AREAS_ROOT / raw
+    if raw == MAIN_SLUG:
+        return MAIN_DIR
+    cand = Path(raw)
+    if cand.is_absolute():
+        return cand
+    return AREAS_ROOT / raw
+
+
+def is_main_area(area: Path) -> bool:
+    """Это главный десктоп, а не область?"""
+    try:
+        return Path(area).resolve() == MAIN_DIR.resolve()
+    except OSError:
+        return Path(area).name == MAIN_DIR.name
 
 
 def list_areas() -> list:
     out = []
-    if not AREAS_ROOT.exists():
-        return out
-    for area in sorted(AREAS_ROOT.iterdir()):
-        if area.is_dir() and store_path(area).exists():
-            out.append(area)
+    if AREAS_ROOT.exists():
+        for area in sorted(AREAS_ROOT.iterdir()):
+            if area.is_dir() and store_path(area).exists():
+                out.append(area)
+    # ⚠️ Главный десктоп — не область (лежит вне AREAS_ROOT), но он тоже
+    # обслуживается ⇒ в инвентаре он должен быть, иначе «кто занял этот
+    # токен» его не увидит.
+    if MAIN_DIR.is_dir() and store_path(MAIN_DIR).exists() and MAIN_DIR not in out:
+        out.append(MAIN_DIR)
     return out
 
 
@@ -297,9 +337,36 @@ def running_areas() -> set:
                 found.add(line)
     except Exception:  # noqa: BLE001
         pass
+    # ⚠️ Главный десктоп: у него нет `--user-data-dir` с `minimax-areas`, он
+    # запускается обычным способом ⇒ в список областей по процессам он не
+    # попадает. Добавляем по имени его каталога данных (`.minimax`), чтобы
+    # «работает» означало и его.
+    if _main_desktop_alive():
+        found.add(MAIN_DIR.name)
     _RUNNING_CACHE["ts"] = now
     _RUNNING_CACHE["set"] = found
     return found
+
+
+def _main_desktop_alive() -> bool:
+    """Жив ли главный десктоп (окно владельца) — без импорта ядра МиниГена."""
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='MiniMax Code.exe'\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine -notmatch 'minimax-areas' } | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True, text=True, timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    for line in (out.stdout or "").splitlines():
+        if line.strip().isdigit():
+            return True
+    return False
 
 
 def live_record(area: Path):
@@ -332,7 +399,9 @@ def account_state(area: Path, running: set = None) -> dict:
     meta = read_meta(area)
     app = read_app_state(area)
     app_status = app.get("status") or ""
-    slug = area.name.replace("p-", "")
+    # ⚠️ Главный десктоп: имя каталога данных у него `.minimax`, а не `p-...`
+    # ⇒ для отчётов и панели у него своё имя — `main`.
+    slug = MAIN_SLUG if is_main_area(area) else area.name.replace("p-", "")
     st = {
         "area": area.name,
         "slug": slug,
@@ -387,6 +456,126 @@ def find_areas_with_token(token: str) -> list:
                 hits.append(area.name)
                 break
     return hits
+
+
+# ──────────────────────── ротация по своим областям (для своих областей) ────────────────────────
+
+#: Сколько минут область считается «занятой» (в ней шла работа).
+DONOR_BUSY_MIN = 15
+
+
+def area_busy(area: Path, minutes: int = DONOR_BUSY_MIN) -> bool:
+    """Шла ли в области работа **недавно**.
+
+    ⚠️ Аккаунт нельзя забирать из области, где владелец **сейчас работает**:
+    подмена входа там оборвала бы чужую работу на полуслове.
+
+    ⚠️ **Базу прочитать не удалось ⇒ считаем область занятой.** Иначе область с
+    повреждённой (или занятой) базой выглядела бы «свободной», и её вход
+    забрали бы — хозяин узнал бы об этом уже по оборванной нитке.
+    """
+    db = area / "v2" / "sqlite" / "runtime-state.sqlite"
+    if not db.is_file():
+        # Базы нет ⇒ нить в области не запускалась ⇒ область свободна.
+        return False
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=5)
+    except sqlite3.Error:
+        return True
+    try:
+        row = con.execute(
+            "select max(updated_at_ms) from local_runtime_sessions "
+            "where coalesce(archived,0)=0").fetchone()
+    except sqlite3.Error:
+        return True
+    finally:
+        con.close()
+    last = int((row[0] if row else 0) or 0)
+    if not last:
+        return False
+    return (time.time() * 1000 - last) < minutes * 60 * 1000
+
+
+def donor_areas(target: Path, running: set = None) -> list:
+    """Области-доноры: где есть **живой аккаунт**, который можно отдать.
+
+    ⚠️ Правила донора (строгие — аккаунт это вход владельца):
+    - это **не** целевая область;
+    - в области **не запущен** десктоп (владелец там не работает);
+    - в области **недавно не было работы** (не забираем вход из-под нитки);
+    - аккаунт **живой** — отвечает панели вендора.
+
+    ⚠️ Это **последний довод**, а не первый: свой аккаунт — вход владельца.
+    Сначала — пул КАРМАНА; сюда доходим, только когда пул недоступен.
+    """
+    running = running if running is not None else running_areas()
+    out = []
+    for area in list_areas():
+        if area.name == target.name:
+            continue
+        if area.name in running:
+            continue
+        if area_busy(area):
+            continue
+        rec, payload = live_record(area)
+        if not rec or not rec.get("accessToken"):
+            continue
+        out.append((area, rec, payload))
+    return out
+
+
+def remove_record(area: Path, access: str) -> None:
+    """Убрать запись аккаунта из области (после переноса)."""
+    store = read_store(area)
+    records = store.get("records") or {}
+    store["records"] = {k: v for k, v in records.items()
+                        if not (isinstance(v, dict) and v.get("accessToken") == access)}
+    write_store(area, store)
+
+
+def rotate_from_donor(target: Path, donor: Path = None, running: set = None) -> tuple:
+    """Переставить живой аккаунт из области-донора в целевую область.
+
+    ⚠️ **Бесшовно**: `install_pair` сохраняет `loginEpoch` целевой области
+    (29.11, разбор чужого опыта «бесшовной смены аккаунта», подтверждён по
+    бандлу нашего же приложения) ⇒ уже открытый десктоп подхватывает новый
+    вход **на следующем запросе** — перезапускать окно не нужно.
+
+    ⚠️ **Одна копия авторизации** ([G623]): refresh-токен одноразовый, две
+    копии делят его и ломают друг друга. Поэтому:
+    - refresh **настоящий** ⇒ это **перенос**: запись донора убираем;
+    - refresh — **заглушка** (`stub-…`, а у Кармана он и такой) ⇒ делить
+      можно: продлевать вход нечем, конфликта не будет.
+
+    Возвращает (ok, описание).
+    """
+    if donor is not None:
+        rec, payload = live_record(donor)
+        donors = [(donor, rec, payload)] if rec else []
+    else:
+        donors = donor_areas(target, running)
+    if not donors:
+        return False, "нет свободного аккаунта в своих областях"
+    for area, rec, _payload in donors:
+        access = str(rec.get("accessToken") or "")
+        refresh = str(rec.get("refreshToken") or "")
+        if not access:
+            continue
+        stub = refresh.startswith("stub-")
+        meta = read_meta(area)
+        email = str(rec.get("email") or meta.get("email") or "")
+        karman_id = meta.get("karman_account_id")
+        ok = install_pair(target, access, "" if stub else refresh,
+                          rec.get("expiresAtMs"), email, karman_id)
+        if not ok:
+            continue
+        if stub:
+            return True, ("аккаунт взят из %s (refresh — заглушка, копия безопасна)"
+                          % area.name)
+        remove_record(area, access)
+        return True, ("аккаунт перенесён из %s (refresh одноразовый — копия у "
+                      "донора убрана)" % area.name)
+    return False, "ни один донор не подошёл"
 
 
 # ────────────────────────────── Карман ──────────────────────────────
@@ -576,7 +765,12 @@ def area_project(area: Path) -> str:
     Раньше здесь было отрезание префикса `p-` (p-brain → brain) — из-за
     этого Карман видел все расходы под одним проектом. Теперь имя раздела
     берётся из конфига областей, и у каждого проекта оно своё.
+
+    ⚠️ Главный десктоп — не область: его раздел в КАРМАНе (`brain_matrica`,
+    «Мозг»), иначе расход по главному окну шёл бы в чужой проект.
     """
+    if is_main_area(area):
+        return MAIN_PROJECT
     slug = area.name[2:] if area.name.startswith("p-") else area.name
     return karman_projects().get(slug, slug)
 
@@ -722,7 +916,7 @@ def cmd_best(args) -> int:
 
 
 def cmd_install(args) -> int:
-    area = AREAS_ROOT / args.area
+    area = resolve_area(args.area)
     if not area.exists():
         print("нет области %s" % area, file=sys.stderr)
         return 1
@@ -748,8 +942,8 @@ def cmd_install(args) -> int:
 
 
 def cmd_move(args) -> int:
-    src = AREAS_ROOT / args.src
-    dst = AREAS_ROOT / args.dst
+    src = resolve_area(args.src)
+    dst = resolve_area(args.dst)
     for a in (src, dst):
         if not a.exists():
             print("нет области %s" % a, file=sys.stderr)
@@ -779,6 +973,42 @@ def cmd_move(args) -> int:
     return 0
 
 
+def cmd_rotate(args) -> int:
+    """Переставить живой аккаунт из области-донора в целевую область.
+
+    ⚠️ Это **запасной** путь: сначала — пул КАРМАНА (`pull`). Сюда доходят,
+    когда пул недоступен, а работать надо **сейчас** (живой случай 05.12:
+    очки кончились ночью, пул был недоступен — и работа встала).
+
+    ⚠️ Смена **бесшовна**: `loginEpoch` целевой области сохраняется, а токен
+    подставляется на каждый запрос ⇒ открытый десктоп подхватывает новый вход
+    сам, перезапускать окно не нужно.
+    """
+    target = AREAS_ROOT / args.area
+    if not target.exists():
+        print("нет области %s" % args.area, file=sys.stderr)
+        return 1
+    donor = AREAS_ROOT / args.donor if getattr(args, "donor", "") else None
+    if donor is not None and not donor.exists():
+        print("нет области-донора %s" % args.donor, file=sys.stderr)
+        return 1
+    if not args.apply:
+        print("Ротация в %s (проба, без записи)" % target.name)
+        if donor is not None:
+            rec, _payload = live_record(donor)
+            print("  донор %s: %s" % (donor.name,
+                                      "живой аккаунт" if rec else "нет живого аккаунта"))
+        else:
+            found = donor_areas(target)
+            print("  доноры: %s" % (", ".join(area.name for area, _rec, _pl in found)
+                                     or "нет (все области заняты или без входа)"))
+        print("  перезапусти с --apply, чтобы переставить аккаунт")
+        return 0
+    ok, why = rotate_from_donor(target, donor)
+    print(why)
+    return 0 if ok else 1
+
+
 def cmd_pull(args) -> int:
     """Взять ОДИН токен у КАРМАНА и поставить его в область.
 
@@ -788,7 +1018,7 @@ def cmd_pull(args) -> int:
     ответил: «никаких refresh, работаем на access до отказа»), токены обратно не
     возвращаем — учёт, статистика и ротация в зоне Кармана.
     """
-    area = AREAS_ROOT / args.area
+    area = resolve_area(args.area)
     if not area.exists():
         print("нет области %s" % area, file=sys.stderr)
         return 1
@@ -808,6 +1038,16 @@ def cmd_pull(args) -> int:
         # остаётся невнятное «аккаунт не получен» (21.11: так и вышло — сеть
         # была убита прокси, а в журнале читалось «пул пуст»).
         print("Карман ответил %s: %s" % (status, payload.get("error") or payload))
+        # ⚠️ Код 5 — **фатальная причина**: адреса или токена Кармана нет.
+        # Повторять бессмысленно (живой случай 05.12: 20+ попыток за 10 минут
+        # с одной и той же причиной) ⇒ лечащий ставит длинную паузу и
+        # говорит владельцу, что нужен ключ.
+        #
+        # ⚠️ Код 4 **уже занят** («Карман N раз подряд отдал негодный токен») —
+        # путать их нельзя: у первого причина фатальная, у второго пул просто
+        # не выдал живого.
+        if "нет адреса КАРМАНА" in str(payload.get("error") or ""):
+            return 5
         return 1
     account = payload.get("account") or {}
     access = str(payload.get("access_token") or "")
@@ -1011,6 +1251,13 @@ def main() -> int:
                    help="сообщить Карману, какой аккаунт активирован (без токенов)")
     p.add_argument("--apply", action="store_true")
     p.set_defaults(func=cmd_pull)
+
+    p = sub.add_parser("rotate", help="переставить живой аккаунт из области-донора в целевую")
+    p.add_argument("area")
+    p.add_argument("--from", dest="donor", default="",
+                   help="область-донор (по умолчанию — любая своя свободная)")
+    p.add_argument("--apply", action="store_true")
+    p.set_defaults(func=cmd_rotate)
 
     p = sub.add_parser("repair", help="тихий ремонт незапущенных областей")
     p.add_argument("--note", action="store_true", help="отметить активации у Кармана (без токенов)")
