@@ -470,11 +470,15 @@ class CrashReportTest(unittest.TestCase):
         self._core = daemons._core
         self._just = daemons._just_replaced
         self._logs = daemons._logs_dir
+        self._ask = daemons._ask_supervisor
         self.tmp = tempfile.TemporaryDirectory()
         self._logs_dir = Path(self.tmp.name)
         daemons._logs_dir = lambda: self._logs_dir
         daemons._core = lambda: None          # знак «по плану» — только в памяти
         daemons._just_replaced = lambda spec: False
+        # надзиратель спрашивать **нельзя**: на боевой машине поднятый демон
+        # ответил бы «уже работает», а на машине без программы — ушёл бы в сеть.
+        daemons._ask_supervisor = lambda path, timeout=90: None
         daemons._PLANNED_STOPS.clear()
         self.crashes: list[tuple[dict, dict]] = []
         self.seen: dict[str, bool] = {}
@@ -496,6 +500,7 @@ class CrashReportTest(unittest.TestCase):
         daemons._core = self._core
         daemons._just_replaced = self._just
         daemons._logs_dir = self._logs
+        daemons._ask_supervisor = self._ask
         daemons._PLANNED_STOPS.clear()
         self.tmp.cleanup()
 
@@ -581,6 +586,7 @@ class CrashReportTest(unittest.TestCase):
 
         old_popen = daemons.subprocess.Popen
         old_pids = daemons.daemon_pids
+        old_path = daemons.script_path
         calls = {"n": 0}
 
         def fake_pids(s):
@@ -590,12 +596,16 @@ class CrashReportTest(unittest.TestCase):
 
         daemons.subprocess.Popen = fake_popen
         daemons.daemon_pids = fake_pids
+        # путь к скрипту — **существующий** файл: боевой путь (`C:\Users\valstan\bin`)
+        # на машине без Windows просто не существует, и `start()` уходит раньше.
+        daemons.script_path = lambda spec: Path(__file__)
         try:
             result = daemons.start(self._daemons[2])
         finally:
             daemons.subprocess.Popen = old_popen
             daemons.daemon_pids = old_pids
-        self.assertTrue(result["ok"])
+            daemons.script_path = old_path
+        self.assertTrue(result["ok"], result)
         stderr = captured.get("stderr")
         self.assertIsNot(stderr, daemons.subprocess.DEVNULL,
                          "stderr демона нельзя выбрасывать — там traceback")
