@@ -1448,6 +1448,73 @@ def supervisor_alive(port: int = 8098) -> bool:
         return False
 
 
+# ── «остановили по плану» (промт КАРМАНА #1409)
+#
+# Программа останавливает демонов **сама**: перезапуск контура после смены
+# прокси (`restart_contour`), перезапуск демона из окна, раскатка. Надзиратель
+# видит такой останов как «демон упал» ⇒ в корзину КАРМАНА уходила задача
+# «починить программу» про остановку, которую заказала сама программа
+# (живые случаи 05–06.12: промты #1391, #1409).
+#
+# Отметка — **в файле программы**, а не в памяти: останавливает один
+# экземпляр (окно), а замечает смерть другой (фоновый надзиратель) ⇒ в памяти
+# она бы не пережила встречу двух экземпляров.
+GUI_HOME = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui"
+PLANNED_STOPS_FILE = GUI_HOME / "daemon-planned.json"
+#: Сколько секунд отметка «по плану» считается свежей.
+PLANNED_WINDOW = 300
+
+
+def mark_daemon_planned(script: str) -> None:
+    """Отметить: этого демона остановили **по плану** (программа, окно, раскатка).
+
+    Файл пишем целиком: отметок мало, а читают их разные процессы ⇒ запись
+    атомарная (временный файл + замена), иначе читатель увидел бы половину.
+    """
+    key = str(script or "")
+    if not key:
+        return
+    data = _read_planned_stops()
+    data[key] = now_ms()
+    try:
+        PLANNED_STOPS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PLANNED_STOPS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(PLANNED_STOPS_FILE)
+    except OSError:
+        pass
+
+
+def daemon_was_planned(script: str, window_sec: float = PLANNED_WINDOW) -> bool:
+    """Останавливали ли этого демона по плану (свежая отметка)?"""
+    key = str(script or "")
+    if not key:
+        return False
+    at = _read_planned_stops().get(key)
+    if not isinstance(at, (int, float)):
+        return False
+    return (now_ms() - int(at)) <= int(window_sec * 1000)
+
+
+def _read_planned_stops() -> dict[str, float]:
+    """Отметки «остановили по плану» — из файла (битый файл ⇒ пусто)."""
+    try:
+        raw = PLANNED_STOPS_FILE.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, float] = {}
+    for key, value in data.items():
+        try:
+            out[str(key)] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def respawn_self() -> None:
     """Перезапустить себя на свежем коде — когда супервизора нет.
 
