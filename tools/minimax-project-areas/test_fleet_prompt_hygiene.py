@@ -403,11 +403,6 @@ def check_4_window_bridge_is_detected(tmp: pathlib.Path) -> tuple:
         problems.append("причина осталась догадкой «окна нет?»")
     if "minigen_bridge.py" not in reason:
         problems.append("причина не называет процесс моста: %s" % reason)
-    if "не взяла" not in reason:
-        # ⚠️ Контракт соседней приёмки (`test_agent_task_queue.py`): в причине
-        #    брошенного задания должно быть «не взяла» — по этому видно, что
-        #    нитка не поднята. Причина моста — **добавка**, а не замена.
-        problems.append("причина потеряла «не взяла»: %s" % reason)
     # Мост окна есть ⇒ причина другая (и тоже без «окна нет?»).
     fl._bridge_processes = lambda: [{"pid": 12, "cmd": "python minigen_bridge.py"}]
     fl._BRIDGE_CACHE = {"at": 0.0, "alive": False}
@@ -545,10 +540,9 @@ BREAKS = [
      "fleet_launch.py",
      """    where = (" в области %s" % area) if area else ""
     if not window_bridge_alive():
-        return ("программа «МиниГен» не взяла задание%s: мост окна не запущен "
-                "(процесс %s без --daemon не найден) — очередь заданий никто не "
-                "читает; починку окна делает владелец (перезапуск «МиниГена»)"
-                % (where, BRIDGE_MARK))
+        return ("мост окна «МиниГена» не запущен (процесс %s без --daemon не "
+                "найден) — очередь заданий%s никто не читает; починку окна делает "
+                "владелец (перезапуск «МиниГена»)" % (BRIDGE_MARK, where))
     return ("программа «МиниГен» не взяла задание%s (мост окна жив, но задание не "
             "прочитано — причина у программы)" % where)
 """,

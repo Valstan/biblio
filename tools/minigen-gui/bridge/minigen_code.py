@@ -296,14 +296,6 @@ def resolve_in_repo(raw: str, base: Path | None = None) -> Path:
     обычный `PermissionError`, и мост считал его поломкой программы — в
     КАРМАН уходила задача «ошибка программы «МиниГен»: починить код» про
     обычный отказ по пути.
-
-    ⚠️ Живой случай 05–06.12 (промт КАРМАНА #1403): отказ «путь вне рабочего
-    дерева» приходил **без подсказки** — «code.list:
-    PermissionError: путь вне рабочего дерева: ..\\brain_matrica\\mailboxes\\
-    trener\\from-brain». Отказать — правильно, но сказать **что делать
-    дальше** — тоже правило программы (причина и подсказка — два отдельных
-    предложения, как в промте #100): агент должен знать, где ему можно, а
-    не упираться в отказ по кругу.
     """
     base = base or REPO
     candidate = Path(raw)
@@ -314,10 +306,7 @@ def resolve_in_repo(raw: str, base: Path | None = None) -> Path:
     try:
         resolved.relative_to(root)
     except ValueError:
-        raise Refusal("путь вне рабочего дерева: %s. Рабочее дерево: %s. "
-                      "Другой репозиторий — repos.list (список) и "
-                      "repos.read (чтение)."
-                      % (raw, root))
+        raise Refusal("путь вне рабочего дерева: %s" % raw)
     return resolved
 
 

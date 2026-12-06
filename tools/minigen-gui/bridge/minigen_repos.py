@@ -73,8 +73,7 @@ def repo_path(name: str) -> Path:
     try:
         candidate.relative_to(base)
     except ValueError:
-        raise Refusal("репозиторий вне рабочего пространства: %s. "
-                      "Рабочее пространство: %s." % (name, base))
+        raise Refusal("репозиторий вне рабочего пространства: %s" % name)
     return candidate
 
 

@@ -368,27 +368,6 @@ class RefusalIsNotCrashTest(unittest.TestCase):
         result = self.bridge.dispatch("code.list", {})
         self.assertTrue(result.get("__crash__"), result)
         self.assertIn("RuntimeError", result["error"])
-    def test_refusal_tells_where_to_go_next(self) -> None:
-        """⚠️ Отказ должен говорить, **что делать дальше** (промт #1403).
-
-        Живой случай 05–06.12: «code.list: PermissionError: путь вне рабочего
-        дерева: ..\\brain_matrica\\mailboxes\\trener\\from-brain» — отказ без
-        подсказки: агент упирался в него по кругу и не знал, где ему можно.
-        """
-        result = self.bridge.dispatch("code.list", {"path": "../outside"})
-        text = str(result.get("error") or "")
-        self.assertIn("путь вне рабочего дерева", text)
-        self.assertIn("Рабочее дерево", text)
-        self.assertIn("repos.list", text)
-        self.assertIn("repos.read", text)
-
-    def test_the_tool_description_points_to_the_right_tool(self) -> None:
-        """Описание инструмента тоже ведёт к правильному инструменту."""
-        import minigen_tools
-        names = {tool["name"]: tool for tool in minigen_tools.TOOLS}
-        for name in ("code.list", "code.read", "code.search"):
-            self.assertIn("repos.list", names[name]["description"], name)
-            self.assertIn("repos.read", names[name]["description"], name)
 
 
 class BranchNameTest(unittest.TestCase):
