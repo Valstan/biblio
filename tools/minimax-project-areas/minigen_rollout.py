@@ -41,6 +41,7 @@ from pathlib import Path
 # кнопка «Обновить программу» зовут одну и ту же функцию.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from minigen_core import own_ref  # noqa: E402
+import minigen_core as core     # noqa: E402 — отметки «остановили по плану»
 
 BIN = Path(r"C:\Users\valstan\bin")
 # Репозиторий-эталон — ТОТ ЖЕ, где лежит этот скрипт.
@@ -771,6 +772,23 @@ def daemon_pids_from_journal() -> list[int]:
     return pids
 
 
+def mark_daemons_planned() -> None:
+    """Отметить демонов «остановлены по плану» — раскатка сейчас их снимет.
+
+    ⚠️ Промт КАРМАНА #1409: раскатка останавливает демонов **сама** (и поднимает
+    их заново — программа это делает). Надзиратель видел такой останов как
+    «демон упал» ⇒ в корзину КАРМАНА уходила задача «починить программу» про
+    остановку, которую заказала сама программа (живые случаи 05–06.12: промты
+    #1391, #1409). Отметка — в файле программы: останавливает раскатка, а
+    замечает надзиратель (другой процесс).
+    """
+    for script in CLASSIC_DAEMONS + ("carousel/" + NIGHT_WATCHDOG,):
+        try:
+            core.mark_daemon_planned(script)
+        except Exception:  # noqa: BLE001 — отметка не должна сорвать раскатку
+            pass
+
+
 def stop_daemons() -> int:
     """Остановить демонов — и тех, кого WMI не видит.
     ⚠️ Живой случай 24.11: демоны, поднятые с повышенными правами, WMI не
@@ -780,6 +798,7 @@ def stop_daemons() -> int:
     надзирателя (API — он видит демонов своими правами) и останавливаем их
     напрямую.
     """
+    mark_daemons_planned()          # ← до остановки: надзиратель увидит отметку
     pids: list[int] = []
     data = api_status()
     for item in (data.get("daemons") or []):

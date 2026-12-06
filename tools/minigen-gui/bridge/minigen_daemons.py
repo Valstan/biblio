@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import subprocess
@@ -71,6 +72,31 @@ NO_CRASH_REPORT = ("carousel/night_watchdog.py",)
 RESPAWN_EVERY = 60          # как часто проверять, что демоны живы
 GRACE = 20                  # пауза перед подъёмом: демон мог подняться сам
 START_TIMEOUT = 20          # сколько ждём появления процесса
+
+#: Сколько секунд отметка «демона остановили по плану» считается свежей.
+#:
+#: ⚠️ Промт КАРМАНА #1409: программа останавливает демонов **сама** (перезапуск
+#: контура после смены прокси, перезапуск из окна, раскатка). Надзиратель видел
+#: такой останов как «демон упал» ⇒ в корзину КАРМАНА уходила задача «починить
+#: программу» про остановку, которую заказала сама программа (живые случаи
+#: 05–06.12: промты #1391, #1409).
+PLANNED_WINDOW = 300
+
+#: Отметки «остановили по плану» — **в памяти** процесса (запасной путь, если
+#: ядро на машине ещё старше программы и в нём этих функций нет). Основной
+#: путь — файл на диске (см. `minigen_core.mark_daemon_planned`): останавливает
+#: один экземпляр программы (окно), а замечает другой (фоновый надзиратель).
+_PLANNED_STOPS: dict[str, float] = {}
+
+#: Потолок файла ошибок демона (больше — подрезаем хвост).
+DAEMON_LOG_MAX = 256 * 1024
+DAEMON_LOG_KEEP = 64 * 1024
+
+
+#: Папка с ошибками демонов (туда пишем их stderr — там traceback).
+def _logs_dir() -> Path:
+    return (Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+            / "minigen-gui" / "daemon-logs")
 
 #: Демон опознаётся по командной строке, которая **ЗАКАНЧИВАЕТСЯ** именем
 #: скрипта: демон запускается без аргументов, а разовые вызовы (`--send`,
@@ -342,12 +368,32 @@ def start(spec: dict[str, str], grace: float = 0.0) -> dict[str, Any]:
     flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
              | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
              | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # ⚠️ stderr демона уходит **в файл**, а не в `DEVNULL`: упавший демон
+    # оставлял после себя нулевой след, и задача «починить программу» уходила
+    # в корзину КАРМАНА без единого слова о причине (живые случаи 05–06.12:
+    # промты #1391, #1409). stdout оставляем в `DEVNULL` — демон пишет в
+    # общий журнал сам (`core.log`), второй раз это писать незачем.
+    err_path = daemon_log_path(spec)
+    err_file = None
+    try:
+        err_path.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_daemon_log(err_path)
+        err_file = open(err_path, "ab")
+    except OSError:
+        err_file = None
     try:
         proc = subprocess.Popen(["python", str(path)], cwd=str(_bin()), env=_child_env(),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, creationflags=flags)
+                                stderr=err_file if err_file is not None else subprocess.DEVNULL,
+                                creationflags=flags)
     except OSError as exc:
         return {"ok": False, "error": "не запустился: %s" % exc}
+    finally:
+        if err_file is not None:
+            try:
+                err_file.close()      # ребёнок держит свой дескриптор
+            except OSError:
+                pass
     deadline = time.time() + START_TIMEOUT
     while time.time() < deadline:
         pids = daemon_pids(spec)
@@ -362,7 +408,13 @@ def stop(spec: dict[str, str]) -> dict[str, Any]:
 
     ⚠️ Как и в `start`: не видимый окном демон (повышенные права) мы
     останавливаем через надзирателя — иначе он бы и не остановился.
+
+    ⚠️ Здесь же — **отметка «остановлен по плану»** (до остановки, а не
+    после): иначе надзиратель успевает увидеть «демон упал» и отправить
+    задачу «починить программу» про остановку, которую заказала сама
+    программа (промты КАРМАНА #1391, #1409, #1422).
     """
+    mark_planned(spec)
     remote = _ask_supervisor(_supervisor_path("/stop", spec.get("script") or ""))
     if remote is not None:
         return remote
@@ -429,13 +481,222 @@ def restart_all() -> dict[str, Any]:
     return {"results": [dict(restart(spec), name=spec["name"]) for spec in DAEMONS]}
 
 
-def _report_crash(text: str) -> None:
+def _core() -> Any | None:
+    """Ядро демонов (`minigen_core`) — если оно доступно на машине."""
+    try:
+        from minigen_state import load_daemons
+        return load_daemons()["core"]
+    except Exception:  # noqa: BLE001 — ядра может не быть (старая раскатка)
+        return None
+
+
+def _planned_file() -> Path:
+    """Файл отметок «остановили по плану» (общий для всех процессов)."""
+    return (Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+            / "minigen-gui" / "daemon-planned.json")
+
+
+def _read_planned_marks() -> dict[str, float]:
+    """Отметки «остановили по плану» — из файла (битый файл ⇒ пусто).
+
+    Формат — тот же, что у ядра (`minigen_core`): `{скрипт: миллисекунды}`.
+    """
+    try:
+        raw = _planned_file().read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, float] = {}
+    for key, value in data.items():
+        try:
+            out[str(key)] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _write_planned_marks(data: dict[str, float]) -> None:
+    """Записать отметки — атомарно (читают их разные процессы)."""
+    try:
+        path = _planned_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def mark_planned(spec: dict[str, str]) -> None:
+    """Отметить: этого демона программа остановила **сама** (по плану).
+
+    ⚠️ Живой случай 05–06.12 (промты КАРМАНА #1391, #1409, #1422): программа
+    сама останавливает демонов — перезапуск контура после смены прокси
+    (`minigen_api.restart_contour`), перезапуск демона из окна, раскатка.
+    Надзиратель видел это как «демон упал» ⇒ в корзину КАРМАНА уходила задача
+    «починить программу», хотя чинить было нечего: демон поднимался снова.
+
+    ⚠️ Ядро на машине может быть **старше** программы (раскатка ещё не
+    прошла) ⇒ отметку пишем и сами, в тот же файл (см. `minigen_core`).
+    """
+    key = str(spec.get("script") or "")
+    if not key:
+        return
+    core = _core()
+    marker = getattr(core, "mark_daemon_planned", None) if core else None
+    if callable(marker):
+        try:
+            marker(key)
+        except Exception:  # noqa: BLE001 — отметка не должна ломать остановку
+            pass
+    else:
+        marks = _read_planned_marks()
+        marks[key] = int(time.time() * 1000)
+        _write_planned_marks(marks)
+    _PLANNED_STOPS[key] = time.time()
+
+
+def was_planned(spec: dict[str, str], window: float = PLANNED_WINDOW) -> bool:
+    """Останавливали ли этого демона по плану (программа, окно, раскатка)?"""
+    key = str(spec.get("script") or "")
+    if not key:
+        return False
+    core = _core()
+    checker = getattr(core, "daemon_was_planned", None) if core else None
+    if callable(checker):
+        try:
+            if checker(key):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        # ядро на машине ещё старое ⇒ читаем файл сами (тот же формат).
+        at = _read_planned_marks().get(key)
+        if isinstance(at, (int, float)) and (time.time() * 1000 - at) <= window * 1000:
+            return True
+    at = _PLANNED_STOPS.get(key)
+    if not at:
+        return False
+    if (time.time() - at) > window:
+        _PLANNED_STOPS.pop(key, None)
+        return False
+    return True
+
+
+def clear_planned(spec: dict[str, str]) -> None:
+    """Снять отметку «остановили по плану» — она **использована**.
+
+    ⚠️ Отметка живёт одна смерть: демона остановили по плану, надзиратель
+    увидел смерть и не отправил ложную задачу ⇒ отметка больше не нужна.
+    Без этого она висела бы ещё минут пять, и **настоящее** падение в этом
+    окне осталось бы без отчёта.
+    """
+    key = str(spec.get("script") or "")
+    if not key:
+        return
+    _PLANNED_STOPS.pop(key, None)
+    marks = _read_planned_marks()
+    if key in marks:
+        marks.pop(key, None)
+        _write_planned_marks(marks)
+
+
+def daemon_log_path(spec: dict[str, str]) -> Path:
+    """Файл ошибок демона — туда пишем его stderr (там traceback)."""
+    name = Path(str(spec.get("script") or "")).name or "daemon"
+    return _logs_dir() / ("%s.err.log" % name)
+
+
+def _rotate_daemon_log(path: Path) -> None:
+    """Убрать прошлый след демона: свежий запуск — свежий файл.
+
+    ⚠️ Старый файл не выбрасываем, а переименовываем: он и есть след падения,
+    и читать его надо **до** подъёма демона (см. `_supervise_pass`).
+    """
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return
+        prev = path.with_name(path.stem + ".prev.log")
+        path.replace(prev)
+        _trim_daemon_log(prev)
+    except OSError:
+        pass
+
+
+def _trim_daemon_log(path: Path) -> None:
+    """Не дать файлу ошибок демона расти бесконечно (оставляем хвост)."""
+    try:
+        if not path.is_file() or path.stat().st_size < DAEMON_LOG_MAX:
+            return
+        data = path.read_bytes()
+        path.write_bytes(data[-DAEMON_LOG_KEEP:])
+    except OSError:
+        pass
+
+
+def daemon_error_tail(spec: dict[str, str], lines: int = 6) -> str:
+    """Хвост ошибок демона (последние строки stderr) — короткой строкой.
+
+    ⚠️ Раньше stderr демона уходил в `DEVNULL` ⇒ упавший демон не оставлял
+    **никакого** следа: в корзину КАРМАНА уходила задача «починить программу»
+    без единого слова о причине (живые случаи 05–06.12: промты #1391, #1409).
+    Теперь след есть — и он едет вместе с задачей.
+    """
+    path = daemon_log_path(spec)
+    try:
+        if not path.is_file():
+            return ""
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    tail = [line.strip() for line in text.splitlines() if line.strip()]
+    if not tail:
+        return ""
+    return " / ".join(tail[-lines:])[:300]
+
+
+def _crash_text(spec: dict[str, str], res: dict[str, Any], tail: str = "") -> str:
+    """Честный текст сбоя: что **на самом деле** случилось с демоном.
+
+    ⚠️ Раньше текст всегда был один: «демон упал — программа осталась без этой
+    функции». Это было неправдой: надзиратель поднимает демона через минуту
+    ⇒ программа **не** оставалась без функции. Правда — в двух случаях:
+    демон упал и его подняли снова (чинить надо его код) либо демон упал и
+    остался лежать (вот тогда программа без этой функции).
+    """
+    name = str(spec.get("name") or spec.get("script") or "")
+    role = str(spec.get("role") or "")
+    if res.get("ok") and res.get("already"):
+        # демон поднялся сам (умеет перезапускаться сам) — программа лишь
+        # убедилась, что он жив.
+        text = ("демон «%s» (%s) упал — поднялся сам, сейчас жив "
+                "(чинить надо его код)" % (name, role))
+    elif res.get("ok"):
+        text = ("демон «%s» (%s) упал — программа подняла его снова "
+                "(чинить надо его код)" % (name, role))
+    else:
+        text = ("демон «%s» (%s) упал и не поднялся — программа осталась без "
+                "этой функции" % (name, role))
+    if tail:
+        text += " | след в логе демона: %s" % tail
+    return text
+
+
+def _report_crash(spec: dict[str, str], res: dict[str, Any], tail: str = "") -> None:
     """Сбой программы — в «ящик отчётов» (промт КАРМАНА #185).
 
     Отчёт с видом `crash` доходит до «Управляющего» как **задача**: починить
     код и выпустить обновление. Падение демона — это не «ошибка инструмента»:
     программа осталась без половины своих функций.
+
+    ⚠️ Промт КАРМАНА #1409: отчёт уходит **после** подъёма демона и говорит,
+    чем кончилось: подняли снова (чинить надо код демона) или не подняли
+    (вот тогда программа без этой функции).
     """
+    text = _crash_text(spec, res, tail)
     try:
         from minigen_state import load_daemons
         import minigen_errors as errors_mod
@@ -460,6 +721,56 @@ def _just_replaced(spec: dict[str, str]) -> bool:
         return (time.time() - path.stat().st_mtime) < 300
     except OSError:
         return False
+
+
+def _supervise_pass(alive_seen: dict[str, bool]) -> None:
+    """Один проход надзора: проверить демонов, поднять упавшего, отметить сбой.
+
+    ⚠️ Промт КАРМАНА #185: демон, который **был жив и упал**, — это сбой самой
+    программы ⇒ отчёт с видом `crash` ⇒ задача «Управляющему» (починить код
+    и выпустить обновление). Отчёт идёт только по переходу «жив → мёртв»:
+    при старте программы демоны ещё не подняты — это не сбой.
+
+    ⚠️ Сбой **не** значит «программа осталась без функции»: демона поднимают
+    сразу же (GRACE + старт). Поэтому отправляем отчёт **после** подъёма и
+    говорим, что вышло: подняли снова (чинить надо код демона) или не
+    подняли (вот тогда программа без этой функции).
+
+    ⚠️ Остановка **по плану** — не сбой: программа сама останавливает
+    демонов (перезапуск контура после смены прокси, перезапуск из окна,
+    раскатка). Такие остановки помечены заранее (`mark_planned`).
+    """
+    for spec in DAEMONS:
+        try:
+            key = str(spec.get("script") or "")
+            alive = bool(daemon_pids(spec))
+            was_alive = bool(alive_seen.get(key))
+            alive_seen[key] = alive
+            if alive:
+                continue
+            planned = was_planned(spec)
+            crash = (was_alive and key not in NO_CRASH_REPORT
+                     and not _just_replaced(spec) and not planned)
+            if planned:
+                # Отметка использована: падение, которое мы сейчас увидели, —
+                # это и есть плановый останов. Настоящее падение (если будет)
+                # отчёт получит.
+                clear_planned(spec)
+            # След читаем **до** подъёма: подъём уводит прошлый файл в сторону.
+            tail = daemon_error_tail(spec) if crash else ""
+            res = start(spec, grace=GRACE)
+            if res.get("ok"):
+                try:
+                    from minigen_state import load_daemons
+                    load_daemons()["core"].log(
+                        "ДЕМОНЫ: %s не жил — поднял (pid %s)"
+                        % (spec["name"], (res.get("pids") or ["—"])[0]))
+                except Exception:  # noqa: BLE001
+                    pass
+            if crash:
+                _report_crash(spec, res, tail)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def supervise_loop(stop_flag: threading.Event | None = None,
@@ -492,26 +803,5 @@ def supervise_loop(stop_flag: threading.Event | None = None,
             # аккаунты у КАРМАНА дважды)
             stop_flag.wait(RESPAWN_EVERY)
             continue
-        for spec in DAEMONS:
-            try:
-                key = str(spec.get("script") or "")
-                alive = bool(daemon_pids(spec))
-                was_alive = bool(alive_seen.get(key))
-                alive_seen[key] = alive
-                if (was_alive and not alive and not _just_replaced(spec)
-                        and key not in NO_CRASH_REPORT):
-                    _report_crash("демон «%s» (%s) упал — программа осталась без "
-                                  "этой функции" % (spec["name"], spec["role"]))
-                if not alive:
-                    res = start(spec, grace=GRACE)
-                    if res.get("ok"):
-                        try:
-                            from minigen_state import load_daemons
-                            load_daemons()["core"].log(
-                                "ДЕМОНЫ: %s не жил — поднял (pid %s)"
-                                % (spec["name"], (res.get("pids") or ["—"])[0]))
-                        except Exception:  # noqa: BLE001
-                            pass
-            except Exception:  # noqa: BLE001
-                pass
+        _supervise_pass(alive_seen)
         stop_flag.wait(RESPAWN_EVERY)

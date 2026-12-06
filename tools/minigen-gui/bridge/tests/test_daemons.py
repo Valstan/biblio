@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -27,6 +28,32 @@ sys.path.insert(0, str(BRIDGE_DIR))
 
 import minigen_daemons as daemons   # noqa: E402
 import minigen_state as state       # noqa: E402
+
+
+class _FakeCore:
+    """Ядро вместо боевого: журнал машины тест трогать не должен."""
+
+    def log(self, msg: str) -> None:
+        return None
+
+
+#: Отметки «остановили по плану» тест пишет во временный файл — **боевую
+#: машину трогать нельзя** (иначе тест оставил бы на ней отметку, а по ней
+#: надзиратель решил бы, что падение «плановое»).
+_TMP: dict = {}
+
+
+def setUpModule() -> None:
+    _TMP["dir"] = tempfile.TemporaryDirectory()
+    _TMP["saved"] = daemons._planned_file
+    daemons._planned_file = lambda: Path(_TMP["dir"].name) / "daemon-planned.json"
+
+
+def tearDownModule() -> None:
+    daemons._planned_file = _TMP["saved"]
+    _TMP["dir"].cleanup()
+
+
 def _reset_status_cache() -> None:
     """Сбросить кэш статуса демонов (иначе тесты видели бы чужой ответ)."""
     daemons._STATUS_CACHE.update({"at": 0.0, "value": None})
@@ -262,6 +289,239 @@ class ApiTest(unittest.TestCase):
             finally:
                 minigen_api.TOKEN_FILE = old_token_file
                 minigen_api.LOCAL = old_local
+
+
+class CrashReportTest(unittest.TestCase):
+    """Отчёт о падении демона — **правдивый** (промт КАРМАНА #1409).
+
+    Живой случай 05–06.12: демоны упали, надзиратель поднял их снова через
+    минуту — а программа писала «программа осталась без этой функции» и
+    отправляла в корзину КАРМАНА задачу «починить программу» (промты #1391,
+    #1409). Проверяем:
+
+    - отчёт уходит **после** подъёма и говорит, чем кончилось;
+    - остановка **по плану** (программа остановила демона сама) — не сбой;
+    - след падения (stderr демона) едет вместе с отчётом.
+    """
+
+    def setUp(self) -> None:
+        self._saved = {
+            "pids": daemons.daemon_pids,
+            "start": daemons.start,
+            "report": daemons._report_crash,
+            "planned": daemons.was_planned,
+            "replaced": daemons._just_replaced,
+            "tail": daemons.daemon_error_tail,
+            "logs": daemons._logs_dir,
+        }
+        self.reports: list[tuple[dict, dict, str]] = []
+        daemons.daemon_pids = lambda spec: []
+        daemons.start = lambda spec, grace=0.0: {"ok": True, "pids": [777]}
+        daemons._report_crash = lambda spec, res, tail="": self.reports.append(
+            (spec, res, tail))
+        daemons.was_planned = lambda spec, window=daemons.PLANNED_WINDOW: False
+        daemons._just_replaced = lambda spec: False
+        daemons.daemon_error_tail = lambda spec, lines=6: ""
+        # ⚠️ Живой журнал — не трогаем: тест не должен писать в журнал машины.
+        import minigen_state
+        self._saved["load"] = minigen_state.load_daemons
+        minigen_state.load_daemons = lambda: {"core": _FakeCore()}
+
+    def tearDown(self) -> None:
+        import minigen_state
+        daemons.daemon_pids = self._saved["pids"]
+        daemons.start = self._saved["start"]
+        daemons._report_crash = self._saved["report"]
+        daemons.was_planned = self._saved["planned"]
+        daemons._just_replaced = self._saved["replaced"]
+        daemons.daemon_error_tail = self._saved["tail"]
+        daemons._logs_dir = self._saved["logs"]
+        minigen_state.load_daemons = self._saved["load"]
+
+    def _pass(self, previously_alive: bool) -> None:
+        """Один проход надзора; `previously_alive` — демон был жив до этого."""
+        spec = daemons.DAEMONS[0]
+        seen = {str(spec["script"]): previously_alive}
+        daemons._supervise_pass(seen)
+
+    def test_report_says_the_daemon_was_raised_again(self) -> None:
+        """Демон упал, но программа его подняла — это не «осталась без функции»."""
+        self._pass(previously_alive=True)
+        self.assertEqual(len(self.reports), 1, "падение демона — отчёт нужен")
+        spec, res, _tail = self.reports[0]
+        text = daemons._crash_text(spec, res, "")
+        self.assertIn("подняла его снова", text)
+        self.assertNotIn("осталась без", text)
+
+    def test_report_says_the_daemon_came_back_on_its_own(self) -> None:
+        """Демон поднялся сам — правда: он жив, чинить надо его код."""
+        daemons.start = lambda spec, grace=0.0: {"ok": True, "already": True,
+                                                 "pids": [778]}
+        self._pass(previously_alive=True)
+        self.assertEqual(len(self.reports), 1)
+        spec, res, _tail = self.reports[0]
+        text = daemons._crash_text(spec, res, "")
+        self.assertIn("поднялся сам", text)
+        self.assertNotIn("осталась без", text)
+
+    def test_report_says_the_program_lost_the_function(self) -> None:
+        """Не поднялся — вот тогда правда: программа осталась без функции."""
+        daemons.start = lambda spec, grace=0.0: {"ok": False, "error": "не поднялся"}
+        self._pass(previously_alive=True)
+        self.assertEqual(len(self.reports), 1)
+        spec, res, _tail = self.reports[0]
+        text = daemons._crash_text(spec, res, "")
+        self.assertIn("осталась без", text)
+        self.assertIn("не поднялся", text)
+
+    def test_planned_stop_is_not_a_crash(self) -> None:
+        """Программа остановила демона сама — сбоя не было."""
+        daemons.was_planned = lambda spec, window=daemons.PLANNED_WINDOW: True
+        self._pass(previously_alive=True)
+        self.assertEqual(self.reports, [],
+                         "остановка по плану — не сбой, отчёт не нужен")
+
+    def test_no_report_when_the_daemon_was_never_alive(self) -> None:
+        """При старте программы демоны ещё не подняты — это не сбой."""
+        self._pass(previously_alive=False)
+        self.assertEqual(self.reports, [])
+
+    def test_the_trace_of_the_daemon_goes_with_the_report(self) -> None:
+        """След падения едет вместе с отчётом — иначе задача без причины."""
+        daemons.daemon_error_tail = lambda spec, lines=6: (
+            "Traceback (most recent call last): ValueError: прокси мёртв")
+        self._pass(previously_alive=True)
+        self.assertEqual(len(self.reports), 1)
+        spec, res, tail = self.reports[0]
+        text = daemons._crash_text(spec, res, tail)
+        self.assertIn("ValueError: прокси мёртв", text)
+
+    def test_the_daemon_gets_a_file_for_its_errors(self) -> None:
+        """stderr демона — в файл, а не в никуда (след должен остаться)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            daemons._logs_dir = lambda: Path(tmp)
+            spec = daemons.DAEMONS[0]
+            captured: dict = {}
+            calls = {"n": 0}
+
+            def fake_pids(_spec):
+                # первый раз — «демона нет» (иначе подъёма не будет),
+                # дальше — процесс «появился» (иначе ждём 20 с).
+                calls["n"] += 1
+                return [] if calls["n"] == 1 else [999]
+
+            def fake_popen(args, **kwargs):
+                captured.update(kwargs)
+                captured["args"] = args
+                return type("P", (), {"pid": 4242})()
+
+            saved = {
+                "pids": daemons.daemon_pids,
+                "popen": daemons.subprocess.Popen,
+                "script": daemons.script_path,
+                "ask": daemons._ask_supervisor,
+                "env": daemons._child_env,
+                "logs": daemons._logs_dir,
+            }
+            daemons.daemon_pids = fake_pids
+            daemons.subprocess.Popen = fake_popen
+            daemons.script_path = lambda s: Path(tmp) / "daemon.py"
+            daemons._ask_supervisor = lambda path, timeout=90: None
+            daemons._child_env = lambda: {}
+            daemons.start = self._saved["start"]      # ← настоящий подъём
+            (Path(tmp) / "daemon.py").write_text("# демон\n", encoding="utf-8")
+            try:
+                result = daemons.start(spec)
+            finally:
+                daemons.daemon_pids = saved["pids"]
+                daemons.subprocess.Popen = saved["popen"]
+                daemons.script_path = saved["script"]
+                daemons._ask_supervisor = saved["ask"]
+                daemons._child_env = saved["env"]
+                daemons._logs_dir = self._saved["logs"]   # ← настоящая папка
+                daemons.start = self._saved["start"]
+            self.assertTrue(result["ok"])
+            stderr = captured.get("stderr")
+            self.assertNotEqual(stderr, daemons.subprocess.DEVNULL,
+                                "stderr демона уходит в DEVNULL — след пропадает")
+            self.assertTrue(hasattr(stderr, "write"),
+                            "stderr демона должен быть файлом")
+            log_file = Path(tmp) / "minimax-autheal.py.err.log"
+            self.assertTrue(log_file.exists(), "файл ошибок демона не создан")
+            self.assertTrue(str(daemons.daemon_log_path(spec)).endswith(
+                "daemon-logs" + os.sep + "minimax-autheal.py.err.log"),
+                "файл ошибок демона лежит не в папке daemon-logs")
+
+
+class PlannedStopMarkerTest(unittest.TestCase):
+    """Отметка «остановили по плану» — общая для всех экземпляров программы."""
+
+    def setUp(self) -> None:
+        import minigen_state
+        self._saved_load = minigen_state.load_daemons
+        minigen_state.load_daemons = lambda: {"core": _FakeCore()}
+
+    def tearDown(self) -> None:
+        import minigen_state
+        minigen_state.load_daemons = self._saved_load
+
+    def test_mark_and_check(self) -> None:
+        spec = daemons.DAEMONS[0]
+        key = str(spec["script"])
+        daemons._PLANNED_STOPS.pop(key, None)
+        self.assertFalse(daemons.was_planned(spec))
+        daemons.mark_planned(spec)
+        self.assertTrue(daemons.was_planned(spec))
+        daemons._PLANNED_STOPS.pop(key, None)
+
+    def test_stop_marks_the_daemon_as_planned(self) -> None:
+        """Остановка **по плану** помечается — иначе это ложный «сбой»."""
+        spec = daemons.DAEMONS[0]
+        key = str(spec["script"])
+        daemons._PLANNED_STOPS.pop(key, None)
+        saved_pids = daemons.daemon_pids
+        saved_ask = daemons._ask_supervisor
+        daemons.daemon_pids = lambda s: []
+        daemons._ask_supervisor = lambda path, timeout=90: {"ok": True}
+        try:
+            daemons.stop(spec)
+        finally:
+            daemons.daemon_pids = saved_pids
+            daemons._ask_supervisor = saved_ask
+        self.assertTrue(daemons.was_planned(spec))
+        daemons._PLANNED_STOPS.pop(key, None)
+
+    def test_the_mark_is_used_up_after_the_death(self) -> None:
+        """Отметка живёт **одну** смерть: настоящее падение отчёт получит."""
+        spec = daemons.DAEMONS[0]
+        key = str(spec["script"])
+        daemons._PLANNED_STOPS.pop(key, None)
+        daemons.mark_planned(spec)
+        self.assertTrue(daemons.was_planned(spec))
+        daemons.clear_planned(spec)
+        self.assertFalse(daemons.was_planned(spec),
+                         "отметка не снята — настоящее падение ушло бы без отчёта")
+        daemons._PLANNED_STOPS.pop(key, None)
+
+    def test_the_marker_lives_in_a_file(self) -> None:
+        """Отметка — на диске: останавливает один процесс, замечает другой.
+
+        ⚠️ Ядро на машине может быть старше программы (раскатка не прошла) ⇒
+        программа пишет отметку **сама**, в тот же файл, что и ядро.
+        """
+        spec = daemons.DAEMONS[0]
+        key = str(spec["script"])
+        daemons._PLANNED_STOPS.pop(key, None)
+        daemons.mark_planned(spec)
+        marker = daemons._planned_file()
+        self.assertTrue(marker.is_file(),
+                        "отметка не записана на диск — другой процесс её не увидит")
+        self.assertIn(key, marker.read_text(encoding="utf-8"))
+        # другой процесс: память пуста, отметка — только в файле
+        daemons._PLANNED_STOPS.pop(key, None)
+        self.assertTrue(daemons.was_planned(spec),
+                        "отметка из файла не видна (ядро ещё старое)")
+        daemons._PLANNED_STOPS.pop(key, None)
 
 
 class ConfigWriteRaceTest(unittest.TestCase):
