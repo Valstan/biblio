@@ -513,6 +513,14 @@ def donor_areas(target: Path, running: set = None) -> list:
     for area in list_areas():
         if area.name == target.name:
             continue
+        # ⚠️ Главный десктоп — **окно владельца**: его вход не отдают **никогда**.
+        # Он запускается без `--user-data-dir` в `.minimax-areas`, поэтому
+        # `running_areas()` его не видит — а без этой проверки «своя ротация»
+        # забрала бы вход у окна, где владелец работает (живой случай
+        # 06.12.2026: приёмка `test_switch_rotate.py` — «аккаунт взят из
+        # .minimax»).
+        if is_main_area(area):
+            continue
         if area.name in running:
             continue
         if area_busy(area):
