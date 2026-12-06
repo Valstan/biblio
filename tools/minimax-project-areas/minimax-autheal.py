@@ -1163,9 +1163,10 @@ def extend_account(switch, area: dict) -> bool:
     повторялся каждые полчаса. Теперь «продления нет» ⇒ берём новый аккаунт.
     """
     res = claim_bonus(switch, area["dir"])
-    ok = bool(res.get("granted"))
+    ok = bool(res.get("granted")) if isinstance(res, dict) else False
     log("%s: продление аккаунта (claim) — %s ⇒ %s" % (
-        area["title"], res.get("note") or "", "продлён" if ok else "не продлён"))
+        area["title"], (res.get("note") or "") if isinstance(res, dict) else str(res),
+        "продлён" if ok else "не продлён"))
     if ok:
         # Отказ снят: аккаунт снова с очками. Пометку «последнего лечения»
         # двигаем ⇒ сторож сессий отдаст «Продолжай» ровно один раз.
@@ -1448,7 +1449,8 @@ def renew(switch, area: dict, burst: list = None) -> tuple:
     # Бонусные очки нового аккаунта — до «Продолжай», чтобы агент начал
     # работать уже с очками (claim идемпотентен по суткам).
     res = claim_bonus(switch, area["dir"])
-    log("%s: бонусные очки — %s" % (area["title"], res.get("note") or ""))
+    note = res.get("note") or "" if isinstance(res, dict) else str(res)
+    log("%s: бонусные очки — %s" % (area["title"], note))
 
     # Смена аккаунта = СМЕНА ЛОГИНА. Перезагрузки десктопа НЕТ.
     #

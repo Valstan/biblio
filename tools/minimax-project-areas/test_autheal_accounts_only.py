@@ -88,7 +88,7 @@ def renew_without_session_writes(mod, area_dir: pathlib.Path) -> tuple:
     old_state_file = mod.STATE_FILE
     mod.subprocess = FakeSubprocess
     mod.pull_account = lambda switch, area: (0, "аккаунт получен (тест)")
-    mod.claim_bonus = lambda switch, adir: "бонус активирован"
+    mod.claim_bonus = lambda switch, adir: {"granted": True, "note": "бонус активирован"}
     mod.login_lost = lambda adir: ""
     mod.store_generation = lambda adir: 7
     mod.desktop_running = lambda slug: False
