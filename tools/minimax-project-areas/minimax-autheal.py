@@ -436,7 +436,7 @@ def healable_areas() -> list:
             if a["autoheal"] and a["dir"].is_dir() and a["dir"].name in running]
 
 
-def last_install_ts(area_dir: Path) -> int:
+def last_install_ts(area_dir: Path, slug: str = "") -> int:
     """Когда в область посажен ТЕКУЩИЙ аккаунт (profile.json, updated_at).
 
     ⚠️ `profile.json` переписывает **сам десктоп** при каждом входе (примерно
@@ -453,8 +453,20 @@ def last_install_ts(area_dir: Path) -> int:
         prof = int(datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S").timestamp() * 1000) if ts else 0
     except (OSError, ValueError, KeyError, TypeError):
         prof = 0
-    slug = area_dir.name.replace("p-", "")
-    known = (_state.get("install") or {}).get(slug) or {}
+    # ⚠️ Ключ состояния установки — **слаг области** (`renew` пишет
+    # `_state["install"][slug]`), а не имя каталога. У главного десктопа
+    # каталог называется `.minimax`, а слаг — `main` (он вне AREAS_ROOT) ⇒ по
+    # имени каталога ключ не совпадал, якорь установки оставался нулевым, и
+    # отказы по очкам из прошлых суток держали область на вердикте «ОТКАЗ ПО
+    # ОЧКАМ» даже после успешной смены аккаунта (живой случай 06.12.2026).
+    known = {}
+    for key in (slug, area_dir.name.replace("p-", "")):
+        if not key:
+            continue
+        found = (_state.get("install") or {}).get(key) or {}
+        if found:
+            known = found
+            break
     gen = store_generation(area_dir)
     if known and gen and int(known.get("generation") or 0) == int(gen):
         return min(int(known.get("at") or 0) or prof, prof or int(known.get("at") or 0))
@@ -808,7 +820,7 @@ def account_anchor(area: dict) -> int:
     одной области), отказом по очкам считаться не должны — иначе лечащий
     переключает аккаунт по кругу, не давая очкам израсходоваться.
     """
-    inst = last_install_ts(area["dir"])
+    inst = last_install_ts(area["dir"], area.get("slug") or "")
     act = int(_state["activated"].get(area["slug"], 0) or 0)
     return max(inst, act)
 
@@ -1062,19 +1074,42 @@ def diagnose(area: dict) -> dict:
 
 # ────────────────────────────────────────────────────────── лечение
 
-def claim_bonus(switch, area_dir: Path) -> str:
-    """Активировать бонусные очки нового аккаунта (claim).
+def claim_bonus(switch, area_dir: Path) -> dict:
+    """Активировать бонусные очки аккаунта (claim).
+
+    Возвращает {"granted": bool, "note": str, ...}. `granted` — **очки
+    начислены СЕЙЧАС**, а не «клетка панели забрана».
 
     Важно: **чтение панели очки не начисляет** — начисляет только `claim`
     (`POST …/signin/claim`). Рантайм обычно забирает бонус сам, когда
     начинает работать под аккаунтом, но не всегда (и не успевает при
     мгновенном рестарте) ⇒ делаем claim явно и проверяем результат по панели.
     Claim идемпотентен по суткам: повтор вернёт «уже получено» без очков.
+
+    ⚠️ Живой случай 06.12.2026 (главный десктоп): панель показывала «клетка 7
+    (status 3, очки 1000)», а провайдер отвечал «insufficient balance
+    (1008)». Панель отдаёт **дневной грант, а не остаток баланса** ⇒ «клетка
+    забрана» не доказывает, что аккаунт продлён. Старый код считал это
+    продлением, новый аккаунт не брал, и нитка стояла мёртвой, а цикл
+    повторялся каждые полчаса. Поэтому продлением считаем состоявшимся
+    ТОЛЬКО если клетка ДО claim не была забрана и стала забрана ПОСЛЕ него.
     """
     rec = (switch.read_store(area_dir).get("records") or {}).get(switch.store_key(area_dir)) or {}
     token = rec.get("accessToken") or ""
     if not token:
-        return "нет access-токена в сторе"
+        return {"granted": False, "note": "нет access-токена в сторе"}
+    # 1) состояние клетки ДО claim: сегодняшняя клетка уже забрана ⇒ claim
+    #    сегодня очков НЕ даст (идемпотентен по суткам) ⇒ продления не будет.
+    was_claimed = False
+    before_ok = False
+    try:
+        st_b, payload_b = switch.panel(token)
+        if st_b == 200:
+            cell_before = switch.today_cell(payload_b) or {}
+            was_claimed = bool(switch.claimed(cell_before))
+            before_ok = True
+    except Exception:  # noqa: BLE001 — панель не ответила ⇒ продление не проверяем
+        before_ok = False
     url = "%s/claim?timezone_id=%s" % (switch.PANEL_BASE, switch.SIGNIN_TZ)
     req = urllib.request.Request(
         url,
@@ -1092,12 +1127,23 @@ def claim_bonus(switch, area_dir: Path) -> str:
         except ValueError:
             body = {}
     except Exception as exc:  # noqa: BLE001
-        return "claim не прошёл: %s" % exc
+        return {"granted": False, "note": "claim не прошёл: %s" % exc}
+    # ⚠️ Ответ панели лежит в `data` (живой ответ 06.12.2026:
+    #    {"data":{"claim_result":2,"day_no":7,"points":1000,...}}). Старый код
+    #    читал верхний уровень ⇒ в журнале всегда было «claim=?».
+    data = body.get("data") if isinstance(body.get("data"), dict) else body
+    claim_result = data.get("claim_result")
     # проверка по панели: клетка «сегодня» должна стать «забрано» (status 3)
     status, payload = switch.panel(token)
-    cell = switch.today_cell(payload)
-    return "claim=%s, панель %s, клетка %s (status %s, очки %s)" % (
-        body.get("claim_result", "?"), status, cell.get("day_no"), cell.get("status"), cell.get("points"))
+    cell = switch.today_cell(payload) if payload else {}
+    now_claimed = bool(switch.claimed(cell)) if cell else False
+    points = int(cell.get("points") or 0) if cell else 0
+    granted = bool(before_ok and not was_claimed and now_claimed and points > 0)
+    note = ("claim=%s, панель %s, клетка %s (status %s, очки %s)%s ⇒ %s" % (
+        claim_result, status, cell.get("day_no"), cell.get("status"), points,
+        "" if was_claimed else " [бонус получен сейчас]",
+        "продлён" if granted else "продления нет"))
+    return {"granted": granted, "note": note, "result": claim_result, "points": points}
 
 
 def extend_account(switch, area: dict) -> bool:
@@ -1108,25 +1154,18 @@ def extend_account(switch, area: dict) -> bool:
     ⇒ порядок: сначала продлить (это бесплатно — пул Кармана не тратится),
     и только если продление не вышло — брать следующий аккаунт.
 
-    Claim идемпотентен по суткам: повтор вернёт «уже получено» без очков.
-    Продлённым считаем только то, что панель подтвердила: клетка «сегодня»
-    забрана (status 3) и в ней есть очки.
+    ⚠️ Продление состоялось **только если бонус начислен СЕЙЧАС**
+    (`claim_bonus` → `granted`). Claim идемпотентен по суткам, а панель
+    показывает **дневной грант, а не остаток баланса**: «клетка забрана,
+    очки 1000» не значит «очки есть». Живой случай 06.12.2026: главный
+    десктоп упирался в «insufficient balance», лечащий видел по панели
+    «продлил», новый аккаунт не брал — и нитка стояла мёртвой, а цикл
+    повторялся каждые полчаса. Теперь «продления нет» ⇒ берём новый аккаунт.
     """
     res = claim_bonus(switch, area["dir"])
-    ok = False
-    try:
-        rec = (switch.read_store(area["dir"]).get("records") or {}).get(
-            switch.store_key(area["dir"])) or {}
-        tok = rec.get("accessToken") or ""
-        status, payload = switch.panel(tok) if tok else (0, {})
-        cell = switch.today_cell(payload) if payload else {}
-        ok = bool(status == 200
-                  and switch.claimed(cell)
-                  and int(cell.get("points") or 0) > 0)
-    except Exception:  # noqa: BLE001 — панель не ответила ⇒ продления нет
-        ok = False
+    ok = bool(res.get("granted"))
     log("%s: продление аккаунта (claim) — %s ⇒ %s" % (
-        area["title"], res, "продлён" if ok else "не продлён"))
+        area["title"], res.get("note") or "", "продлён" if ok else "не продлён"))
     if ok:
         # Отказ снят: аккаунт снова с очками. Пометку «последнего лечения»
         # двигаем ⇒ сторож сессий отдаст «Продолжай» ровно один раз.
@@ -1409,7 +1448,7 @@ def renew(switch, area: dict, burst: list = None) -> tuple:
     # Бонусные очки нового аккаунта — до «Продолжай», чтобы агент начал
     # работать уже с очками (claim идемпотентен по суткам).
     res = claim_bonus(switch, area["dir"])
-    log("%s: бонусные очки — %s" % (area["title"], res))
+    log("%s: бонусные очки — %s" % (area["title"], res.get("note") or ""))
 
     # Смена аккаунта = СМЕНА ЛОГИНА. Перезагрузки десктопа НЕТ.
     #
@@ -1428,20 +1467,29 @@ def renew(switch, area: dict, burst: list = None) -> tuple:
     lost = login_lost(area["dir"])
     if was_logged_out or lost:
         why_lost = lost or "десктоп был без входа"
-        log("%s: десктоп без входа (%s) — перезапускаю, чтобы он вошёл новым аккаунтом" % (
-            area["title"], why_lost))
-        if desktop_running(slug):
-            restart_area(slug)
-            ok, _at, why = wait_activation(area)
-            if not ok:
-                log("%s: после перезапуска вход НЕ подтверждён — %s (область останется "
-                    "на экране входа; нужен вход владельца или новый аккаунт)" % (
-                        area["title"], why))
-                return False, "вход не подтверждён: %s" % why
-            log("%s: вход подтверждён после перезапуска" % area["title"])
+        if area.get("is_main") and desktop_running(slug):
+            # ⚠️ Главный десктоп — **окно владельца**: закрывать его нельзя
+            # (в нём идёт его работа). Новый токен рантайм подхватит сам на
+            # следующем запросе, а окно может остаться на экране входа —
+            # сессиям это не мешает.
+            log("%s: десктоп без входа (%s) — главный десктоп НЕ перезапускаем "
+                "(это окно владельца), новый вход подхватит рантайм" % (
+                    area["title"], why_lost))
         else:
-            log("%s: десктоп не запущен — окно не открываем; когда владелец запустит "
-                "область, она войдёт новым входом" % area["title"])
+            log("%s: десктоп без входа (%s) — перезапускаю, чтобы он вошёл новым аккаунтом" % (
+                area["title"], why_lost))
+            if desktop_running(slug):
+                restart_area(slug)
+                ok, _at, why = wait_activation(area)
+                if not ok:
+                    log("%s: после перезапуска вход НЕ подтверждён — %s (область останется "
+                        "на экране входа; нужен вход владельца или новый аккаунт)" % (
+                            area["title"], why))
+                    return False, "вход не подтверждён: %s" % why
+                log("%s: вход подтверждён после перезапуска" % area["title"])
+            else:
+                log("%s: десктоп не запущен — окно не открываем; когда владелец запустит "
+                    "область, она войдёт новым входом" % area["title"])
     _state["activated"][slug] = int(time.time() * 1000)
     save_cooldowns()
     # ⚠️ ПРОМТ КАРМАНА #174: дальше — **ни одного сообщения в сессию**. Лечащий
