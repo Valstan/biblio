@@ -31,11 +31,26 @@ stdin/stdout: write-end трубы держит родитель-электро�
 машинном конфиге областей (`mcode-project-areas.json`, поле `launch`), и его
 меняют в окне. Старый режим («свой десктоп») и режим «без окна» остаются на
 месте — круг просто их уважает.
+
+⚠️ **Промт КАРМАНА #1369 — мост окна и причина отказа**:
+
+- **Очередь читает мост окна**, а не оболочка окна: процесс
+  `minigen_bridge.py` **без** `--daemon` (фоновый демон очередь не читает).
+  Живой случай 05.12: окно «МиниГена» жило с 04.12 17:11, а моста не было ⇒
+  очередь заданий не читал никто, ни одна нитка круга за сутки не пошла
+  вкладкой. Поэтому «окна нет?» — **догадка**, а мост проверяется: правдивая
+  причина называется прямо, а починку окна делает владелец (перезапуск
+  «МиниГена»).
+- **Причина программы не затирается**: программа честно пишет в задание
+  «в области X уже идёт нитка — вторую не поднимаем», а круг переписывал это
+  на своё «программа не взяла задание» ⇒ разбор в журнале был бесполезен.
+  Теперь причина программы сохраняется в статусе задания.
 """
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -370,13 +385,19 @@ def status_of(task_id: str) -> str:
     return str(item.get("status") or "").strip().lower()
 
 
-def fail_task(task_id: str, error: str) -> bool:
+def fail_task(task_id: str, error: str, keep_reason: bool = True) -> bool:
     """Пометить задание **ошибкой** (круг отказался от нитки).
 
     ⚠️ Промт КАРМАНА #472: задание, которое круг бросил, не должно потом
     поднять программа: «принято» — значит круг ждёт, а «ошибка с причиной» —
     значит нитка не поднята и поднимать её не надо (иначе программа поднимет
     лишнюю нитку в дереве, где уже работает круг ⇒ два писателя, ADR-0011).
+
+    ⚠️ Промт КАРМАНА #1369: **причину программы не затираем**. Программа
+    пишет в задание честное «в области X уже идёт нитка — вторую не
+    поднимаем»; если круг перепишет это на своё «программа не взяла задание»,
+    разбор в журнале бесполезен (живой случай 05.12). Поэтому своя причина
+    подставляется только когда в задании ещё **никто** ничего не написал.
     """
     if not task_id:
         return False
@@ -389,7 +410,8 @@ def fail_task(task_id: str, error: str) -> bool:
             if str(item.get("id") or "") != str(task_id or ""):
                 continue
             item["status"] = STATUS_FAILED
-            item["error"] = str(error or "")
+            existing = str(item.get("error") or "").strip()
+            item["error"] = existing if (keep_reason and existing) else str(error or "")
             item["updated_at"] = int(time.time())
             changed = True
             break
@@ -398,6 +420,106 @@ def fail_task(task_id: str, error: str) -> bool:
         return save_tasks(items[-40:])
     finally:
         _lock_release()
+
+
+# ────────────────────────────────────────────── мост окна программы
+
+#: Мост программы — по имени файла в командной строке.
+BRIDGE_MARK = "minigen_bridge.py"
+
+#: Кэш проверки моста: проверка — это процессы, она не мгновенная.
+_BRIDGE_CACHE: dict[str, Any] = {"at": 0.0, "alive": False}
+
+
+def _bridge_processes() -> list[dict[str, Any]]:
+    """Процессы моста программы: pid и командная строка (пусто — не прочитано)."""
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "
+          "'*%s*' } | Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress"
+          % BRIDGE_MARK)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                              capture_output=True, encoding="utf-8",
+                              errors="replace", timeout=60,
+                              stdin=subprocess.DEVNULL, creationflags=flags)
+    except Exception:  # noqa: BLE001 — нет PowerShell ⇒ мост не виден
+        return []
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    out = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        cmd = str(item.get("CommandLine") or "")
+        if BRIDGE_MARK not in cmd:
+            continue
+        out.append({"pid": int(item.get("ProcessId") or 0), "cmd": cmd})
+    return out
+
+
+def window_bridge_alive(max_age: float = 20.0) -> bool:
+    """Жив ли **мост окна** программы (тот, что читает очередь заданий).
+
+    ⚠️ Мост окна — процесс `minigen_bridge.py` **без** `--daemon`: фоновый
+    демон держит API и демонов, но очередь заданий читает **окно** (промт
+    #471). Живой случай 05.12: окно «МиниГена» жило с 04.12 17:11, а моста
+    окна не было ⇒ очередь не читал никто, ни одна нитка круга за сутки не
+    пошла вкладкой (все шли без окна — около 380 МБ каждая).
+
+    Проверка кэшируется на `max_age` секунд: она стоит процессов, а круг
+    спрашивает её часто.
+    """
+    now = time.time()
+    if now - float(_BRIDGE_CACHE.get("at") or 0) < max_age:
+        return bool(_BRIDGE_CACHE.get("alive"))
+    alive = False
+    for item in _bridge_processes():
+        if "--daemon" in item["cmd"]:
+            continue          # фоновый демон: очередь он не читает
+        alive = True
+        break
+    _BRIDGE_CACHE["at"] = now
+    _BRIDGE_CACHE["alive"] = alive
+    return alive
+
+
+def report_to_panel(text: str, area: str = "") -> None:
+    """Честное предупреждение — в «ящик отчётов» программы (его видит панель).
+
+    ⚠️ Промт КАРМАНА #1369: предупреждение должно быть **видно владельцу**, а
+    не только в журнале полосы: ящик отчётов читает и панель, и встроенная
+    нейросеть программы. Вид `fleet` и уровень `warn` — не сбой программы,
+    поэтому в корзину заданий отчёт не превращается.
+    """
+    try:
+        core().report("warn", "fleet", str(text or ""), area=str(area or ""),
+                      source="minigen")
+    except Exception:  # noqa: BLE001 — ящик отчётов не главное
+        pass
+
+
+def not_taken_reason(area: str = "") -> str:
+    """Честная причина, почему программа не взяла задание.
+
+    ⚠️ Промт КАРМАНА #1369: «окна нет?» — **догадка**, а мост окна проверяем:
+    очередь читает процесс `minigen_bridge.py` без `--daemon`. Если моста нет
+    — называем это прямо (починку окна делает владелец), а не прячем за
+    вопросительным знаком.
+    """
+    where = (" в области %s" % area) if area else ""
+    if not window_bridge_alive():
+        return ("мост окна «МиниГена» не запущен (процесс %s без --daemon не "
+                "найден) — очередь заданий%s никто не читает; починку окна делает "
+                "владелец (перезапуск «МиниГена»)" % (BRIDGE_MARK, where))
+    return ("программа «МиниГен» не взяла задание%s (мост окна жив, но задание не "
+            "прочитано — причина у программы)" % where)
 
 
 # ──────────────────────────────────────────────────────── подъём нитки
@@ -446,19 +568,35 @@ def raise_tab(area: str, repo: str, title: str, text: str,
                     "mode": MODE_TAB, "done": True}
         if status == STATUS_FAILED:
             item = task_of(task_id)
-            return {"ok": False, "task_id": task_id, "area": area,
-                    "error": str(item.get("error") or "программа не подняла нитку")}
+            why = str((item or {}).get("error") or "программа не подняла нитку")
+            # ⚠️ Причина программы — в журнал и в панель как есть: она
+            #    конкретнее любой догадки круга («в области X уже идёт нитка»).
+            report_to_panel("задание %s в области %s отклонено программой: %s"
+                            % (task_id[:12], area, why), area=area)
+            return {"ok": False, "task_id": task_id, "area": area, "error": why}
         time.sleep(CLAIM_POLL_S)
     # ⚠️ Честно: программа не взяла задание — окна нет (или программа занята
     # другим делом и не читает очередь). Нитка не поднята ⇒ откат.
+    # ⚠️ Промт КАРМАНА #1369: причину программы **не затираем** — если она уже
+    #    написана в задании, берём её; иначе называем правдивую причину
+    #    (мост окна жив или мёртв), а не «окна нет?».
     status = status_of(task_id)
     claimed = status == STATUS_CLAIMED
-    why = ("программа взяла задание, но нитку не подняла" if claimed else
-           "программа «МиниГен» не взяла задание (окна нет?)")
+    item = task_of(task_id)
+    program_why = str((item or {}).get("error") or "").strip()
+    if program_why:
+        why = program_why
+    elif claimed:
+        why = "программа взяла задание, но нитку не подняла"
+    else:
+        why = not_taken_reason(area)
     if not claimed:
         # Задание круг бросил ⇒ помечаем ошибкой: программа не должна поднять
         # его позже (в дереве уже работает круг ⇒ два писателя, ADR-0011).
+        # Причина программы при этом **остаётся** (см. `fail_task`).
         fail_task(task_id, why)
+        report_to_panel("задание %s в области %s не взято программой: %s"
+                        % (task_id[:12], area, why), area=area)
     return {"ok": False, "task_id": task_id, "area": area, "claimed": claimed,
             "error": why}
 

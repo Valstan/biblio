@@ -445,11 +445,74 @@ def _opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def karman_section(archived: bool = False):
+#: Файл секретов Мозга на машине: токены разделов и адрес сервиса КАРМАНА.
+MACHINE_SECRETS = Path.home() / ".brain_matrica" / "secrets.env"
+
+#: Ответы сервиса на архив — человеческим языком (не «HTTP 403»).
+ARCHIVE_REASONS = {
+    400: "плохой id промта",
+    401: "токен не принят сервисом",
+    403: "токен не от того раздела",
+    404: "промта в разделе нет",
+    429: "сервис просит подождать",
+    503: "канал не настроен (секрет раздела не выдан комнате сервиса)",
+}
+
+
+def _machine_secrets() -> dict:
+    """Секреты машины из файла Мозга (пусто — файла нет или он битый)."""
+    out = {}
+    try:
+        raw = MACHINE_SECRETS.read_text(encoding="utf-8-sig")
+    except OSError:
+        return out
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        out[key.strip()] = value.strip().strip('"').strip("'")
+    return out
+
+
+def section_secret_name(section: str) -> str:
+    """Имя секрета раздела: ``PROMPTS_TOKEN_<Раздел>`` (правило КАРМАНА).
+
+    Правило — **как у сервиса** (`lib/prompts/section-auth.ts`,
+    `sectionSecretName`): раздел в верхнем регистре, а всё, что не буква и не
+    цифра, ⇒ один ``_``.
+    """
+    cleaned = re.sub(r"[^A-Z0-9]+", "_", str(section or "").strip().upper())
+    return "PROMPTS_TOKEN_%s" % cleaned
+
+
+def section_credentials() -> tuple:
+    """(токен раздела, адрес сервиса, источник) — значение токена наружу не идёт.
+
+    ⚠️ Промт КАРМАНА #1369: свой каталог ключей полосы (`~/.fleet-keys/<раздел>`)
+    на машине **пуст** — токена раздела там нет, и архив промта не проходил:
+    выполненная запись навсегда оставалась в корзине (живой случай 05.12: 25
+    выполненных записей в корзине, из 28 живых рабочих — три). Запасной
+    источник — файл секретов Мозга (`~/.brain_matrica/secrets.env`): там
+    `PROMPTS_TOKEN_<Раздел>` для всех разделов круга.
+
+    Источник в отчёт не пишет **значение** токена — только откуда он взят.
+    """
     token = _read(KEYS / "prompts-token")
     base = _read(KEYS / "vault-url")
+    source = "keys"
     if not token or not base:
-        log("КАРМАН: нет токена/адреса в %s" % KEYS)
+        sec = _machine_secrets()
+        token = token or str(sec.get(section_secret_name(PROJECT)) or "")
+        base = base or str(sec.get("PROMPTS_URL") or "")
+        source = "machine"
+    return token, base, source
+
+
+def karman_section(archived: bool = False):
+    token, base, _source = section_credentials()
+    if not token or not base:
+        log("КАРМАН: нет токена/адреса в %s (и в %s)" % (KEYS, MACHINE_SECRETS))
         return None
     url = base.rstrip("/") + "/api/prompts/section?project=%s%s" % (
         PROJECT, "&archived=1" if archived else "")
@@ -465,12 +528,27 @@ def karman_section(archived: bool = False):
 
 
 def karman_archive(prompt_id: int) -> bool:
-    token = _read(KEYS / "prompts-token")
-    base = _read(KEYS / "vault-url")
-    if not token or not base:
+    """Отправить промт раздела в архив («сделано»).
+
+    ⚠️ Промт КАРМАНА #1369: архив ставит **тот, кто выполнил**. Раньше токена
+    раздела у полосы не было ⇒ выполненная запись оставалась в корзине
+    навсегда (живой случай 05.12: 25 выполненных записей в корзине). Теперь
+    токен берётся и из каталога ключей полосы, и из файла секретов Мозга.
+
+    Не прошло — **честная причина в журнал**: молчание выглядело бы как
+    «запись ещё не сделана».
+    """
+    token, base, source = section_credentials()
+    if not token:
+        log("КАРМАН: архив промта #%s не прошёл — токена раздела %s нет (ни в %s, "
+            "ни в %s)" % (prompt_id, section_secret_name(PROJECT), KEYS,
+                         MACHINE_SECRETS))
+        return False
+    if not base:
+        log("КАРМАН: архив промта #%s не прошёл — адрес сервиса не задан" % prompt_id)
         return False
     body = json.dumps({"project": PROJECT, "id": int(prompt_id),
-                       "archived": True}).encode("utf-8")
+                       "archived": True}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(base.rstrip("/") + "/api/prompts/section", data=body,
                                  method="POST")
     req.add_header("Authorization", "Bearer " + token)
@@ -478,12 +556,19 @@ def karman_archive(prompt_id: int) -> bool:
     req.add_header("Content-Type", "application/json")
     try:
         with _opener().open(req, timeout=30) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                log("КАРМАН: архив промта #%s не прошёл — HTTP %s%s"
+                    % (prompt_id, resp.status,
+                       ARCHIVE_REASONS.get(resp.status, "")))
+                return False
+            return True
     except urllib.error.HTTPError as exc:
-        log("КАРМАН: архив промта #%s не прошёл — HTTP %s" % (prompt_id, exc.code))
+        log("КАРМАН: архив промта #%s не прошёл — HTTP %s%s"
+            % (prompt_id, exc.code, ARCHIVE_REASONS.get(exc.code, "")))
         return False
     except Exception as exc:  # noqa: BLE001
-        log("КАРМАН: архив промта #%s не прошёл (%s)" % (prompt_id, exc))
+        log("КАРМАН: архив промта #%s не прошёл (%s; источник токена: %s)"
+            % (prompt_id, exc, source))
         return False
 
 
@@ -1088,6 +1173,48 @@ def foreign_live_in_tree(lane: dict, ls: dict) -> str:
     return ""
 
 
+#: Статусы сессии, в которых она **мертва** (ход не идёт и не будет поднят).
+#:
+#: ⚠️ Набор — **как у сторожа сессий** (`minimax-sessionwatch`): «error» и
+#: «aborted». Свой список шире был бы риском: сессия, которую сторож ещё может
+#: поднять, не должна остаться без полосы.
+DEAD_SESSION_STATUSES = ("error", "aborted")
+
+
+def _session_dead(sess: dict) -> bool:
+    """Мертва ли сессия (статус ошибки или архив).
+
+    ⚠️ Промт КАРМАНА #1369: раньше полоса ждала сторожа сессий **бесконечно**:
+    `dead_turn` не снимался, `cur` висел, проект молчал (живой случай 05.12:
+    полоса memory с 12:03 стояла 4,5 часа на сессии в статусе error). Сторож —
+    страховка, а не единственный выход: мёртвая сессия — это и есть выход.
+    """
+    if not sess:
+        return True
+    if sess.get("archived"):
+        return True
+    return str(sess.get("status") or "").strip().lower() in DEAD_SESSION_STATUSES
+
+
+def free_dead_lane(lane: dict, ls: dict, cur: dict, st: dict = None) -> None:
+    """Освободить полосу после упавшего хода: снять `cur`, `dead_turn`, `inflight`.
+
+    Промт возвращается в очередь полосы: выполнение его ещё не проверено
+    (это делает `finish_prompt` — слитый PR ⇒ сделан, иначе ⇒ снова в очередь),
+    но **ждать нечего**: нитка мертва, сторож тут не единственный выход.
+    """
+    pid = int((cur or {}).get("prompt_id") or 0)
+    ls["cur"] = None
+    ls["dead_turn"] = ""
+    if st is not None:
+        inflight = st.get("inflight")
+        if isinstance(inflight, dict) and pid:
+            inflight.pop(str(pid), None)
+    if pid and pid not in [int(x) for x in (ls.get("done") or [])]:
+        queue = [int(q) for q in (ls.get("queue") or []) if int(q) != pid]
+        ls["queue"] = [pid] + queue
+
+
 def handle_lane(lane: dict, ls: dict, snap: dict, now: float,
                 st: dict = None) -> str:
     """Разбор состояния полосы. Возвращает: 'busy' | 'free'."""
@@ -1267,6 +1394,21 @@ def handle_lane(lane: dict, ls: dict, snap: dict, now: float,
             except Exception:  # noqa: BLE001 — архив не главное
                 pass
             return "free"
+        # ⚠️ Промт КАРМАНА #1369: **сессия мертва ⇒ полосу освобождаем САМИ**.
+        #    Сторож сессий — страховка, а не единственный выход: живой случай
+        #    05.12, полоса memory: с 12:03 стояла с `cur` = сессия в статусе
+        #    error, `dead_turn` не снимался, проект молчал 4,5 часа, а его промт
+        #    висел в очереди — другие полосы в это время были пусты.
+        #    Признак смерти — статус сессии (error/aborted) или архив.
+        if _session_dead(sess):
+            log("ПОЛОСА %d: сессия %s мертва (статус %s%s) — полосу освобождаю сам, "
+                "промт #%d возвращается в очередь (ждать сторожа сессий не будем)"
+                % (lane["n"], str(cur.get("sid"))[:12],
+                   str(sess.get("status") or "—"),
+                   ", архив" if sess.get("archived") else "",
+                   int(cur.get("prompt_id") or 0)))
+            free_dead_lane(lane, ls, cur, st)
+            return "free"
         if ls.get("dead_turn") != cur.get("sid"):
             log("ПОЛОСА %d: ход сессии %s упал, итоговой сводки нет — агент оборвался "
                 "(чаще всего смена аккаунта лечащим посреди хода). Закрывать такую "
@@ -1276,8 +1418,7 @@ def handle_lane(lane: dict, ls: dict, snap: dict, now: float,
         if now - dead_since > DEAD_TURN_WAIT_SEC:
             log("ПОЛОСА %d: оборванный ход сессии %s не поднят за %d с — отдаю промт "
                 "в новую сессию" % (lane["n"], str(cur.get("sid"))[:12], DEAD_TURN_WAIT_SEC))
-            ls["cur"] = None
-            ls["dead_turn"] = ""
+            free_dead_lane(lane, ls, cur, st)
             return "free"
         return "busy"
     ls["dead_turn"] = ""
@@ -1386,6 +1527,17 @@ def _handle_tab_lane(lane: dict, ls: dict, tab: dict, now: float,
     return "free"
 
 
+def _queue_with(ls: dict, prompt_id: int) -> list:
+    """Очередь полосы с промтом **без дублей** (промт — первым).
+
+    ⚠️ Промт КАРМАНА #1369: полосу теперь освобождают и сами (упавший ход), и
+    проверка выполнения приходит следом ⇒ один и тот же промт мог попасть в
+    очередь дважды. Дубль в очереди — это промт, который выполняется дважды.
+    """
+    rest = [int(q) for q in (ls.get("queue") or []) if int(q) != int(prompt_id)]
+    return [int(prompt_id)] + rest
+
+
 def finish_prompt(lane: dict, ls: dict, prompt_id: int, now: float, st: dict = None) -> None:
     """Проверка выполнения промта после закрытия его сессии."""
     if not prompt_id:
@@ -1427,7 +1579,7 @@ def finish_prompt(lane: dict, ls: dict, prompt_id: int, now: float, st: dict = N
             "следующая попытка через %d с"
             % (lane["n"], prompt_id, blocked.get("why") or "очки кончились",
                POINTS_WAIT_SEC))
-        ls["queue"] = [prompt_id] + [q for q in (ls.get("queue") or []) if q != prompt_id]
+        ls["queue"] = _queue_with(ls, prompt_id)
         ls["pending"] = 0
         ls["not_before"] = now + POINTS_WAIT_SEC
         ls["points_blocked"] = {}
@@ -1442,7 +1594,7 @@ def finish_prompt(lane: dict, ls: dict, prompt_id: int, now: float, st: dict = N
         return
     log("ПОЛОСА %d: промт #%d не выполнен (%s) — возвращаю в очередь"
         % (lane["n"], prompt_id, why))
-    ls["queue"] = [prompt_id] + list(ls.get("queue") or [])
+    ls["queue"] = _queue_with(ls, prompt_id)
     ls["pending"] = 0
     ls["not_before"] = now + RETRY_COOLDOWN_SEC
 

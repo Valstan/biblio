@@ -82,6 +82,10 @@ def load_module(name: str, path: Path):
 registry_mod = load_module("fleet_registry", HERE / "fleet_registry.py")
 karman_mod = load_module("fleet_karman", HERE / "fleet_karman.py")
 slots_mod = load_module("fleet_slots", HERE / "fleet_slots.py")
+#: Модуль подъёма нитки — **один** на процесс: в нём живёт кэш проверки моста
+#: окна (перезагружать модуль каждый проход ⇒ кэш пустой, а проверка моста
+#: стоит процессов).
+launch_mod = load_module("fleet_launch", HERE / "fleet_launch.py")
 
 
 # ────────────────────────────────────────────────────────── журнал
@@ -211,6 +215,41 @@ def read_basket(registry: dict) -> dict:
     return out
 
 
+def archive_previous(basket: dict, section: str) -> list:
+    """Убрать прежние записи раздела в архив — каналом раздела (токен есть).
+
+    ⚠️ Промт КАРМАНА #1369: без этого новое задание по обслуживанию **сливается**
+    с прежней записью (правило пары КАРМАНА: два общих слова по стему в
+    заголовке + окно 3 часа) ⇒ новая запись не создаётся, id остаётся прежним,
+    а прежний id уже в списке «известных» у воркера ⇒ **проект молча не
+    получает работу** (живой случай 05.12: 16:10 trener, 16:18 vMalmyzhe).
+
+    Архивируются **все живые записи** раздела: публикация обслуживания
+    разрешена только когда незакрытой работы нет, значит живые записи —
+    уже сделанные.
+
+    Возвращает список архивированных id; неудачи — в журнал, честно.
+    """
+    out = []
+    for item in registry_mod.pending(basket, section):
+        pid = int(item.get("id") or 0)
+        if not pid:
+            continue
+        ok, why = karman_mod.archive_prompt(section, pid)
+        if ok:
+            out.append(pid)
+            log("ФЛОТ: прежняя запись #%d раздела %s отправлена в архив" % (pid, section))
+        else:
+            log("ФЛОТ: прежняя запись #%d раздела %s не архивирована (%s) — новое "
+                "задание может слиться с ней" % (pid, section, why))
+    # Архивные записи из живых — убираем: они больше не в работе.
+    live = basket.get(section) or {}
+    prompts = live.get("prompts") or []
+    if out and isinstance(prompts, list):
+        live["prompts"] = [p for p in prompts if int(p.get("id") or 0) not in out]
+    return out
+
+
 def fill_maintenance(registry: dict, basket: dict, st: dict, now: float) -> int:
     """Корзина пуста ⇒ кладём в неё задание по обслуживанию (§16.5).
 
@@ -218,6 +257,12 @@ def fill_maintenance(registry: dict, basket: dict, st: dict, now: float) -> int:
     тот же отчёт. Кладём только в пустой раздел и не чаще, чем раз в
     MAINTENANCE_COOLDOWN_SEC: иначе круг засоряется заданиями, которые никто
     не успевает взять.
+
+    ⚠️ Промт КАРМАНА #1369: порядок здесь — **сначала архив прежней записи,
+    потом публикация**. Иначе сервис склеит новое задание со старым (id не
+    изменится ⇒ задание не выдано ⇒ проект молчит). И `merged=true` в ответе —
+    **отказ**, а не успех: публикация не засчитывается, выпуск не помечается
+    сделанным.
     """
     published = 0
     for section in registry_mod.sections(registry):
@@ -228,19 +273,32 @@ def fill_maintenance(registry: dict, basket: dict, st: dict, now: float) -> int:
         if last and (now - last) < MAINTENANCE_COOLDOWN_SEC:
             continue
         proj = registry_mod.project(registry, section)
-        title = "Обслуживание проекта %s: безопасный рефакторинг без деградации функций" % section
+        seq = int(rec.get("seq") or 0) + 1
+        title = karman_mod.maintenance_title(section, seq, now)
         _, body = karman_mod.maintenance_prompt(
             section, title, proj.get("repo") or "", proj.get("clone") or "",
             proj.get("base_branch") or "origin/main")
-        pid, err = karman_mod.publish(section, title, body)
-        if not pid:
-            log("ФЛОТ: обслуживание %s не опубликовано (%s)" % (section, err))
+        # ⚠️ Сначала архив прежней записи — иначе слияние (живой случай 05.12).
+        archive_previous(basket, section)
+        res = karman_mod.publish(section, title, body)
+        if res.get("merged"):
+            log("ФЛОТ: обслуживание %s НЕ опубликовано — КАРМАН слил текст в прежнюю "
+                "запись #%s (merged=true: новая запись не создана, id прежний ⇒ "
+                "задание не выдано). Причина: прежняя запись не архивирована"
+                % (section, res.get("id") or "—"))
             continue
-        st.setdefault("maintenance", {})[section] = {"published_at": now, "prompt_id": pid}
+        pid = int(res.get("id") or 0)
+        if not pid:
+            log("ФЛОТ: обслуживание %s не опубликовано (%s)"
+                % (section, res.get("error") or "причина неизвестна"))
+            continue
+        st.setdefault("maintenance", {})[section] = {"published_at": now,
+                                                      "prompt_id": pid, "seq": seq}
         basket[section] = {"prompts": [{"id": pid, "title": title,
                                         "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S")}]}
         published += 1
-        log("ФЛОТ: заявок нет ⇒ обслуживание %s опубликовано как промт #%d" % (section, pid))
+        log("ФЛОТ: заявок нет ⇒ обслуживание %s опубликовано как промт #%d (выпуск №%d)"
+            % (section, pid, seq))
     return published
 
 
@@ -270,12 +328,14 @@ def worker_done(section: str, state: dict = None) -> set:
 def pending_work(basket: dict, section: str, done: set = None) -> list:
     """Живые промты раздела, которых ещё не сделал воркер этого проекта.
 
-    ⚠️ Архив промта: **канал открыт** — токены разделов выпущены 30.11 для всех
+    ⚠️ Архив промта: канал открыт — токены разделов выпущены 30.11 для всех
     восьми проектов круга ([D-268](DECISIONS.md) в Мозге), `/api/prompts/section`
-    отвечает 200. Но воркер архив пока **не ставит**: сделанный промт остаётся в
-    корзине владельца видимым. Брать его второй раз нельзя — иначе одно и то же
-    задание выполнялось бы по кругу; «работой» считается то, что ещё не закрыто
-    (слитый PR), а не пустая корзина.
+    отвечает 200. Архив ставит **воркер** сам, когда убедился в выполнении
+    (слитый PR) — и круг, когда публикует новое задание по обслуживанию
+    (промт КАРМАНА #1369: иначе новое задание сливается со старым и проект
+    молчит). Но брать промт второй раз нельзя в любом случае — иначе одно и
+    то же задание выполнялось бы по кругу; «работой» считается то, что ещё не
+    закрыто (слитый PR), а не пустая корзина.
     """
     done = worker_done(section) if done is None else set(int(x) for x in done)
     return [p for p in registry_mod.pending(basket, section)
@@ -340,10 +400,50 @@ def start_worker(registry: dict, section: str, st: dict) -> bool:
 
 # ────────────────────────────────────────────────────────── проход
 
+def check_window_bridge(st: dict) -> bool:
+    """Мост окна программы жив? Честное предупреждение — в журнал и в панель.
+
+    ⚠️ Промт КАРМАНА #1369: окно «МиниГена» может жить **без моста** — тогда
+    очередь заданий (`agent-tasks.json`) не читает никто, и ни одна нитка круга
+    не пойдёт вкладкой (живой случай 05.12: сутки без вкладок, круг крутил
+    3–4 проекта вместо 8, а потолок 10 был неподъёмен — вкладка стоит около
+    1 МБ против ≈380 МБ у нитки без окна).
+
+    «Окна нет?» — догадка; мост проверяется. Починку окна делает владелец
+    (перезапуск «МиниГена») ⇒ предупреждение адресное.
+
+    Состояние — по изменению: молчащий каждый проход предупреждение не
+    повторяет.
+    """
+    try:
+        alive = bool(launch_mod.window_bridge_alive(max_age=60.0))
+    except Exception as exc:  # noqa: BLE001 — не проверили ⇒ молчим
+        log("ФЛОТ: мост окна не проверен (%s)" % exc)
+        return True
+    prev = (st.get("bridge") or {})
+    was = prev.get("alive")
+    st["bridge"] = {"alive": alive, "since": time.time()}
+    if was is None or bool(was) == alive:
+        return alive
+    if alive:
+        log("ФЛОТ: мост окна «МиниГена» снова жив — задания пойдут вкладкой")
+    else:
+        text = ("мост окна «МиниГена» не запущен (процесс minigen_bridge.py без "
+                "--daemon не найден) — очередь заданий не читает никто, нитки пойдут "
+                "без окна; починку окна делает владелец (перезапуск «МиниГена»)")
+        log("ФЛОТ: %s" % text)
+        try:
+            launch_mod.report_to_panel(text, area="")
+        except Exception:  # noqa: BLE001 — панель не главное
+            pass
+    return alive
+
+
 def run_once(registry: dict, st: dict) -> dict:
     """Один проход круга. Возвращает сводку."""
     now = time.time()
     st["rounds"] = int(st.get("rounds") or 0) + 1
+    check_window_bridge(st)
     basket = read_basket(registry)
     live = slots_mod.live_by_area()
     live_total = sum(len(v) for v in live.values())
@@ -351,8 +451,8 @@ def run_once(registry: dict, st: dict) -> dict:
 
     fill_maintenance(registry, basket, st, now)
 
-    # План — по НЕЗАКРЫТОЙ работе: сделанный промт в корзине остаётся (архива
-    # нет — токена раздела нет), но повторно его брать нельзя.
+    # План — по НЕЗАКРЫТОЙ работе: сделанный промт в корзине не берётся снова
+    # (архив ставит воркер сам; пока он не поставлен — id всё равно «известен»).
     work = {}
     for section in registry_mod.sections(registry):
         items = pending_work(basket, section)

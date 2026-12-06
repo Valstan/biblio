@@ -137,3 +137,5 @@ jobs:
         run: python3 tools/minimax-project-areas/test_claimed_task_timeout.py
       - name: Приёмка «полоса не умирает вместе с родителем» (промт #1190)
         run: python3 tools/minimax-project-areas/test_night_watchdog.py
+      - name: Приёмка гигиены круга флота (промт #1369 — пять дефектов 05.12)
+        run: python3 tools/minimax-project-areas/test_fleet_prompt_hygiene.py
