@@ -405,6 +405,28 @@ class CrashReportTest(unittest.TestCase):
                          "причина в текст задачи не входит — текст должен быть "
                          "стабилен (окно повторов, промт #185)")
 
+    def test_the_reason_is_read_before_the_daemon_is_raised(self) -> None:
+        """⚠️ След читается **до** подъёма: подъём пишет «=== запуск ===».
+
+        Иначе в причину попала бы строка «=== запуск ===» вместо traceback'а —
+        задача пришла бы с «причиной», которой нет.
+        """
+        calls = {"n": 0}
+
+        def fake_tail(spec, lines=daemons.DAEMON_LOG_TAIL):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ["Traceback (most recent call last):",
+                        "ValueError: прокси мёртв"]
+            return ["=== лечащий: запуск ==="]
+
+        daemons.daemon_log_tail = fake_tail
+        self._pass(previously_alive=True)
+        self.assertTrue(self.details, "причина должна ехать отдельным отчётом")
+        self.assertIn("ValueError: прокси мёртв", self.details[0])
+        self.assertNotIn("=== запуск ===", self.details[0],
+                         "в причину попала строка запуска — след прочитан позже")
+
     def test_the_crash_text_does_not_depend_on_the_reason(self) -> None:
         """⚠️ Окно повторов не должно ломаться (петля из промта #185).
 

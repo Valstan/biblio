@@ -751,7 +751,8 @@ def _log_daemon(text: str) -> None:
         pass
 
 
-def _report_daemon_death(spec: dict[str, str], raised: bool = True) -> None:
+def _report_daemon_death(spec: dict[str, str], raised: bool = True,
+                         tail: list[str] | None = None) -> None:
     """Демон упал — сказать **чем кончилось** и **почему** он упал.
 
     ⚠️ Живой случай 06.12 (промт КАРМАНА #1403): демон «лечащий» (аккаунты)
@@ -766,9 +767,14 @@ def _report_daemon_death(spec: dict[str, str], raised: bool = True) -> None:
     окно повторов (промт #185) работает: одно и то же падение не плодит
     задачи. Причина в текст **не** входит — она меняется от падения к
     падению и живёт в отдельном отчёте.
+
+    ⚠️ `tail` — хвост журнала демона, снятый **до** подъёма (см.
+    `_supervise_pass`): подъём пишет в журнал «=== запуск ===» и затирает
+    след с причиной. Если хвост не передан — читаем сами.
     """
     _report_crash(_crash_text(spec, raised=raised))
-    tail = daemon_log_tail(spec)
+    if tail is None:
+        tail = daemon_log_tail(spec)
     _report_death_reason(spec, tail)
 
 
@@ -897,7 +903,8 @@ def _supervise_pass(alive_seen: dict[str, bool],
                 _log_daemon("ДЕМОНЫ: %s упал — остановлен по плану (программа "
                             "останавливала его сама), это не сбой" % spec["name"])
             elif crash:
-                _report_daemon_death(spec, raised=bool(res.get("ok")))
+                _report_daemon_death(spec, raised=bool(res.get("ok")),
+                                     tail=tail)
         except Exception:  # noqa: BLE001
             pass
 
