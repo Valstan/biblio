@@ -17,7 +17,7 @@
 
 1. **Ложный текст.** Отчёт уходил ДО подъёма и всегда говорил «программа
    осталась без этой функции». Теперь отчёт уходит **после** подъёма и говорит
-   правду: подняли снова (чинить надо код демона) или не подняли (вот тогда
+   правду: демон снова жив (чинить надо его код) или остался лежать (вот тогда
    программа без функции).
 2. **Плановые остановки — не сбой.** Программа сама останавливает демонов
    (перезапуск контура после смены прокси, перезапуск из окна, раскатка).
@@ -27,7 +27,8 @@
    другой), и такой останов отчётом не считается.
 3. **Следа не было.** stderr демона уходил в `DEVNULL` ⇒ упавший демон не
    оставлял следа. Теперь stderr демона пишется в файл, а его хвост едет
-   вместе с отчётом — задача приходит с причиной.
+   **отдельным** отчётом рядом с отчётом о сбое: причина видна сразу, но
+   текст задачи остаётся стабильным (окно повторов, промт #185).
 
 Запуск: python3 tools/minimax-project-areas/test_daemon_planned_stop.py
 """
@@ -119,21 +120,30 @@ def main() -> int:
     bridge_src = BRIDGE.read_text(encoding="utf-8-sig")
     check("программа осталась без этой функции" in bridge_src,
           "правда про «осталась без функции» — в коде есть")
-    check("программа подняла его снова" in bridge_src,
-          "правда про «подняла его снова» — в коде есть")
+    check("снова жив" in bridge_src,
+          "правда про «демон снова жив» — в коде есть")
     check('_report_crash("демон' not in bridge_src,
           "отчёту больше не передают готовый текст (текст зависит от исхода)")
-    report_src = re.search(r"def _report_crash\(.*?(?=\ndef )", bridge_src, re.S)
-    report_src = report_src.group(0) if report_src else ""
-    check("_crash_text" in report_src,
+    text_src = re.search(r"def _crash_text\(.*?(?=\ndef )", bridge_src, re.S)
+    text_src = text_src.group(0) if text_src else ""
+    check(bool(text_src), "в программе есть правдивый текст сбоя (_crash_text)")
+    check("tail" not in text_src,
+          "причина падения в текст задачи не входит (текст должен быть стабилен)")
+    death_src = re.search(r"def _report_daemon_death\(.*?(?=\ndef )", bridge_src, re.S)
+    death_src = death_src.group(0) if death_src else ""
+    check("_crash_text" in death_src,
           "отчёт берёт текст из _crash_text (текст зависит от исхода)")
+    check("daemon_log_tail" in death_src,
+          "причина падения едет в отчёт (хвост журнала демона)")
     pass_src = re.search(r"def _supervise_pass\(.*?(?=\ndef )", bridge_src, re.S)
     pass_src = pass_src.group(0) if pass_src else ""
-    check(pass_src.find("start(spec, grace=GRACE)") < pass_src.find("_report_crash("),
+    check(pass_src.find("start(spec, grace=GRACE)") < pass_src.find("_report_daemon_death("),
           "отчёт уходит ПОСЛЕ подъёма демона (иначе текст врёт)")
     check("was_planned(spec)" in pass_src,
           "надзиратель спрашивает: остановка была по плану?")
-    check("daemon_error_tail(spec)" in pass_src,
+    check("clear_planned(spec)" in pass_src,
+          "отметка «по плану» используется (живёт одну смерть)")
+    check("daemon_log_tail(spec)" in pass_src,
           "след падения читается и едет с отчётом")
 
     print("4) след падения остаётся на диске")
@@ -143,9 +153,9 @@ def main() -> int:
           "stderr демона больше не уходит в DEVNULL")
     check("daemon_log_path(spec)" in start_src,
           "stderr демона пишется в файл")
-    tail_src = re.search(r"def daemon_error_tail\(.*?(?=\ndef )", bridge_src, re.S)
+    tail_src = re.search(r"def daemon_log_tail\(.*?(?=\ndef )", bridge_src, re.S)
     tail_src = tail_src.group(0) if tail_src else ""
-    check(bool(tail_src), "в программе есть хвост ошибок демона")
+    check(bool(tail_src), "в программе есть хвост журнала демона")
     check('"minigen-gui"' in bridge_src and "daemon-logs" in bridge_src,
           "след демона лежит в папке программы (вне репозитория)")
 
