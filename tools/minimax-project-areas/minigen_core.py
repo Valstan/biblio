@@ -1530,13 +1530,17 @@ DAEMON_STOPS = LOCAL / "daemon-stops.json"
 DAEMON_STOP_WINDOW = 300
 
 
-def mark_daemon_planned(script: str) -> None:
-    """Отметить: демона `script` остановили **по плану** (он не упал)."""
+def mark_daemon_planned(script: str, pids=None) -> None:
+    """Отметить: демона `script` остановили **по плану** (он не упал).
+
+    `pids` — процессы, которые остановили (если их знали). Знак **без** pid
+    означает «остановили, но демона не видели» (окно без прав читать WMI).
+    """
     key = str(script or "")
     if not key:
         return
     data = _read_daemon_stops()
-    data[key] = now_ms()
+    data[key] = {"at": now_ms(), "pids": clean_pids(pids)}
     try:
         DAEMON_STOPS.parent.mkdir(parents=True, exist_ok=True)
         tmp = DAEMON_STOPS.with_suffix(".tmp")
@@ -1546,15 +1550,64 @@ def mark_daemon_planned(script: str) -> None:
         pass
 
 
-def daemon_was_planned(script: str, window_ms: int = DAEMON_STOP_WINDOW) -> bool:
-    """Останавливали ли этого демона по плану (недавно)?"""
+def daemon_was_planned(script: str, pids=None,
+                       window_ms: int = DAEMON_STOP_WINDOW) -> bool:
+    """Останавливали ли этого демона по плану (недавно)?
+
+    ⚠️ **Pid — обязательная часть ответа.** Надзиратель знает, **какой**
+    процесс видел живым; если знак называет другой pid — это **не** та
+    остановка ⇒ падение настоящее. Без этого правила настоящий сбой
+    прятался бы за чужим знаком (знак живёт пять минут) — то же самое
+    ложное «всё в порядке», только с другой стороны.
+
+    ⚠️ Если pid'ов нет (надзиратель не знает, какой процесс видел живым) —
+    ни одному знаку не верим: вердикт не должен зависеть от чужого файла
+    на машине.
+    """
     key = str(script or "")
     if not key:
         return False
-    at = int(_read_daemon_stops().get(key) or 0)
+    seen = clean_pids(pids)
+    if not seen:
+        return False
+    at, marked = planned_entry(_read_daemon_stops().get(key))
     if not at:
         return False
-    return (now_ms() - at) < int(window_ms)
+    if (now_ms() - at) >= int(window_ms):
+        return False
+    if not marked:
+        # остановил тот, кто демонов не видел ⇒ верим по имени
+        return True
+    return bool(set(marked) & set(seen))
+
+
+def planned_entry(entry) -> tuple[int, list[int]]:
+    """Запись знака → (когда остановили, какие процессы остановили).
+
+    Старый формат (только время) — тоже понимаем: pid не знали.
+    """
+    if isinstance(entry, dict):
+        return int(entry.get("at") or 0), clean_pids(entry.get("pids"))
+    if isinstance(entry, (int, float)):
+        return int(entry), []
+    return 0, []
+
+
+def clean_pids(pids) -> list[int]:
+    """Pid'ы — списком целых (пустой список = «не знали»)."""
+    if pids is None:
+        return []
+    if isinstance(pids, (int, float)):
+        pids = [pids]
+    out: list[int] = []
+    try:
+        for pid in pids:
+            value = int(pid)
+            if value > 0:
+                out.append(value)
+    except (TypeError, ValueError):
+        return []
+    return out
 
 
 def _read_daemon_stops() -> dict:

@@ -49,7 +49,7 @@ try:
     # ещё старше (раскатка не прошла) — знак просто не пишется, раскатка идёт.
     from minigen_core import mark_daemon_planned  # noqa: E402
 except ImportError:  # pragma: no cover — старое ядро на машине
-    def mark_daemon_planned(script: str) -> None:
+    def mark_daemon_planned(script: str, pids=None) -> None:
         pass
 
 BIN = Path(r"C:\Users\valstan\bin")
@@ -816,8 +816,23 @@ def stop_daemons() -> int:
     # демонов сама, а надзиратель видел это как «демон упал» ⇒ в корзину
     # КАРМАНА уходила задача «починить программу», хотя правка уже едет на
     # машину. Знак общий с программой (`minigen_core`).
+    #
+    # ⚠️ Знак несёт **pid'ы** каждого демона: надзиратель сверяется с pid'ами,
+    # которые видел живыми. Без сверки знак (живёт пять минут) спрятал бы
+    # настоящий сбой того же демона.
+    by_script: dict[str, list[int]] = {}
+    for item in (data.get("daemons") or []):
+        script = str(item.get("script") or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if not script:
+            continue
+        known = by_script.setdefault(script, [])
+        for pid in item.get("pids") or []:
+            try:
+                known.append(int(pid))
+            except (TypeError, ValueError):
+                continue
     for name in CLASSIC_DAEMONS:
-        mark_daemon_planned(name)
+        mark_daemon_planned(name, pids=by_script.get(name))
     stopped = 0
     for pid in pids:
         if terminate_pid(pid):

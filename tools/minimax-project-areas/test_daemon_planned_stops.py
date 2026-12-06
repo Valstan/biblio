@@ -59,28 +59,48 @@ def main() -> int:
     core.DAEMON_STOPS = stops
 
     print("1) отметка «остановили по плану» пишется и читается")
-    core.mark_daemon_planned("minimax-autheal.py")
+    core.mark_daemon_planned("minimax-autheal.py", pids=[4242])
     check(stops.is_file(), "отметка не записалась на диск: %s" % stops)
-    check(core.daemon_was_planned("minimax-autheal.py"),
+    check(core.daemon_was_planned("minimax-autheal.py", pids=[4242]),
           "свою отметку программа не видит")
-    check(not core.daemon_was_planned("minimax-netwatch.py"),
+    check(not core.daemon_was_planned("minimax-netwatch.py", pids=[4242]),
           "отметка чужого демона засчиталась")
 
     print("2) отметка протухает")
     data = json.loads(stops.read_text(encoding="utf-8"))
-    data["minimax-autheal.py"] = core.now_ms() - (10 * 60 * 1000)
+    data["minimax-autheal.py"]["at"] = core.now_ms() - (10 * 60 * 1000)
     stops.write_text(json.dumps(data), encoding="utf-8")
-    check(not core.daemon_was_planned("minimax-autheal.py"),
+    check(not core.daemon_was_planned("minimax-autheal.py", pids=[4242]),
           "старая отметка засчиталась — сбой молчал бы полчаса")
 
     print("3) знак общий для экземпляров программы (на диске, а не в памяти)")
-    core.mark_daemon_planned("minimax-sessionwatch.py")
+    core.mark_daemon_planned("minimax-sessionwatch.py", pids=[77])
     other = load_core()          # «второй экземпляр» — тот же код, свой процесс
     other.DAEMON_STOPS = stops
-    check(other.daemon_was_planned("minimax-sessionwatch.py"),
+    check(other.daemon_was_planned("minimax-sessionwatch.py", pids=[77]),
           "второй экземпляр программы не видит отметку первого")
 
-    print("4) надзиратель ищется на 8097, а не на мёртвом 8098")
+    print("4) знак привязан к pid: чужой pid — это не наша остановка")
+    core.mark_daemon_planned("minimax-autheal.py", pids=[4242])
+    check(not core.daemon_was_planned("minimax-autheal.py", pids=[9999]),
+          "знак чужого pid'а засчитался — настоящий сбой спрятался бы за ним")
+    check(not core.daemon_was_planned("minimax-autheal.py", pids=[]),
+          "знак засчитан, хотя надзиратель не знает, какой процесс видел живым")
+
+    print("5) знак без pid'ов (останавливал тот, кто демонов не видел) — верим")
+    core.mark_daemon_planned("minimax-autheal.py", pids=[])
+    check(core.daemon_was_planned("minimax-autheal.py", pids=[4242]),
+          "знак без pid'ов не засчитан — окно без прав на WMI остановит демона, "
+          "и надзиратель решит, что он упал")
+
+    print("6) старый формат знака (только время) — тоже понимаем")
+    data = json.loads(stops.read_text(encoding="utf-8"))
+    data["minimax-autheal.py"] = core.now_ms()
+    stops.write_text(json.dumps(data), encoding="utf-8")
+    check(core.daemon_was_planned("minimax-autheal.py", pids=[4242]),
+          "старый формат знака не прочитан — падение снова уйдёт задачей")
+
+    print("7) надзиратель ищется на 8097, а не на мёртвом 8098")
     # порт, который точно никто не слушает: «живого надзирателя» нет
     dead = socket.socket()
     dead.bind(("127.0.0.1", 0))
@@ -97,7 +117,7 @@ def main() -> int:
         else:
             os.environ["LOCALAPPDATA"] = old_local
 
-    print("5) живой pid из supervisor.json — признак надзирателя")
+    print("8) живой pid из supervisor.json — признак надзирателя")
     info_dir = pathlib.Path(tmp.name) / "minigen-gui"
     info_dir.mkdir(parents=True, exist_ok=True)
     (info_dir / "supervisor.json").write_text(
@@ -114,7 +134,7 @@ def main() -> int:
         else:
             os.environ["LOCALAPPDATA"] = old_local
 
-    print("6) порт по умолчанию — 8097 (API программы), а не 8098 (мёртвый)")
+    print("9) порт по умолчанию — 8097 (API программы), а не 8098 (мёртвый)")
     import inspect
     sig = inspect.signature(core.supervisor_alive)
     check(sig.parameters["port"].default == 8097,

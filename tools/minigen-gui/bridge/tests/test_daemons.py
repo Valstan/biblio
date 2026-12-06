@@ -436,182 +436,166 @@ class OneScanTest(unittest.TestCase):
                          "может подняться второй демон (урок 22.11)")
 
 
-class _SilentCore:
-    """Ядро вместо боевого: журнал не трогаем (машина владельца)."""
+class _FakeCore:
+    """Ядро вместо живого: знаки — в памяти теста, машина не задета."""
 
-    def log(self, msg: str) -> None:
-        pass
+    def __init__(self) -> None:
+        self.stops: dict[str, list[int]] = {}
+
+    def mark_daemon_planned(self, script: str, pids=None) -> None:
+        self.stops[str(script)] = list(pids or [])
+
+    def daemon_was_planned(self, script: str, pids=None) -> bool:
+        marked = self.stops.get(str(script))
+        if marked is None:
+            return False
+        if not marked:                 # остановил тот, кто демонов не видел
+            return True
+        return bool(set(marked) & set(pids or []))
 
 
-class CrashReportTest(unittest.TestCase):
-    """Сбой демона — честно и только когда он настоящий.
+class PlannedStopTest(unittest.TestCase):
+    """Плановая остановка демона — не сбой программы.
 
-    ⚠️ Живой случай 05–06.12 (промты КАРМАНА #1391, #1409, #1422): программа
-    **сама** останавливает демонов (перезапуск контура после смены прокси,
-    перезапуск из окна, раскатка) ⇒ надзиратель видел «демон упал» ⇒ в
-    корзину КАРМАНА уходила задача «починить программу», хотя **чинить было
-    нечего**: демон поднимался снова через минуту. А когда падение было
-    настоящим — след от него не оставалось **никакого** (stderr демона
-    уходил в `DEVNULL`), и задача уходила без единого слова о причине.
+    ⚠️ Живой случай 06.12 (промт КАРМАНА #1422): программа останавливает
+    демонов **сама** — сетевой сторож после смены прокси зовёт «перезапуск
+    контура» («СЕТЬ: контур перезапущен» в 21:30:24), окно владельца жмёт
+    «перезапуск демона». Отпечаток файла тут **не меняется** ⇒ по признаку
+    «заменили код» это не отличить ⇒ в корзину КАРМАНА уходила задача
+    «починить программу», хотя чинить было нечего: демон поднимался снова
+    через минуту.
 
-    Проверяем:
-    - плановую остановку **не** выдают за сбой;
-    - настоящее падение — выдают, и текст **честный**: демона подняли
-      снова (чинить надо его код) либо он остался лежать (программа без
-      этой функции);
-    - в задаче едет **причина** (хвост stderr демона);
-    - stderr демона больше не выбрасывается.
+    Знак «остановили по плану» ставят те, кто останавливает (программа,
+    окно, раскатка, сам демон при смене своего кода) — на диске, потому что
+    останавливает один экземпляр программы, а смотрит другой.
+
+    ⚠️ Знак несёт **pid'ы**: надзиратель знает, какой процесс видел живым,
+    и сверяется. Иначе знак пятиминутной давности спрятал бы **настоящий**
+    сбой того же демона (то же ложное «всё в порядке», только с другой
+    стороны).
     """
 
+    SPEC = {"name": "лечащий", "script": "minimax-autheal.py",
+            "role": "аккаунты"}
+
+    #: pid, который надзиратель видел живым.
+    PID = 4242
+
     def setUp(self) -> None:
-        self._pids = daemons.daemon_pids
-        self._start = daemons.start
-        self._report = daemons._report_crash
         self._core = daemons._core
         self._just = daemons._just_replaced
-        self._logs = daemons._logs_dir
         self._ask = daemons._ask_supervisor
-        self.tmp = tempfile.TemporaryDirectory()
-        self._logs_dir = Path(self.tmp.name)
-        daemons._logs_dir = lambda: self._logs_dir
-        daemons._core = lambda: None          # знак «по плану» — только в памяти
+        self._pids = daemons.daemon_pids
+        daemons._core = lambda: None            # знак — только в памяти
         daemons._just_replaced = lambda spec: False
-        # надзиратель спрашивать **нельзя**: на боевой машине поднятый демон
-        # ответил бы «уже работает», а на машине без программы — ушёл бы в сеть.
-        daemons._ask_supervisor = lambda path, timeout=90: None
         daemons._PLANNED_STOPS.clear()
-        self.crashes: list[tuple[dict, dict]] = []
-        self.seen: dict[str, bool] = {}
-        # проверяем **одного** демона: иначе в отчёт попадают все четверо
-        self._daemons = daemons.DAEMONS
-        daemons.DAEMONS = (self._daemons[0],)
-        # журнал боевой машины не трогаем: подъём демона — пишем в пустоту
-        import minigen_state as state_mod
-        self._load_daemons = state_mod.load_daemons
-        state_mod.load_daemons = lambda: {"core": _SilentCore()}
 
     def tearDown(self) -> None:
-        import minigen_state as state_mod
-        state_mod.load_daemons = self._load_daemons
-        daemons.DAEMONS = self._daemons
-        daemons.daemon_pids = self._pids
-        daemons.start = self._start
-        daemons._report_crash = self._report
         daemons._core = self._core
         daemons._just_replaced = self._just
-        daemons._logs_dir = self._logs
         daemons._ask_supervisor = self._ask
+        daemons.daemon_pids = self._pids
         daemons._PLANNED_STOPS.clear()
-        self.tmp.cleanup()
 
-    def _catch_crashes(self, spec: dict, res: dict) -> None:
-        self.crashes.append((spec, res))
+    def _death(self, seen_pids=None):
+        return daemons.classify_death(self.SPEC, True, False, (10, 10),
+                                      (10, 10), seen_pids)
 
-    def _pass(self, alive: bool) -> None:
-        """Один проход надзора: демон либо жив, либо нет."""
-        daemons.daemon_pids = lambda s: [4242] if alive else []
-        daemons._report_crash = self._catch_crashes
-        daemons._supervise_pass(self.seen)
+    def test_a_death_without_a_sign_is_a_crash(self) -> None:
+        """Демон умер сам (никто его не останавливал) — это сбой."""
+        self.assertEqual(self._death([self.PID]), "crash")
 
-    def test_planned_stop_is_not_a_crash(self) -> None:
-        """Демона остановили по плану (программа сама) — это не сбой."""
-        spec = daemons.DAEMONS[0]
-        daemons.start = lambda s, grace=0.0: {"ok": True, "pids": [1]}
-        daemons._report_crash = self._catch_crashes
-        self._pass(alive=True)          # демон жив
-        daemons.mark_planned(spec)      # программа его останавливает сама
-        self._pass(alive=False)         # демона нет — но это по плану
-        self.assertEqual(self.crashes, [],
-                         "плановая остановка не должна выглядеть как сбой")
+    def test_a_planned_stop_is_not_a_crash(self) -> None:
+        """Демона остановили по плану — это не сбой."""
+        daemons.mark_planned(self.SPEC, pids=[self.PID])
+        self.assertEqual(self._death([self.PID]), "planned")
 
-    def test_planned_stop_that_failed_is_still_a_crash(self) -> None:
-        """Запланированный перезапуск **не удался** — функция потеряна."""
-        spec = daemons.DAEMONS[0]
-        daemons.start = lambda s, grace=0.0: {"ok": False, "error": "не поднялся"}
-        daemons._report_crash = self._catch_crashes
-        self._pass(alive=True)
-        daemons.mark_planned(spec)      # программа сама его останавливала
-        self._pass(alive=False)         # но подняться не удалось
-        self.assertEqual(len(self.crashes), 1,
-                         "демон остался лежать — молчать нельзя")
-        text = daemons._crash_text(self.crashes[0][0], self.crashes[0][1])
-        self.assertIn("осталась без этой функции", text)
+    def test_a_sign_of_another_process_is_not_ours(self) -> None:
+        """⚠️ Знак чужого pid'а — это **не** наша остановка ⇒ сбой настоящий.
 
-    def test_unexpected_death_is_a_crash(self) -> None:
-        """Падение без плана — сбой: его надо чинить."""
-        spec = daemons.DAEMONS[0]
-        daemons.start = lambda s, grace=0.0: {"ok": True, "pids": [1]}
-        daemons._report_crash = self._catch_crashes
-        self._pass(alive=True)
-        self._pass(alive=False)
-        self.assertEqual(len(self.crashes), 1,
-                         "настоящее падение должно быть отмечено как сбой")
-        self.assertEqual(self.crashes[0][0]["script"], spec["script"])
+        Иначе настоящий сбой демона прятался бы за знаком, оставшимся от
+        чужой (уже прошедшей) остановки.
+        """
+        daemons.mark_planned(self.SPEC, pids=[self.PID + 1])
+        self.assertEqual(self._death([self.PID]), "crash")
 
-    def test_crash_text_is_honest_when_the_daemon_was_raised(self) -> None:
-        """Демона подняли снова — программа **не** осталась без функции."""
-        spec = self._daemons[2]
-        text = daemons._crash_text(spec, {"ok": True})
-        self.assertIn("подняла его снова", text)
-        self.assertNotIn("осталась без этой функции", text)
+    def test_a_sign_without_pid_is_taken(self) -> None:
+        """Останавливал тот, кто демонов не видел (окно без прав на WMI) —
+        сверять pid'ы нечем ⇒ верим по имени."""
+        daemons.mark_planned(self.SPEC, pids=[])
+        self.assertEqual(self._death([self.PID]), "planned")
 
-    def test_crash_text_is_honest_when_the_daemon_stayed_down(self) -> None:
-        """Демон не поднялся — вот тут программа осталась без функции."""
-        spec = self._daemons[2]
-        text = daemons._crash_text(spec, {"ok": False})
-        self.assertIn("осталась без этой функции", text)
-        self.assertIn(spec["name"], text)
+    def test_a_sign_is_not_used_when_the_pid_is_unknown(self) -> None:
+        """Надзиратель не знает, какой процесс видел живым ⇒ не верим знаку.
 
-    def test_crash_report_carries_the_cause(self) -> None:
-        """В задаче едет след демона — иначе чинить нечего."""
-        spec = self._daemons[2]
-        log = self._logs_dir / "minimax-sessionwatch.py.err.log"
-        log.write_text("Traceback (most recent call last):\n"
-                       "  File \"minimax-sessionwatch.py\", line 2694, in main\n"
-                       "NameError: name 'win' is not defined\n", encoding="utf-8")
-        text = daemons._crash_text(spec, {"ok": True})
-        self.assertIn("NameError", text,
-                      "в задаче нет причины падения: %s" % text)
+        Иначе вердикт зависел бы от чужого файла на машине (знак в общем
+        каталоге) — а сбой должен быть виден.
+        """
+        daemons.mark_planned(self.SPEC, pids=[self.PID])
+        self.assertEqual(self._death(None), "crash")
 
-    def test_daemon_stderr_is_not_thrown_away(self) -> None:
-        """stderr демона уходит в файл, а не в DEVNULL (там traceback)."""
-        captured: dict = {}
+    def test_the_sign_is_left_before_the_stop(self) -> None:
+        """Знак ставится **до** остановки — иначе надзиратель успевает увидеть
+        «демон упал» и отправить задачу про остановку, которую заказали сами.
 
-        class FakeProc:
-            pid = 4242
+        Знак несёт pid остановленного процесса — по нему надзиратель и узнает,
+        что остановка была наша."""
+        daemons._ask_supervisor = lambda path, timeout=90: None
+        daemons.daemon_pids = lambda spec: [self.PID]
+        daemons.stop(self.SPEC)
+        self.assertIn(self.SPEC["script"], daemons._PLANNED_STOPS,
+                      "остановка по плану должна оставить знак")
+        self.assertEqual(daemons._PLANNED_STOPS[self.SPEC["script"]]["pids"],
+                         [self.PID])
 
-        def fake_popen(cmd, **kwargs):
-            captured.update(kwargs)
-            return FakeProc()
+    def test_the_sign_expires(self) -> None:
+        """Старый знак не заглушает сбой навсегда (знак протухает)."""
+        daemons.mark_planned(self.SPEC, pids=[self.PID])
+        daemons._PLANNED_STOPS[self.SPEC["script"]]["at"] = (
+            time.time() - daemons.PLANNED_WINDOW - 10)
+        self.assertEqual(self._death([self.PID]), "crash")
 
-        old_popen = daemons.subprocess.Popen
-        old_pids = daemons.daemon_pids
-        old_path = daemons.script_path
-        calls = {"n": 0}
+    def test_the_sign_reaches_the_core_with_the_pid(self) -> None:
+        """Знак уходит в общее ядро **с pid'ами** — им же сверяется другой
+        экземпляр программы (окно останавливает, надзиратель смотрит)."""
+        core = _FakeCore()
+        daemons._core = lambda: core
+        daemons.mark_planned(self.SPEC, pids=[self.PID])
+        self.assertEqual(core.stops.get(self.SPEC["script"]), [self.PID])
+        self.assertEqual(self._death([self.PID]), "planned")
+        self.assertEqual(self._death([self.PID + 1]), "crash")
 
-        def fake_pids(s):
-            # первый раз демона нет (иначе «уже работает» — до Popen не дойдём)
-            calls["n"] += 1
-            return [] if calls["n"] == 1 else [4242]
 
-        daemons.subprocess.Popen = fake_popen
-        daemons.daemon_pids = fake_pids
-        # путь к скрипту — **существующий** файл: боевой путь (`C:\Users\valstan\bin`)
-        # на машине без Windows просто не существует, и `start()` уходит раньше.
-        daemons.script_path = lambda spec: Path(__file__)
-        try:
-            result = daemons.start(self._daemons[2])
-        finally:
-            daemons.subprocess.Popen = old_popen
-            daemons.daemon_pids = old_pids
-            daemons.script_path = old_path
-        self.assertTrue(result["ok"], result)
-        stderr = captured.get("stderr")
-        self.assertIsNot(stderr, daemons.subprocess.DEVNULL,
-                         "stderr демона нельзя выбрасывать — там traceback")
-        name = str(getattr(stderr, "name", stderr))
-        self.assertTrue(name.endswith("minimax-sessionwatch.py.err.log"),
-                        "stderr должен идти в файл демона: %s" % name)
+class DeathOutcomeTest(unittest.TestCase):
+    """Итог падения виден рядом с отчётом: подняли снова или остался лежать.
+
+    ⚠️ «программа осталась без этой функции» — неправда, если демона подняли
+    снова (надзиратель поднимает его через минуту). Итог — отдельным
+    отчётом, чтобы текст задачи остался **стабильным** (иначе одно и то же
+    падение уходило бы Управляющему каждый раз отдельной задачей — петля из
+    промта #185).
+    """
+
+    SPEC = {"name": "сторож сессий", "script": "minimax-sessionwatch.py",
+            "role": "сессии"}
+
+    def setUp(self) -> None:
+        self._detail = daemons._report_detail
+        self.details: list[str] = []
+        daemons._report_detail = lambda text: self.details.append(text)
+
+    def tearDown(self) -> None:
+        daemons._report_detail = self._detail
+
+    def test_raised_again_is_not_a_lost_function(self) -> None:
+        daemons._report_outcome(self.SPEC, {"ok": True})
+        self.assertTrue(self.details)
+        self.assertIn("подняла его снова", self.details[0])
+        self.assertNotIn("осталась без этой функции", self.details[0])
+
+    def test_stayed_down_is_a_lost_function(self) -> None:
+        daemons._report_outcome(self.SPEC, {"ok": False})
+        self.assertIn("осталась без этой функции", self.details[0])
 
 
 if __name__ == "__main__":
