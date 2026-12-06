@@ -40,6 +40,7 @@ Updated: 2026-12-07 (шестьдесят первая смена — **надз
 | `python tools/minimax-project-areas/test_minigen_contour_restart.py` | **PASS** (перезапуск контура — как было) |
 | `python -m unittest discover -s bridge/tests -t .` (в `tools/minigen-gui`) | **684 теста**, зелёные, кроме одного **не нашего** и не про эту правку: `test_proxy_registry…test_frozen_opener_is_replaced` ждёт от мёртвого прокси «отказ», а на этой машине Windows вместо отказа **долбится в таймаут** — та же ошибка один в один на коде `origin/master`, и ни один файл прокси (`minigen_proxy.py`, `test_proxy_registry.py`, `minigen_state.py`) в этой правке **не менялся**; гейт в CI идёт на `ubuntu-latest`, где закрытый локальный порт отказывает сразу |
 | `npm run typecheck`, `npm test` (в `tools/minigen-gui`) | **зелёные** — 431 тест окна |
+| приёмки гейта (`tools-gate.yml`) локально | **54 PASS**, единственный провал — **не наш** и не про эту правку: `test_window_smoke_ui.py` ждёт строку «демоны 3/3», а на машине демонов **4** (смотритель ночных полос, PR #369 от 04.12) — устаревшее ожидание |
 | **живая машина** | демоны: все четверо живы; API на 8097 отвечает (401 без токена — так и должно быть) |
 
 ### Чего не сделано (и почему)
