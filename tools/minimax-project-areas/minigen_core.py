@@ -1438,14 +1438,131 @@ def script_stamp(path: Path) -> float:
         return 0.0
 
 
-def supervisor_alive(port: int = 8098) -> bool:
-    """Жив ли супервизор «МиниГена» (страница управления на 8098)?"""
+def supervisor_alive(port: int = 8097) -> bool:
+    """Жив ли **надзиратель демонов** (программа «МиниГен»).
+
+    ⚠️ Живой случай 05–06.12 (промты КАРМАНА #1391, #1409, #1422): порт
+    **8098** — это страница управления **архивированной** панели (23.11, Ф6).
+    С тех пор там никто не слушает ⇒ проверка всегда отвечала «надзирателя
+    нет», и демон, заметивший правку своего файла, всегда поднимал себя сам
+    (`respawn_self`) — **вдвое** с надзирателем программы (ровно тот урок
+    22.11: две копии лечащего брали аккаунты у Кармана дважды).
+
+    Теперь надзиратель — это **программа**: её локальный API на 8097. Если
+    API не отвечает (программа выключена), смотрим файл-подсказку
+    `supervisor.json` — там pid надзирателя; он жив ⇒ надзор есть.
+
+    ⚠️ Проверка «просто порт» тут недостаточна: окно программы тоже надзирает
+    (оно держит блокировку), а API держит **фоновый** экземпляр. Поэтому
+    смотрим оба признака: API **или** живой pid надзирателя.
+    """
     import socket
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=1.5):
             return True
     except OSError:
+        pass
+    owner = _supervisor_owner()
+    return bool(owner and owner.get("alive"))
+
+
+def _supervisor_owner() -> dict | None:
+    """Кто надзирает демонов — по файлу-подсказке программы (`supervisor.json`)."""
+    path = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui" / "supervisor.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    return {"pid": pid, "alive": pid > 0 and _pid_alive(pid)}
+
+
+def _pid_alive(pid: int) -> bool:
+    """Жив ли процесс с таким pid (безопасно для Windows).
+
+    ⚠️ На Windows `os.kill(pid, 0)` **убивает процесс** (CPython зовёт
+    `TerminateProcess`) ⇒ проверка живости своя: `OpenProcess` с
+    `PROCESS_QUERY_LIMITED_INFORMATION`. Отказ в доступе (5) — процесс есть,
+    он просто привилегированный.
+    """
+    if pid <= 0:
         return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    try:
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        return ctypes.windll.kernel32.GetLastError() == 5
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ──────────────────────────────────────── «демона остановили по плану» (знак)
+
+#: Отметки «демона остановили **по плану**» — имя скрипта и когда.
+#:
+#: ⚠️ Живой случай 05–06.12 (промты КАРМАНА #1391, #1409, #1422): программа
+#: **сама** останавливает демонов — перезапуск контура после смены прокси
+#: (`minigen_api.restart_contour`: лечащему и сторожу сессий нужны свежие
+#: прокси-переменные), перезапуск демона из окна владельца, раскатка (она
+#: останавливает демонов перед записью нового кода). Надзиратель видел это
+#: как «демон упал» ⇒ в корзину КАРМАНА уходила задача «починить программу»,
+#: хотя **чинить нечего**: демон поднимался снова через минуту.
+#:
+#: Знак — **на диске**, потому что останавливает один экземпляр программы
+#: (окно), а смотрит другой (фоновый надзиратель).
+DAEMON_STOPS = LOCAL / "daemon-stops.json"
+
+#: Окно, в котором отметка «остановлен по плану» считается свежей.
+DAEMON_STOP_WINDOW = 300
+
+
+def mark_daemon_planned(script: str) -> None:
+    """Отметить: демона `script` остановили **по плану** (он не упал)."""
+    key = str(script or "")
+    if not key:
+        return
+    data = _read_daemon_stops()
+    data[key] = now_ms()
+    try:
+        DAEMON_STOPS.parent.mkdir(parents=True, exist_ok=True)
+        tmp = DAEMON_STOPS.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp), str(DAEMON_STOPS))
+    except OSError:
+        pass
+
+
+def daemon_was_planned(script: str, window_ms: int = DAEMON_STOP_WINDOW) -> bool:
+    """Останавливали ли этого демона по плану (недавно)?"""
+    key = str(script or "")
+    if not key:
+        return False
+    at = int(_read_daemon_stops().get(key) or 0)
+    if not at:
+        return False
+    return (now_ms() - at) < int(window_ms)
+
+
+def _read_daemon_stops() -> dict:
+    try:
+        data = json.loads(DAEMON_STOPS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def respawn_self() -> None:

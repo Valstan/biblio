@@ -42,6 +42,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from minigen_core import own_ref  # noqa: E402
 
+try:
+    # Знак «демона остановили по плану» (промты КАРМАНА #1391, #1409, #1422):
+    # раскатка останавливает демонов **сама**, и надзиратель не должен
+    # отправлять из-за этого задачу «починить программу». Если ядро на машине
+    # ещё старше (раскатка не прошла) — знак просто не пишется, раскатка идёт.
+    from minigen_core import mark_daemon_planned  # noqa: E402
+except ImportError:  # pragma: no cover — старое ядро на машине
+    def mark_daemon_planned(script: str) -> None:
+        pass
+
 BIN = Path(r"C:\Users\valstan\bin")
 # Репозиторий-эталон — ТОТ ЖЕ, где лежит этот скрипт.
 # ⚠️ 23.11: раньше путь был зашит (`D:\valstan\REPO\biblio`), и скрипт,
@@ -801,6 +811,13 @@ def stop_daemons() -> int:
     for pid in daemon_pids_from_journal():
         if pid not in pids:
             pids.append(pid)
+    # ⚠️ Отметка «остановлены **по плану**» — **до** остановки (живой случай
+    # 05–06.12, промты КАРМАНА #1391, #1409, #1422): раскатка останавливает
+    # демонов сама, а надзиратель видел это как «демон упал» ⇒ в корзину
+    # КАРМАНА уходила задача «починить программу», хотя правка уже едет на
+    # машину. Знак общий с программой (`minigen_core`).
+    for name in CLASSIC_DAEMONS:
+        mark_daemon_planned(name)
     stopped = 0
     for pid in pids:
         if terminate_pid(pid):
