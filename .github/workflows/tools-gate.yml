@@ -143,3 +143,7 @@ jobs:
         run: python3 tools/minimax-project-areas/test_night_watchdog.py
       - name: Приёмка главного десктопа как единицы обслуживания (заказ 05.12)
         run: python3 tools/minimax-project-areas/test_main_desktop_service.py
+      # ⚠️ Промт КАРМАНА #1391: плановая остановка демона — не сбой программы,
+      # а у падения должен оставаться след (знак «по плану» + stderr демона).
+      - name: Приёмка «остановили по плану» и «след падения» (промт #1391)
+        run: python3 tools/minimax-project-areas/test_daemon_planned_stops.py
