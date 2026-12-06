@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import re
 import sys
@@ -83,8 +84,14 @@ def main() -> int:
                   "свежая отметка видна как «остановили по плану»")
             check(not core.daemon_was_planned("minimax-sessionwatch.py"),
                   "чужой демон отмеченным не считается")
-            check(not core.daemon_was_planned("minimax-netwatch.py", window_sec=0),
-                  "старая отметка не считается свежей")
+            # отметка **за окном** — не свежая (пишем её возрастом больше окна,
+            # чтобы проверка не зависела от того, какая миллисекунда досталась)
+            marks = json.loads(marker.read_text(encoding="utf-8"))
+            marks["minimax-netwatch.py"] = int(
+                core.now_ms() - (core.PLANNED_WINDOW + 10) * 1000)
+            marker.write_text(json.dumps(marks), encoding="utf-8")
+            check(not core.daemon_was_planned("minimax-netwatch.py"),
+                  "отметка за окном не считается свежей")
         finally:
             core.PLANNED_STOPS_FILE = saved_file
 
