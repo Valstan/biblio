@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 BRIDGE_DIR = Path(__file__).resolve().parent.parent
@@ -34,6 +35,7 @@ if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
 import minigen_desktop as desktop  # noqa: E402
+import minigen_machine as machine  # noqa: E402 — подменяем сборщик процессов
 
 #: Настоящая командная строка десктопа владельца (живая машина, 01.12).
 REAL_CMD = (
@@ -100,15 +102,47 @@ class FakeWatcher:
 class FakeSwitch:
     """Подделка переключателя аккаунтов (единственная реализация входа)."""
 
-    def __init__(self, code: int = 0, text: str = "Карман отдал access-токен"):
+    def __init__(self, code: int = 0, text: str = "Карман отдал access-токен",
+                 epoch: str = "epoch-1", new_epoch: bool = False,
+                 rotate: tuple = (False, "")):
         self.code = code
         self.text = text
+        self.epoch = epoch
+        self.new_epoch = new_epoch
+        self.rotate_result = rotate
         self.calls = []
+        self.rotations = []
 
     def cmd_pull(self, args):
         self.calls.append({"area": args.area, "apply": args.apply, "note": args.note})
         print(self.text)
+        # ⚠️ Смена эпохи = смена входа для приложения: десктоп оборвёт идущий
+        # ход (50112). Подделка умеет её изобразить — чтобы проверить, что
+        # программа это **замечает**.
+        if self.new_epoch:
+            self.epoch = "epoch-2"
         return self.code
+
+    # ── стор входа области (локальные файлы, без сети) ──
+    def read_store(self, area):
+        return {"records": {self.store_key(area): {
+            "accessToken": "access-token", "loginEpoch": self.epoch,
+            "generation": 7, "refreshToken": "stub-abc"}}}
+
+    def store_key(self, area):
+        return "key:%s" % Path(area).name
+
+    def read_app_state(self, area):
+        return {"status": "authenticated", "generation": 7}
+
+    def read_meta(self, area):
+        return {"email": "owner@example.com"}
+
+    def rotate_from_donor(self, area):
+        """Своя ротация: аккаунт из области, где владелец не работает."""
+        self.rotations.append(str(area))
+        ok, why = self.rotate_result
+        return ok, why
 
 
 def _make_area(root: Path, name: str, slug: str = "", folder: str = "") -> Path:
@@ -306,3 +340,148 @@ def test_history_is_read_from_the_runtime_only() -> None:
         assert res["messages"] == [{"role": "user", "at": 111, "text": "привет"}]
         missing = desktop.read_messages(mods, "p-brain2", "mvs_нет")
         assert "не найдена" in missing["error"]
+
+
+# ──────────────────────────────────────────────── поиск десктопов (живой случай 05.12)
+
+def _reset_scan() -> None:
+    """Сбросить кэш фонового поиска десктопов."""
+    desktop._SCAN_CACHE.update({"ts": 0.0, "procs": [], "ok": False, "why": "",
+                                "took_ms": 0, "scanning": False})
+
+
+def _wait_scan(timeout: float = 15.0) -> dict:
+    """Дождаться фонового запроса процессов и отдать его ответ."""
+    deadline = time.time() + timeout
+    while True:
+        snap = desktop.scan_desktops()
+        if not snap["scanning"]:
+            return snap
+        if time.time() > deadline:
+            return snap
+        time.sleep(0.05)
+
+
+def test_the_scan_failure_is_not_silent(monkeypatch) -> None:
+    """⚠️ Живой случай 05.12: запрос процессов не удался — и десктопы «исчезли»
+    **молча**: владелец видел «открытых десктопов нет», хотя окно было на
+    экране. Теперь причина видна в ответе."""
+    _reset_scan()
+    monkeypatch.setattr(machine, "processes_by_name",
+                        lambda names, timeout=20: ([], "PowerShell не ответил"))
+    snap = _wait_scan()
+    assert snap["ok"] is False
+    assert "PowerShell" in snap["why"]
+    assert snap["procs"] == []
+
+
+def test_a_failed_scan_keeps_the_last_good_list(monkeypatch) -> None:
+    """⚠️ Десктоп мог и не закрыться: неудачный запрос **не выбрасывает**
+    прошлый список — он помечается устаревшим."""
+    _reset_scan()
+    monkeypatch.setattr(machine, "processes_by_name",
+                        lambda names, timeout=20: (
+                            [{"pid": 10, "name": "MiniMax Code.exe",
+                              "cmd": REAL_CMD, "ram": 100}], ""))
+    good = _wait_scan()
+    assert good["ok"] is True and len(good["procs"]) == 1
+
+    monkeypatch.setattr(machine, "processes_by_name",
+                        lambda names, timeout=20: ([], "PowerShell не ответил"))
+    desktop._SCAN_CACHE["ts"] = 0.0        # освежаем кэш — пойдёт новый запрос
+    bad = _wait_scan()
+    assert bad["ok"] is False
+    assert bad["stale"] is True
+    assert len(bad["procs"]) == 1           # прошлый список на месте
+
+
+def test_a_desktop_outside_the_areas_folder_is_still_visible() -> None:
+    """⚠️ Живой случай 05.12: десктоп, открытый **вне** `.minimax-areas`, терялся
+    — а владелец видел «открытых десктопов нет»."""
+    procs = [{"pid": 10, "name": "MiniMax Code.exe", "ram": 100,
+              "cmd": '"C:\\Program Files\\MiniMax Code\\MiniMax Code.exe" '
+                     '--user-data-dir="C:\\Users\\valstan\\AppData\\Roaming\\MiniMax Code"'}]
+    desks = desktop.live_desktops(procs)
+    assert len(desks) == 1
+    assert desks[0]["area"] == ""
+    assert desks[0]["known_area"] is False
+    assert desks[0]["pids"] == [10]
+
+
+def test_the_helper_process_joins_its_desktop() -> None:
+    """⚠️ Помощники MiniMax Code (`--input-type=module`) запускаются без
+    `--user-data-dir` ⇒ по каталогу данных они не относятся ни к одному
+    десктопу. Привязываем их по родителю (главному процессу)."""
+    procs = [
+        {"pid": 100, "name": "MiniMax Code.exe", "cmd": REAL_CMD, "ram": 50},
+        {"pid": 101, "name": "MiniMax Code.exe", "ppid": 100, "ram": 10,
+         "cmd": '"C:\\MiniMax Code.exe" --input-type=module --eval "..."'},
+    ]
+    desks = desktop.live_desktops(procs)
+    assert len(desks) == 1
+    assert sorted(desks[0]["pids"]) == [100, 101]
+    assert desks[0]["ram_mb"] == 60
+
+
+# ─────────────────────────────────────────────── бесшовная смена входа
+
+def _switch_mods(root: Path, switch) -> dict:
+    core = FakeCore(root, areas=[{
+        "slug": "kultura", "title": "Культура", "folder": "D:\\repo",
+        "karman": "KulturaMalmyzh", "dir": str(root / "p-kultura"),
+    }])
+    return {"core": core, "switch": switch}
+
+
+def test_the_switch_keeps_the_login_epoch_so_the_desktop_continues() -> None:
+    """⚠️ Бесшовность: эпоха входа **не меняется** ⇒ уже открытый десктоп
+    подхватывает новый вход на следующем запросе, перезапуск окна не нужен."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _make_area(root, "p-kultura")
+        switch = FakeSwitch(code=0, epoch="epoch-1")
+        res = desktop.switch_account(_switch_mods(root, switch), "p-kultura")
+        assert res["ok"] is True
+        assert res["seamless"] is True
+        assert res["restart_needed"] is False
+
+
+def test_a_changed_login_epoch_is_reported_as_not_seamless() -> None:
+    """⚠️ Смена эпохи = смена входа для приложения: десктоп оборвёт идущий ход
+    (50112). Программа обязана это **заметить** и сказать честно."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _make_area(root, "p-kultura")
+        switch = FakeSwitch(code=0, epoch="epoch-1", new_epoch=True)
+        res = desktop.switch_account(_switch_mods(root, switch), "p-kultura")
+        assert res["seamless"] is False
+
+
+def test_the_pool_failure_falls_back_to_the_local_rotation() -> None:
+    """⚠️ Живой случай 05.12: пул КАРМАНА недоступен (нет адреса или токена) —
+    и работа встала. Своя ротация (аккаунт из области, где владелец не
+    работает) — последний довод, но он спасает работу."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _make_area(root, "p-kultura")
+        switch = FakeSwitch(code=1, epoch="epoch-1",
+                            rotate=(True, "аккаунт взят из p-kompik"))
+        res = desktop.switch_account(_switch_mods(root, switch), "p-kultura")
+        assert res["ok"] is True
+        assert res["source"] == "своя ротация"
+        assert len(switch.rotations) == 1
+
+
+def test_the_account_state_is_read_from_the_disk_only() -> None:
+    """⚠️ Снимок смотрит окно по таймеру — панель вендора в нём звать нельзя
+    (сеть и секунды). Вход читаем по локальным файлам."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _make_area(root, "p-kultura")
+        facts = desktop.account_facts({"switch": FakeSwitch()}, root / "p-kultura")
+        assert facts["known"] is True
+        assert facts["has_token"] is True
+        assert facts["app_status"] == "authenticated"
+        assert facts["epoch"] is True
+        assert facts["email"] == "owner@example.com"
+        assert facts["stub_refresh"] is True

@@ -11,7 +11,7 @@ import { api } from '../api'
 import AgentsTab from './AgentsTab'
 import FleetPanel from './FleetPanel'
 import ThreadChat from './ThreadChat'
-import { memoryLabel, whereLabel } from './desktop-view'
+import { desktopScanNote, memoryLabel, whereLabel } from './desktop-view'
 import {
   closeConfirmText,
   closePlan,
@@ -128,7 +128,9 @@ export default function ThreadsTab({
     }
     if (desktopResult.status === 'fulfilled') {
       setDesktop(desktopResult.value)
-      setDesktopNote('')
+      // ⚠️ Поиск десктопов отвечает **честно**: не удалось — значит не удалось,
+      // и владелец видит причину, а не «десктопов нет» (живой случай 05.12).
+      setDesktopNote(desktopScanNote(desktopResult.value.scan))
     } else {
       setDesktopNote(
         `живой десктоп не спросили: ${String((desktopResult.reason as Error)?.message || desktopResult.reason)}`

@@ -54,6 +54,7 @@ import io
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -142,14 +143,21 @@ def parse_desktop_cmd(cmd: str) -> dict[str, str]:
     """Разобрать командную строку процесса десктопа.
 
     Возвращает: `area` — имя каталога области, `slug` — слаг из AUMID,
-    `workspace` — папка проекта, которую десктоп открыл. Пустая строка — там,
-    чего в строке нет.
+    `workspace` — папка проекта, которую десктоп открыл, `data_dir` — каталог
+    данных десктопа. Пустая строка — там, чего в строке нет.
+
+    ⚠️ `data_dir` — каталог данных десктопа: он и опознаёт окно, у которого
+    области нет (запущено **вне** `.minimax-areas`) — без него такое окно
+    терялось бы молча (живой случай 05.12). Основной ключ десктопа — область
+    (одна область ⇒ один десктоп), а `data_dir` — запасной ключ для окон без
+    области.
     """
     text = cmd or ""
-    out = {"area": "", "slug": "", "workspace": ""}
+    out = {"area": "", "slug": "", "workspace": "", "data_dir": ""}
 
     match = _USER_DATA_DIR.search(text)
     if match:
+        out["data_dir"] = match.group(1)
         # ⚠️ Путь режем **сами** по обоим разделителям: `pathlib.Path` на
         # POSIX не знает обратного слэша ⇒ на CI (Linux) область не находилась
         # никогда (живой случай 01.12, гейт был красным).
@@ -193,17 +201,113 @@ def parse_desktop_cmd(cmd: str) -> dict[str, str]:
     return out
 
 
-def live_desktops(procs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Живые десктопы: в каких областях сейчас запущен MiniMax Code.
+#: Сколько секунд живёт снимок десктопов (окно спрашивает по таймеру).
+SCAN_TTL_SEC = 8.0
 
-    ⚠️ Считаем **все** процессы области (главный, gpu, renderer, node) — они
+#: Сколько секунд ждём точечный запрос процессов.
+SCAN_TIMEOUT_SEC = 25
+
+_SCAN_LOCK = threading.Lock()
+_SCAN_CACHE: dict[str, Any] = {
+    "ts": 0.0, "procs": [], "ok": False, "why": "", "took_ms": 0, "scanning": False,
+}
+
+
+def _scan_now() -> tuple[list[dict[str, Any]], str, int]:
+    """Точечный запрос процессов MiniMax Code — **без снимка всей машины**."""
+    import minigen_machine as machine
+    started = time.time()
+    try:
+        procs, err = machine.processes_by_name([DESKTOP_EXE],
+                                               timeout=SCAN_TIMEOUT_SEC)
+    except Exception as exc:  # noqa: BLE001 — сбой скана не должен ронять окно
+        return [], "%s: %s" % (type(exc).__name__, str(exc)[:120]), 0
+    took = int((time.time() - started) * 1000)
+    if err:
+        return [], err, took
+    return list(procs), "", took
+
+
+def _scan_worker() -> None:
+    """Фоновый запрос: обновляет кэш, окно ждёт **не блокируя**."""
+    procs, why, took = _scan_now()
+    with _SCAN_LOCK:
+        if why:
+            # ⚠️ Неудачный запрос **не выбрасывает** прошлый список: десктоп
+            # мог и не закрыться. Ответ при этом честный: `ok` — нет, `why` —
+            # причина, а список помечен устаревшим.
+            _SCAN_CACHE["ok"] = False
+            _SCAN_CACHE["why"] = why
+            _SCAN_CACHE["took_ms"] = took
+            _SCAN_CACHE["ts"] = time.time()
+        else:
+            _SCAN_CACHE.update({"procs": procs, "ok": True, "why": "",
+                                "took_ms": took, "ts": time.time()})
+        _SCAN_CACHE["scanning"] = False
+
+
+def scan_desktops(fresh: bool = False) -> dict[str, Any]:
+    """Живые десктопы — **точечным** запросом, в фоне и с честным ответом.
+
+    Возвращает:
+    - `procs` — процессы MiniMax Code (прошлый удачный список, если свежий
+      запрос не удался);
+    - `ok` — удалось ли узнать **сейчас**;
+    - `why` — причина неудачи (пусто — всё в порядке);
+    - `stale` — список прошлый (запрос не удался, десктоп мог и не закрыться);
+    - `scanning` — идёт ли запрос прямо сейчас.
+
+    ⚠️ Живой случай 05.12: десктоп опирался на общий снимок машины (10+ с,
+    вся машина; при неудаче — пусто **молча**), и владелец видел «открытых
+    десктопов нет», хотя его окно было на экране. Теперь запрос точечный,
+    идёт **в фоне** и **отвечает честно**.
+    """
+    now = time.time()
+    age = now - float(_SCAN_CACHE.get("ts") or 0)
+    if fresh or age > SCAN_TTL_SEC:
+        with _SCAN_LOCK:
+            start = not _SCAN_CACHE.get("scanning")
+            if start:
+                _SCAN_CACHE["scanning"] = True
+        if start:
+            threading.Thread(target=_scan_worker, daemon=True).start()
+    ok = bool(_SCAN_CACHE.get("ok"))
+    return {
+        "procs": list(_SCAN_CACHE.get("procs") or []),
+        "ok": ok,
+        "why": str(_SCAN_CACHE.get("why") or ""),
+        "stale": bool(_SCAN_CACHE.get("procs")) and not ok,
+        "scanning": bool(_SCAN_CACHE.get("scanning")),
+        "took_ms": int(_SCAN_CACHE.get("took_ms") or 0),
+        "age_ms": int(age * 1000),
+        "source": "точечный запрос процессов MiniMax Code",
+    }
+
+
+def live_desktops(procs: list[dict[str, Any]] | None = None,
+                  scan: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Живые десктопы: какие окна MiniMax Code сейчас открыты.
+
+    ⚠️ Считаем **все** процессы десктопа (главный, gpu, renderer, node) — они
     и есть память десктопа. Считать только главный процесс ⇒ «память» в
     списке была бы в разы меньше настоящей.
+
+    ⚠️ Ключ десктопа — **область**, а не имя окна: для программы десктоп — это
+    область (одна область ⇒ один десктоп, как и было). А десктоп **вне**
+    `.minimax-areas` (область неизвестна) виден всё равно — по своему каталогу
+    данных: раньше он просто терялся (живой случай 05.12: «открытых десктопов
+    нет», хотя окно владельца было на экране).
     """
     if procs is None:
-        import minigen_machine as machine
-        procs = machine.process_snapshot().get("procs") or []
-    by_area: dict[str, dict[str, Any]] = {}
+        if scan is None:
+            scan = scan_desktops()
+        procs = (scan or {}).get("procs") or []
+    by_key: dict[str, dict[str, Any]] = {}
+    # ⚠️ Помощники MiniMax Code (`--input-type=module`) запускаются **без**
+    # `--user-data-dir` ⇒ по каталогу данных они не относятся ни к одному
+    # десктопу. Их привязываем по **родителю**: он и есть главный процесс
+    # десктопа.
+    orphans: list[dict[str, Any]] = []
     for proc in procs or []:
         if not isinstance(proc, dict):
             continue
@@ -213,11 +317,15 @@ def live_desktops(procs: list[dict[str, Any]] | None = None) -> list[dict[str, A
             continue
         parsed = parse_desktop_cmd(cmd)
         area = parsed["area"]
-        if not area:
+        data_dir = parsed["data_dir"]
+        if not data_dir:
+            orphans.append(proc)
             continue
-        item = by_area.setdefault(area, {
-            "area": area, "slug": "", "workspace": "",
-            "pids": [], "ram_mb": 0, "procs": 0,
+        key = ("area:%s" % area) if area else ("data:%s" % data_dir.lower())
+        item = by_key.setdefault(key, {
+            "key": key, "area": area, "slug": "", "workspace": "",
+            "data_dir": data_dir, "pids": [], "ram_mb": 0, "procs": 0,
+            "known_area": bool(area), "main_pid": 0,
         })
         try:
             item["pids"].append(int(proc.get("pid") or 0))
@@ -232,7 +340,31 @@ def live_desktops(procs: list[dict[str, Any]] | None = None) -> list[dict[str, A
             item["slug"] = parsed["slug"]
         if parsed["workspace"] and not item["workspace"]:
             item["workspace"] = parsed["workspace"]
-    return list(by_area.values())
+        # Главный процесс десктопа — тот, у которого нет `--type=` (окно).
+        if not item["main_pid"] and "--type=" not in cmd:
+            try:
+                item["main_pid"] = int(proc.get("pid") or 0)
+            except (TypeError, ValueError):
+                item["main_pid"] = 0
+    # Помощники — к своему десктопу (по главному процессу).
+    for proc in orphans:
+        try:
+            ppid = int(proc.get("ppid") or 0)
+        except (TypeError, ValueError):
+            ppid = 0
+        for item in by_key.values():
+            if ppid and item.get("main_pid") == ppid:
+                try:
+                    item["pids"].append(int(proc.get("pid") or 0))
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    item["ram_mb"] += int(proc.get("ram") or 0)
+                except (TypeError, ValueError):
+                    pass
+                item["procs"] += 1
+                break
+    return list(by_key.values())
 
 
 # ──────────────────────────────────────────────────────────────────────── снимок
@@ -252,27 +384,91 @@ def _session_list(mods: dict[str, Any], record: dict[str, Any]) -> list[dict[str
         return []
 
 
+def account_facts(mods: dict[str, Any], area_dir: Path) -> dict[str, Any]:
+    """Вход области — **по локальным файлам**, без сети.
+
+    ⚠️ Панель вендора мы здесь **не зовём**: снимок смотрит окно по таймеру
+    (раз в 5 с), а запрос к панели — это сеть и секунды. Здесь только то, что
+    лежит на диске: есть ли токен, когда он протухнет, считает ли приложение
+    себя вошедшим и есть ли эпоха входа (то есть вход меняется «на ходу»).
+    """
+    out: dict[str, Any] = {
+        "known": False, "has_token": False, "expires_at": 0, "expires_in_min": 0,
+        "app_status": "", "generation": 0, "epoch": False, "email": "",
+        "stub_refresh": False,
+    }
+    switch = mods.get("switch")
+    if switch is None or not area_dir:
+        return out
+    path = Path(area_dir)
+    try:
+        store = switch.read_store(path)
+        rec = (store.get("records") or {}).get(switch.store_key(path)) or {}
+        app = switch.read_app_state(path)
+        meta = switch.read_meta(path)
+    except Exception:  # noqa: BLE001 — чужая область не должна ронять снимок
+        return out
+    out["known"] = True
+    out["has_token"] = bool(rec.get("accessToken"))
+    try:
+        out["expires_at"] = int(rec.get("expiresAtMs") or 0)
+    except (TypeError, ValueError):
+        out["expires_at"] = 0
+    if out["expires_at"]:
+        out["expires_in_min"] = int((out["expires_at"] - time.time() * 1000) / 60000)
+    out["app_status"] = str(app.get("status") or "")
+    try:
+        out["generation"] = int(rec.get("generation") or 0)
+    except (TypeError, ValueError):
+        out["generation"] = 0
+    out["epoch"] = bool(rec.get("loginEpoch"))
+    out["email"] = str(meta.get("email") or rec.get("email") or "")
+    out["stub_refresh"] = str(rec.get("refreshToken") or "").startswith("stub-")
+    return out
+
+
+def _epoch_of(switch: Any, area_dir: Path) -> str:
+    """`loginEpoch` области — как в сторе (пусто — записи входа нет)."""
+    if switch is None:
+        return ""
+    path = Path(area_dir)
+    try:
+        store = switch.read_store(path)
+        rec = (store.get("records") or {}).get(switch.store_key(path)) or {}
+    except Exception:  # noqa: BLE001 — чужая область не должна ронять снимок
+        return ""
+    return str(rec.get("loginEpoch") or "")
+
+
 def discover(mods: dict[str, Any], with_sessions: bool = True) -> dict[str, Any]:
     """Снимок «живого десктопа»: области машины, их состояние и сессии.
 
     Возвращает:
-    - `desktops` — области, где **сейчас запущен** MiniMax Code (pid, память,
-      папка проекта, сессии);
+    - `desktops` — **все** открытые окна MiniMax Code (pid, память, папка
+      проекта, область, сессии, состояние входа);
     - `areas` — все области машины (из реестра и те, которых в реестре нет);
+    - `scan` — как прошёл поиск десктопов: «ок» **или причина**, почему не
+      вышло (молчаливого «десктопов нет» больше нет — живой случай 05.12);
     - `source` — откуда взялся список (для отчёта и для окна).
     """
     core = mods.get("core")
     root = areas_root(core)
     reg = registered_areas(core)
-    desks = {item["area"]: item for item in live_desktops()}
+    scan = scan_desktops()
+    desks = live_desktops(scan=scan)
+    by_area: dict[str, dict[str, Any]] = {}
+    for desk in desks:
+        if desk.get("area"):
+            by_area.setdefault(desk["area"], desk)
 
     names = {path.name for path in area_dirs(root)}
     names.update(reg.keys())
+    names.update(by_area.keys())
 
     areas: list[dict[str, Any]] = []
     for name in sorted(names):
         record = reg.get(name) or {}
-        desk = desks.get(name) or {}
+        desk = by_area.get(name) or {}
         path = Path(root) / name
         slug = str(record.get("slug") or desk.get("slug") or "")
         item: dict[str, Any] = {
@@ -290,6 +486,9 @@ def discover(mods: dict[str, Any], with_sessions: bool = True) -> dict[str, Any]
             "workspace": str(desk.get("workspace") or ""),
             "exists": path.is_dir(),
             "sessions": [],
+            # ⚠️ Вход области — по локальным файлам (без сети): окно должно
+            # видеть, что вход протух, **не дожидаясь** ответа вендора.
+            "account": account_facts(mods, path),
         }
         # ⚠️ Сессии читаем **только у живых десктопов**: это то, о чём
         # спрашивал владелец («видит его сессии»), а читать рантайм всех
@@ -298,13 +497,32 @@ def discover(mods: dict[str, Any], with_sessions: bool = True) -> dict[str, Any]
             item["sessions"] = _session_list(mods, item)
         areas.append(item)
 
-    desktops = [item for item in areas if item["live"]]
+    # ⚠️ Десктопы — **все окна**, а не только те, чья область есть в реестре:
+    # окно, открытое вне `.minimax-areas`, тоже должно быть видно.
+    desktops: list[dict[str, Any]] = []
+    for desk in desks:
+        item = dict(desk)
+        area = str(desk.get("area") or "")
+        row = next((a for a in areas if a["key"] == area), None) if area else None
+        if row is not None:
+            item["title"] = row["title"]
+            item["folder"] = row["folder"]
+            item["sessions"] = row.get("sessions") or []
+            item["account"] = row.get("account") or {}
+        else:
+            item["title"] = "десктоп (область не опознана)"
+            item["folder"] = str(desk.get("workspace") or "")
+            item["sessions"] = []
+            item["account"] = {}
+        desktops.append(item)
+
     return {
         "areas": areas,
         "desktops": desktops,
+        "scan": {key: value for key, value in scan.items() if key != "procs"},
         "root": str(root),
-        "source": ("каталоги данных %s + реестр областей + процессы MiniMax Code"
-                   % root),
+        "source": ("каталоги данных %s + реестр областей + %s"
+                   % (root, scan.get("source") or "процессы MiniMax Code")),
         "known": bool(areas),
     }
 
@@ -586,6 +804,23 @@ def read_messages(mods: dict[str, Any], key: str, session_id: str,
 
 # ──────────────────────────────────────────────────────────────── смена аккаунта
 
+def _rotate_local(switch: Any, area: dict[str, Any]) -> tuple[bool, str]:
+    """Своя ротация: живой аккаунт из области, где владелец **не работает**.
+
+    ⚠️ Механика входа — **одна** (`minimax-switch.py`); мост её только зовёт.
+    """
+    rotate = getattr(switch, "rotate_from_donor", None)
+    if rotate is None:
+        return False, ""
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            ok, why = rotate(Path(area["dir"]))
+    except Exception as exc:  # noqa: BLE001 — чужой сбой — не наш отказ
+        return False, "своя ротация не вышла: %s" % exc
+    return bool(ok), str(why or "")
+
+
 def switch_account(mods: dict[str, Any], key: str) -> dict[str, Any]:
     """Сменить аккаунт MiniMax для области — тем же путём, каким умеет Мозг.
 
@@ -597,8 +832,16 @@ def switch_account(mods: dict[str, Any], key: str) -> dict[str, Any]:
     нет свободных аккаунтов — нужен его вход в браузере (и тогда токен вводит
     он сам).
 
-    ⚠️ Уже открытый десктоп подхватывает новый вход **не мгновенно**: смена
-    видна в следующей сессии или после перезапуска окна десктопа.
+    ⚠️ **Смена БЕСШОВНАЯ** (подтверждено по бандлу нашего же приложения,
+    29.11: `loginEpoch` при подмене **сохраняется**, а токен подставляется
+    **на каждый запрос** — `tokenForLogin`): уже открытый десктоп подхватывает
+    новый вход **на следующем запросе**, и перезапускать окно **не нужно**.
+    Раньше здесь стояло обратное («смена видна в следующей сессии или после
+    перезапуска окна») — это было неверно и пугало владельца.
+
+    ⚠️ Если пул КАРМАНА недоступен, программа пробует **свою ротацию**: взять
+    живой аккаунт из области, где владелец **не работает** (живой случай
+    05.12: очки кончились ночью, пул был недоступен — и работа встала).
     """
     switch = mods.get("switch")
     if switch is None:
@@ -610,6 +853,7 @@ def switch_account(mods: dict[str, Any], key: str) -> dict[str, Any]:
     if not Path(area["dir"]).is_dir():
         return {"ok": False, "why": "каталога области нет: %s" % area["dir"]}
 
+    epoch_before = _epoch_of(switch, area["dir"])
     args = argparse.Namespace(area=Path(area["dir"]).name, apply=True, note=True)
     buf = io.StringIO()
     code = 0
@@ -621,11 +865,32 @@ def switch_account(mods: dict[str, Any], key: str) -> dict[str, Any]:
                 "log": buf.getvalue().strip(), "area": area["key"]}
     log = buf.getvalue().strip()
     tail = log.splitlines()[-1].strip() if log else ""
+    ok = code == 0
+    why = tail
+    source = "пул КАРМАНА"
+
+    if not ok:
+        # ⚠️ Пул не дал ⇒ **своя ротация**: аккаунт из области, где владелец
+        # не работает. Последний довод, но он **спасает работу**, когда пула
+        # нет (живой случай 05.12).
+        rot_ok, rot_why = _rotate_local(switch, area)
+        if rot_ok:
+            ok, why, source = True, rot_why, "своя ротация"
+            log = (log + "\n" if log else "") + rot_why
+
+    epoch_after = _epoch_of(switch, area["dir"])
+    # ⚠️ Бесшовность — **доказуемо**: эпоха входа осталась прежней. Иначе
+    # приложение сочтёт, что вход сменился, и оборвёт идущий ход (50112).
+    # ⚠️ Прежней эпохи могло не быть (область вообще без входа) — тогда
+    # обрывать нечего: десктоп просто войдёт.
+    seamless = bool(epoch_after) and epoch_before == epoch_after
     try:
         core = mods.get("core")
-        core.log("Панель «МиниГен»: %s — смена аккаунта: %s"
-                 % (area["key"], "сделана" if code == 0 else tail))
+        core.log("Панель «МиниГен»: %s — смена аккаунта (%s): %s"
+                 % (area["key"], source, "сделана" if ok else why))
     except Exception:  # noqa: BLE001 — журнал не главное
         pass
-    return {"ok": code == 0, "code": code, "why": tail, "log": log,
-            "area": area["key"], "slug": area["slug"]}
+    return {"ok": ok, "code": code, "why": why, "log": log,
+            "area": area["key"], "slug": area["slug"],
+            "source": source, "seamless": seamless, "restart_needed": False,
+            "epoch_kept": seamless}

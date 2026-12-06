@@ -14,9 +14,11 @@ import {
   SEND_PLACEHOLDER,
   SWITCH_HINT,
   SWITCH_LABEL,
+  desktopScanNote,
   memoryLabel,
   sendResultText,
   switchConfirmText,
+  switchResultText,
   whereLabel
 } from '../src/renderer/src/tabs/desktop-view'
 
@@ -41,6 +43,53 @@ describe('панель живого десктопа', () => {
 
   it('подтверждение смены аккаунта говорит и про область без названия', () => {
     expect(switchConfirmText('')).toContain('—')
+  })
+
+  it('⚠️ подтверждение обещает бесшовность, а не перезапуск окна', () => {
+    // Живой случай 05.12: смена входа **бесшовна** (эпоха сохраняется, токен
+    // подставляется на каждый запрос) — обещать перезапуск нельзя, это пугало
+    // владельца зря.
+    const confirm = switchConfirmText('Мозг')
+    expect(confirm).toContain('перезапускать окно не нужно')
+    expect(confirm).not.toContain('в следующей сессии')
+  })
+
+  it('ответ о смене аккаунта говорит, откуда взят аккаунт', () => {
+    expect(switchResultText(null)).toBe('')
+    const pool = switchResultText({
+      ok: true,
+      source: 'пул КАРМАНА',
+      seamless: true,
+      why: 'Карман отдал аккаунт'
+    })
+    expect(pool).toContain('пул КАРМАНА')
+    expect(pool).toContain('перезапуск не нужен')
+    const own = switchResultText({
+      ok: true,
+      source: 'своя ротация',
+      seamless: true,
+      why: 'аккаунт взят из p-kompik'
+    })
+    expect(own).toContain('своя ротация')
+    expect(own).toContain('p-kompik')
+    const failed = switchResultText({ ok: false, why: 'у Кармана нет адреса или токена' })
+    expect(failed).toContain('не сменили')
+    expect(failed).toContain('нет адреса или токена')
+    expect(switchResultText({ error: 'нет такой области' })).toContain('нет такой области')
+  })
+
+  it('⚠️ неудача поиска десктопов показывается с причиной, а не «десктопов нет»', () => {
+    // Живой случай 05.12: снимок процессов отвалился — и владелец увидел
+    // «открытых десктопов нет», хотя окно было на экране.
+    expect(desktopScanNote(null)).toBe('')
+    expect(desktopScanNote({ ok: true })).toBe('')
+    expect(desktopScanNote({ ok: false, why: 'PowerShell не ответил' })).toContain(
+      'PowerShell не ответил'
+    )
+    expect(desktopScanNote({ ok: false, why: 'PowerShell не ответил', stale: true })).toContain(
+      'прошлый'
+    )
+    expect(desktopScanNote({ ok: false, why: '', scanning: true })).toContain('Ищем')
   })
 
   it('память: ноль — это «не измерили», а не «ноль памяти»', () => {

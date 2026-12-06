@@ -25,6 +25,7 @@ import {
   memoryLabel,
   sendResultText,
   switchConfirmText,
+  switchResultText,
   whereLabel
 } from './desktop-view'
 import {
@@ -164,8 +165,9 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
   /**
    * Сменить аккаунт области живого десктопа (промт КАРМАНА #511).
    *
-   * ⚠️ Это берёт **аккаунт из пула КАРМАНА** — поэтому спрашиваем владельца
-   * и говорим, что будет.
+   * ⚠️ Это берёт **аккаунт из пула КАРМАНА** (а если пул недоступен — свой,
+   * из области, где владелец не работает) — поэтому спрашиваем владельца и
+   * говорим, что будет.
    */
   const switchAccount = async () => {
     if (!desktopKind || !desktopKey) return
@@ -175,15 +177,7 @@ export default function ThreadChat({ row, onClose, busy = false }: Props) {
     setSendNote('смена аккаунта…')
     try {
       const res = await api.desktopSwitchAccount(desktopKey)
-      if (res.error) {
-        setSendNote(`аккаунт не сменили: ${res.error}`)
-        return
-      }
-      setSendNote(
-        res.ok
-          ? `аккаунт сменён: ${res.why || 'готово'}`
-          : `не сменили: ${res.why || 'причина неизвестна'}`
-      )
+      setSendNote(switchResultText(res))
     } catch (err) {
       setSendNote(`аккаунт не сменили: ${(err as Error).message}`)
     } finally {
