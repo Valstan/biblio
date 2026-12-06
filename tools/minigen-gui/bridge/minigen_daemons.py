@@ -760,11 +760,14 @@ def _supervise_pass(alive_seen: dict[str, bool]) -> None:
             tail = daemon_error_tail(spec) if crash else ""
             res = start(spec, grace=GRACE)
             if res.get("ok"):
+                # ⚠️ Честно в журнале: демон мог подняться **сам** (умеет
+                # перезапускаться сам) — тогда мы его не поднимали, а нашли.
+                how = "нашёл живым" if res.get("already") else "поднял"
                 try:
                     from minigen_state import load_daemons
                     load_daemons()["core"].log(
-                        "ДЕМОНЫ: %s не жил — поднял (pid %s)"
-                        % (spec["name"], (res.get("pids") or ["—"])[0]))
+                        "ДЕМОНЫ: %s не жил — %s (pid %s)"
+                        % (spec["name"], how, (res.get("pids") or ["—"])[0]))
                 except Exception:  # noqa: BLE001
                     pass
             if crash:
