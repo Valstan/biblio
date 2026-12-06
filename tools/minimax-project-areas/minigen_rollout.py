@@ -41,16 +41,7 @@ from pathlib import Path
 # кнопка «Обновить программу» зовут одну и ту же функцию.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from minigen_core import own_ref  # noqa: E402
-
-try:
-    # Знак «демона остановили по плану» (промты КАРМАНА #1391, #1409, #1422):
-    # раскатка останавливает демонов **сама**, и надзиратель не должен
-    # отправлять из-за этого задачу «починить программу». Если ядро на машине
-    # ещё старше (раскатка не прошла) — знак просто не пишется, раскатка идёт.
-    from minigen_core import mark_daemon_planned  # noqa: E402
-except ImportError:  # pragma: no cover — старое ядро на машине
-    def mark_daemon_planned(script: str, pids=None) -> None:
-        pass
+import minigen_core as core     # noqa: E402 — отметки «остановили по плану»
 
 BIN = Path(r"C:\Users\valstan\bin")
 # Репозиторий-эталон — ТОТ ЖЕ, где лежит этот скрипт.
@@ -781,6 +772,23 @@ def daemon_pids_from_journal() -> list[int]:
     return pids
 
 
+def mark_daemons_planned() -> None:
+    """Отметить демонов «остановлены по плану» — раскатка сейчас их снимет.
+
+    ⚠️ Промт КАРМАНА #1409: раскатка останавливает демонов **сама** (и поднимает
+    их заново — программа это делает). Надзиратель видел такой останов как
+    «демон упал» ⇒ в корзину КАРМАНА уходила задача «починить программу» про
+    остановку, которую заказала сама программа (живые случаи 05–06.12: промты
+    #1391, #1409). Отметка — в файле программы: останавливает раскатка, а
+    замечает надзиратель (другой процесс).
+    """
+    for script in CLASSIC_DAEMONS + ("carousel/" + NIGHT_WATCHDOG,):
+        try:
+            core.mark_daemon_planned(script)
+        except Exception:  # noqa: BLE001 — отметка не должна сорвать раскатку
+            pass
+
+
 def stop_daemons() -> int:
     """Остановить демонов — и тех, кого WMI не видит.
     ⚠️ Живой случай 24.11: демоны, поднятые с повышенными правами, WMI не
@@ -790,6 +798,7 @@ def stop_daemons() -> int:
     надзирателя (API — он видит демонов своими правами) и останавливаем их
     напрямую.
     """
+    mark_daemons_planned()          # ← до остановки: надзиратель увидит отметку
     pids: list[int] = []
     data = api_status()
     for item in (data.get("daemons") or []):
@@ -811,28 +820,6 @@ def stop_daemons() -> int:
     for pid in daemon_pids_from_journal():
         if pid not in pids:
             pids.append(pid)
-    # ⚠️ Отметка «остановлены **по плану**» — **до** остановки (живой случай
-    # 05–06.12, промты КАРМАНА #1391, #1409, #1422): раскатка останавливает
-    # демонов сама, а надзиратель видел это как «демон упал» ⇒ в корзину
-    # КАРМАНА уходила задача «починить программу», хотя правка уже едет на
-    # машину. Знак общий с программой (`minigen_core`).
-    #
-    # ⚠️ Знак несёт **pid'ы** каждого демона: надзиратель сверяется с pid'ами,
-    # которые видел живыми. Без сверки знак (живёт пять минут) спрятал бы
-    # настоящий сбой того же демона.
-    by_script: dict[str, list[int]] = {}
-    for item in (data.get("daemons") or []):
-        script = str(item.get("script") or "").replace("\\", "/").rsplit("/", 1)[-1]
-        if not script:
-            continue
-        known = by_script.setdefault(script, [])
-        for pid in item.get("pids") or []:
-            try:
-                known.append(int(pid))
-            except (TypeError, ValueError):
-                continue
-    for name in CLASSIC_DAEMONS:
-        mark_daemon_planned(name, pids=by_script.get(name))
     stopped = 0
     for pid in pids:
         if terminate_pid(pid):

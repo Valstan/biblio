@@ -1510,112 +1510,72 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-# ──────────────────────────────────────── «демона остановили по плану» (знак)
 
-#: Отметки «демона остановили **по плану**» — имя скрипта и когда.
-#:
-#: ⚠️ Живой случай 05–06.12 (промты КАРМАНА #1391, #1409, #1422): программа
-#: **сама** останавливает демонов — перезапуск контура после смены прокси
-#: (`minigen_api.restart_contour`: лечащему и сторожу сессий нужны свежие
-#: прокси-переменные), перезапуск демона из окна владельца, раскатка (она
-#: останавливает демонов перед записью нового кода). Надзиратель видел это
-#: как «демон упал» ⇒ в корзину КАРМАНА уходила задача «починить программу»,
-#: хотя **чинить нечего**: демон поднимался снова через минуту.
-#:
-#: Знак — **на диске**, потому что останавливает один экземпляр программы
-#: (окно), а смотрит другой (фоновый надзиратель).
-DAEMON_STOPS = LOCAL / "daemon-stops.json"
-
-#: Окно, в котором отметка «остановлен по плану» считается свежей.
-DAEMON_STOP_WINDOW = 300
+# ── «остановили по плану» (промт КАРМАНА #1409)
+#
+# Программа останавливает демонов **сама**: перезапуск контура после смены
+# прокси (`restart_contour`), перезапуск демона из окна, раскатка. Надзиратель
+# видит такой останов как «демон упал» ⇒ в корзину КАРМАНА уходила задача
+# «починить программу» про остановку, которую заказала сама программа
+# (живые случаи 05–06.12: промты #1391, #1409).
+#
+# Отметка — **в файле программы**, а не в памяти: останавливает один
+# экземпляр (окно), а замечает смерть другой (фоновый надзиратель) ⇒ в памяти
+# она бы не пережила встречу двух экземпляров.
+GUI_HOME = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui"
+PLANNED_STOPS_FILE = GUI_HOME / "daemon-planned.json"
+#: Сколько секунд отметка «по плану» считается свежей.
+PLANNED_WINDOW = 300
 
 
-def mark_daemon_planned(script: str, pids=None) -> None:
-    """Отметить: демона `script` остановили **по плану** (он не упал).
+def mark_daemon_planned(script: str) -> None:
+    """Отметить: этого демона остановили **по плану** (программа, окно, раскатка).
 
-    `pids` — процессы, которые остановили (если их знали). Знак **без** pid
-    означает «остановили, но демона не видели» (окно без прав читать WMI).
+    Файл пишем целиком: отметок мало, а читают их разные процессы ⇒ запись
+    атомарная (временный файл + замена), иначе читатель увидел бы половину.
     """
     key = str(script or "")
     if not key:
         return
-    data = _read_daemon_stops()
-    data[key] = {"at": now_ms(), "pids": clean_pids(pids)}
+    data = _read_planned_stops()
+    data[key] = now_ms()
     try:
-        DAEMON_STOPS.parent.mkdir(parents=True, exist_ok=True)
-        tmp = DAEMON_STOPS.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(str(tmp), str(DAEMON_STOPS))
+        PLANNED_STOPS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PLANNED_STOPS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(PLANNED_STOPS_FILE)
     except OSError:
         pass
 
 
-def daemon_was_planned(script: str, pids=None,
-                       window_ms: int = DAEMON_STOP_WINDOW) -> bool:
-    """Останавливали ли этого демона по плану (недавно)?
-
-    ⚠️ **Pid — обязательная часть ответа.** Надзиратель знает, **какой**
-    процесс видел живым; если знак называет другой pid — это **не** та
-    остановка ⇒ падение настоящее. Без этого правила настоящий сбой
-    прятался бы за чужим знаком (знак живёт пять минут) — то же самое
-    ложное «всё в порядке», только с другой стороны.
-
-    ⚠️ Если pid'ов нет (надзиратель не знает, какой процесс видел живым) —
-    ни одному знаку не верим: вердикт не должен зависеть от чужого файла
-    на машине.
-    """
+def daemon_was_planned(script: str, window_sec: float = PLANNED_WINDOW) -> bool:
+    """Останавливали ли этого демона по плану (свежая отметка)?"""
     key = str(script or "")
     if not key:
         return False
-    seen = clean_pids(pids)
-    if not seen:
+    at = _read_planned_stops().get(key)
+    if not isinstance(at, (int, float)):
         return False
-    at, marked = planned_entry(_read_daemon_stops().get(key))
-    if not at:
-        return False
-    if (now_ms() - at) >= int(window_ms):
-        return False
-    if not marked:
-        # остановил тот, кто демонов не видел ⇒ верим по имени
-        return True
-    return bool(set(marked) & set(seen))
+    return (now_ms() - int(at)) <= int(window_sec * 1000)
 
 
-def planned_entry(entry) -> tuple[int, list[int]]:
-    """Запись знака → (когда остановили, какие процессы остановили).
-
-    Старый формат (только время) — тоже понимаем: pid не знали.
-    """
-    if isinstance(entry, dict):
-        return int(entry.get("at") or 0), clean_pids(entry.get("pids"))
-    if isinstance(entry, (int, float)):
-        return int(entry), []
-    return 0, []
-
-
-def clean_pids(pids) -> list[int]:
-    """Pid'ы — списком целых (пустой список = «не знали»)."""
-    if pids is None:
-        return []
-    if isinstance(pids, (int, float)):
-        pids = [pids]
-    out: list[int] = []
+def _read_planned_stops() -> dict[str, float]:
+    """Отметки «остановили по плану» — из файла (битый файл ⇒ пусто)."""
     try:
-        for pid in pids:
-            value = int(pid)
-            if value > 0:
-                out.append(value)
-    except (TypeError, ValueError):
-        return []
-    return out
-
-
-def _read_daemon_stops() -> dict:
-    try:
-        data = json.loads(DAEMON_STOPS.read_text(encoding="utf-8"))
+        raw = PLANNED_STOPS_FILE.read_text(encoding="utf-8")
+        data = json.loads(raw)
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, float] = {}
+    for key, value in data.items():
+        try:
+            out[str(key)] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def respawn_self() -> None:
