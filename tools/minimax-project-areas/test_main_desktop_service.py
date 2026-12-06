@@ -45,6 +45,22 @@ switch = _load("minimax_switch", "minimax-switch.py")
 autheal = _load("minimax_autheal", "minimax-autheal.py")
 watcher = _load("minimax_sessionwatch", "minimax-sessionwatch.py")
 
+#: Живые функции журнала и состояния — на время проверок подменяем: проверка
+#: не должна писать в живой журнал машины и в живое состояние лечащего.
+_real_log = autheal.log
+_real_save = autheal.save_cooldowns
+
+
+def _mute():
+    """Заглушить запись в журнал и сохранение состояния."""
+    autheal.log = lambda msg: None
+    autheal.save_cooldowns = lambda: None
+
+
+def _unmute():
+    autheal.log = _real_log
+    autheal.save_cooldowns = _real_save
+
 
 def test_main_area_shape():
     """Главный десктоп описан теми же словами, что и область."""
@@ -108,52 +124,131 @@ def test_watcher_does_not_touch_owner_sessions():
     assert actions == [], actions
 
 
+class _FakeResp:
+    def __init__(self, text):
+        self._text = text
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self._text.encode("utf-8")
+
+
+class _FakeSwitch:
+    """Подмена механики входа: панель отвечает про сегодняшнюю клетку.
+
+    ⚠️ `status_before` — состояние клетки «сегодня» ДО claim. Именно по нему
+    решается, состоялось ли продление: claim идемпотентен по суткам, и если
+    клетка уже забрана — бонус сегодня не начислится (живой случай
+    06.12.2026: панель показывала «очки 1000», а провайдер отвечал
+    «insufficient balance» — новый аккаунт не брался никогда).
+    """
+
+    PANEL_BASE = "https://example.invalid/signin"
+    SIGNIN_TZ = "Europe%2FMoscow"
+
+    def __init__(self, status_before=1, status_after=3, points=1000, claim_body=None):
+        self.status_before = status_before
+        self.status_after = status_after
+        self.points = points
+        self.claim_body = claim_body or '{"data":{"claim_result":1,"day_no":7,"points":1000}}'
+        self.panel_calls = 0
+
+    def read_store(self, area):
+        return {"records": {"k": {"accessToken": "tok"}}}
+
+    def store_key(self, area):
+        return "k"
+
+    def _open_direct_then_proxy(self, req, timeout=20):
+        return _FakeResp(self.claim_body)
+
+    def panel(self, token):
+        self.panel_calls += 1
+        st = self.status_before if self.panel_calls == 1 else self.status_after
+        return 200, {"data": {"days": [{"is_today": True, "status": st, "points": self.points}]}}
+
+    def today_cell(self, payload):
+        return (payload.get("data") or {}).get("days", [{}])[0]
+
+    def claimed(self, cell):
+        return int(cell.get("status") or 0) in (2, 3)
+
+
+def _quiet():
+    """Отключить запись в живой журнал и в живое состояние машины."""
+    _mute()
+
+
+def test_claim_response_parsed_from_data():
+    """Ответ claim лежит в `data` ⇒ результат виден (раньше было всегда «?»)."""
+    sw = _FakeSwitch(status_before=1, status_after=3)
+    res = autheal.claim_bonus(sw, core.MAIN_DIR)
+    assert res["result"] == 1, res
+    assert res["granted"] is True, res
+
+
+def test_claim_already_taken_is_not_extension():
+    """Клетка забрана (бонус уже получен) ⇒ продления нет."""
+    sw = _FakeSwitch(status_before=3, status_after=3)
+    res = autheal.claim_bonus(sw, core.MAIN_DIR)
+    assert res["granted"] is False, res
+
+
 def test_account_extended_before_rotation():
     """Продление аккаунта (claim) — раньше, чем новый аккаунт из пула."""
-    class _FakeResp:
-        def __init__(self, text):
-            self._text = text
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-        def read(self):
-            return self._text.encode("utf-8")
-
-    class _FakeSwitch:
-        """Подмена механики входа: панель отвечает «бонус забран, очки есть»."""
-
-        PANEL_BASE = "https://example.invalid/signin"
-        SIGNIN_TZ = "Europe%2FMoscow"
-
-        def read_store(self, area):
-            return {"records": {"k": {"accessToken": "tok"}}}
-
-        def store_key(self, area):
-            return "k"
-
-        def _open_direct_then_proxy(self, req, timeout=20):
-            return _FakeResp('{"claim_result": "ok"}')
-
-        def panel(self, token):
-            return 200, {"data": {"days": [{"is_today": True, "status": 3, "points": 1000}]}}
-
-        def today_cell(self, payload):
-            return (payload.get("data") or {}).get("days", [{}])[0]
-
-        def claimed(self, cell):
-            return int(cell.get("status") or 0) == 3
-
+    sw = _FakeSwitch(status_before=1, status_after=3)
     area = {"slug": "main", "title": core.MAIN_TITLE, "dir": core.MAIN_DIR}
-    # Продление обязано быть чистой функцией состояния: отказ снимается.
-    autheal._state.setdefault("failure", {})["main"] = {"at": 1, "why": "отказ по очкам"}
-    ok = autheal.extend_account(_FakeSwitch(), area)
-    assert ok is True, "аккаунт с забранным бонусом должен продлеваться"
+    _quiet()
+    try:
+        # Продление обязано быть чистой функцией состояния: отказ снимается.
+        autheal._state.setdefault("failure", {})["main"] = {"at": 1, "why": "отказ по очкам"}
+        ok = autheal.extend_account(sw, area)
+    finally:
+        _unmute()
+        autheal._state.setdefault("failure", {}).pop("main", None)
+    assert ok is True, "аккаунт, которому начислен бонус, должен продлеваться"
     assert "main" not in (autheal._state.get("failure") or {}), "отказ снят"
-    autheal._state.setdefault("failure", {}).pop("main", None)
+
+
+def test_exhausted_account_takes_new_one():
+    """Продления нет ⇒ новый аккаунт из пула (живой случай 06.12.2026)."""
+    sw = _FakeSwitch(status_before=3, status_after=3)
+    area = {"slug": "main", "title": core.MAIN_TITLE, "dir": core.MAIN_DIR}
+    _quiet()
+    old_diagnose, old_renew = autheal.diagnose, autheal.renew
+    taken = []
+    try:
+        assert autheal.extend_account(sw, area) is False, \
+            "продления нет — надо брать новый аккаунт"
+        autheal.diagnose = lambda area: {"verdict": "ОТКАЗ ПО ОЧКАМ",
+                                         "reason": "insufficient balance (1008)",
+                                         "install": 0, "failure": 0, "tier": "T1"}
+        autheal.renew = lambda switch, area, burst=False: (taken.append(area["slug"]),
+                                                           (True, "аккаунт получен"))[1]
+        autheal.heal(area, sw, force=True)
+    finally:
+        autheal.diagnose, autheal.renew = old_diagnose, old_renew
+        _unmute()
+    assert taken == ["main"], "новый аккаунт из пула не взяли: %r" % taken
+
+
+def test_install_anchor_uses_slug():
+    """Якорь установки ищется по слагу области (у главного десктопа — `main`)."""
+    old_install = autheal._state.get("install")
+    old_gen = autheal.store_generation
+    try:
+        autheal.store_generation = lambda area_dir: 7
+        autheal._state["install"] = {"main": {"generation": 7, "at": 1234567890000}}
+        ts = autheal.last_install_ts(core.MAIN_DIR, "main")
+    finally:
+        autheal._state["install"] = old_install or {}
+        autheal.store_generation = old_gen
+    assert ts == 1234567890000, ts
 
 
 if __name__ == "__main__":
