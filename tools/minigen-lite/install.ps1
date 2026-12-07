@@ -26,14 +26,32 @@ function Get-VersionFrom([string]$path) {
 }
 
 # --- 0. Python ---
+# ⚠️ Ищем И `pythonw.exe` (без окна консоли), а не только `python.exe`:
+#    заказ владельца 07.12.2026 — «окно терминала не появлялось». Ярлык на
+#    `python.exe` открывает чёрное окно консоли; `pythonw.exe` не создаёт
+#    консоль вовсе.
 $python = $null
+$pythonw = $null
 foreach ($cand in @('python.exe', 'py.exe')) {
     $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-    if ($cmd) { $python = $cmd.Source; break }
+    if ($cmd -and -not $python) { $python = $cmd.Source }
 }
 if (-not $python) {
     throw 'Python 3.9+ not found in PATH. Install it and run this installer again.'
 }
+# pythonw.exe лежит рядом с python.exe — того же интерпретатора.
+$pywGuess = Join-Path (Split-Path -Parent $python) 'pythonw.exe'
+if (Test-Path $pywGuess) {
+    $pythonw = $pywGuess
+} else {
+    $cmdw = Get-Command 'pythonw.exe' -ErrorAction SilentlyContinue
+    if ($cmdw) { $pythonw = $cmdw.Source }
+}
+if (-not $pythonw) {
+    throw 'pythonw.exe not found (it must sit next to python.exe). The light version must start without a console window.'
+}
+Write-Host "  python : $python"
+Write-Host "  pythonw: $pythonw  (launcher without a console window)"
 
 # --- 1. Куда ставим ---
 if ((Resolve-Path $src).Path -eq $dst) {
@@ -53,25 +71,30 @@ foreach ($p in @($running)) {
 # --- 2. Заместить файлы (настройки и журнал живут отдельно, в %LOCALAPPDATA%\mcode-web) ---
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
 foreach ($f in @('minigen_lite_core.py', 'minigen_lite_gui.py', 'minigen_lite.py',
-                 'minigen_lite_daemon.py', 'Запустить.cmd', 'README.md')) {
+                 'minigen_lite_daemon.py', 'Запустить.cmd', 'Запустить.vbs',
+                 'launch.vbs', 'README.md')) {
     $p = Join-Path $src $f
     if (Test-Path $p) { Copy-Item $p $dst -Force }
 }
 
 # --- 3. Ярлыки ---
+# ⚠️ Ярлык ведёт на **pythonw.exe**: консольное окно не создаётся вовсе
+#    (заказ владельца 07.12.2026). На `python.exe` чёрное окно появлялось.
 $shell = New-Object -ComObject WScript.Shell
 $lnk = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'МиниГен — лайт (обслуживание входа).lnk'))
-$lnk.TargetPath = $python
+$lnk.TargetPath = $pythonw
 $lnk.Arguments = '"' + (Join-Path $dst 'minigen_lite_gui.py') + '"'
 $lnk.WorkingDirectory = $dst
+$lnk.WindowStyle = 7          # свёрнуто в трей — вдруг что-то пойдёт не так
 $lnk.Description = 'MiniGen light: keeps the default desktop logged in'
 $lnk.Save()
 
 $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 $lnk2 = $shell.CreateShortcut((Join-Path $startMenu 'МиниГен — лайт (обслуживание входа).lnk'))
-$lnk2.TargetPath = $python
+$lnk2.TargetPath = $pythonw
 $lnk2.Arguments = '"' + (Join-Path $dst 'minigen_lite_gui.py') + '"'
 $lnk2.WorkingDirectory = $dst
+$lnk2.WindowStyle = 7
 $lnk2.Description = 'MiniGen light: keeps the default desktop logged in'
 $lnk2.Save()
 

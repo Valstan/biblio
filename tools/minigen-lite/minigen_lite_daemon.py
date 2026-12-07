@@ -15,6 +15,7 @@
   * маркера нет ⇒ служба **ждёт** (режим выбирает владелец, не служба).
 
 Запуск:  python minigen_lite_daemon.py --daemon
+         python minigen_lite_daemon.py --daemon --take   (перехват ротации)
 """
 from __future__ import annotations
 
@@ -77,6 +78,20 @@ def serve_once(core: LiteCore) -> None:
     emit("итог: %s — %s" % (res.get("action"), res.get("why")))
 
 
+def sleep_watching(core: LiteCore, seconds: float) -> bool:
+    """Спать, но просыпаться раньше, если маркер вернули полной версии.
+
+    Возвращает True, если маркер стал `full` ⇒ пора выходить.
+    """
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        owner = core.read_owner()
+        if str(owner.get("owner") or "") == "full":
+            return True
+        time.sleep(min(2.0, max(0.0, deadline - time.time())))
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Лайт-версия МиниГена — служба")
     ap.add_argument("--profile", default="")
@@ -85,6 +100,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interval", type=int, default=CHECK_INTERVAL_SEC)
     ap.add_argument("--daemon", action="store_true",
                     help="служба: держит маркер владельца ротации")
+    ap.add_argument("--take", action="store_true",
+                    help="перехватить ротацию, даже если маркер отдан полной версии "
+                         "(так кнопка в панели МиниГена переводит обслуживание на лайт)")
     ap.add_argument("--once", action="store_true", help="один проход и выход")
     args = ap.parse_args(argv)
 
@@ -103,14 +121,24 @@ def main(argv: list[str] | None = None) -> int:
             # (иначе служба и полная версия меняли бы вход подряд).
             emit("маркера владельца нет — жду решения владельца")
         elif who == "full":
-            emit("маркер вернули полной версии — служба выходит")
-            return 0
+            if args.take:
+                # ⚠️ Перехват по прямому заказу (кнопка в панели МиниГена):
+                #    маркер ещё отдан полной версии — забираем ротацию себе.
+                core.write_owner("lite", note="обслуживание главного десктопа ведёт "
+                                              "служба лайт-версии (переключение из панели)")
+                emit("забрала ротацию главного десктопа (pid %d) — переключение из панели"
+                     % os.getpid())
+            else:
+                emit("маркер вернули полной версии — служба выходит")
+                return 0
         elif who == "lite" and pid and pid != os.getpid() and _pid_alive(pid):
             # Маркер держит другая живая лайт-версия (окно) ⇒ уступаем, но ждём.
             if args.once:
                 emit("уступка: маркер держит другая лайт-версия (pid %d)" % pid)
                 return 0
-            time.sleep(interval)
+            if sleep_watching(core, interval):
+                emit("маркер вернули полной версии — служба выходит")
+                return 0
             continue
         else:
             # Маркер наш (или его владелец умер) ⇒ забираем ротацию.
@@ -121,7 +149,9 @@ def main(argv: list[str] | None = None) -> int:
         serve_once(core)
         if args.once:
             return 0
-        time.sleep(interval)
+        if sleep_watching(core, interval):
+            emit("маркер вернули полной версии — служба выходит")
+            return 0
 
 
 if __name__ == "__main__":
