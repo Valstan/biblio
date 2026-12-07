@@ -52,6 +52,12 @@ BIN = Path(r"C:\Users\valstan\bin")
 # из которого запущен скрипт, а список файлов — из его origin/master.
 REPO = Path(__file__).resolve().parents[2]
 REL = "tools/minimax-project-areas"
+# Мост программы — вторая половина боевого места (07.12, промт КАРМАНА #1409).
+# ⚠️ Боевое место — это **две** папки: `bin` (ядро и сторожа — едут раскаткой)
+# и `bridge/` установленной программы (надзиратель демонов, отчёты, промты —
+# едут **пересборкой окна**). Правка в мосте (правдивый отчёт о падении демона,
+# пометка плановой остановки) на машину попадает только так.
+BRIDGE_REL = "tools/minigen-gui/bridge"
 # Панель и её супервизор в списке НЕ БЫЛИ — 23.11 они архивированы (Ф6):
 # веб-панель :8099 и страница управления :8098 заменены программой
 # «МиниГен» (tools/minigen-gui). Демонов теперь держит сама программа.
@@ -1200,7 +1206,61 @@ def live_drift(ref: str = "origin/master", bin_dir: Path | None = None,
     return out
 
 
-def check_live(ref: str = "origin/master", bin_dir: Path | None = None) -> dict:
+def bridge_names(ref: str = "origin/master") -> list[str]:
+    """Файлы **моста программы** в эталоне (`.py` из `bridge/`)."""
+    out = _git_out(["ls-tree", "--name-only", "%s:%s" % (ref, BRIDGE_REL)])
+    return sorted(n for n in out.splitlines() if n.endswith(".py"))
+
+
+def bridge_file(name: str, ref: str = "origin/master") -> bytes:
+    """Содержимое файла моста в эталоне (байты — как в мастере)."""
+    r = subprocess.run(
+        ["git", "-C", str(REPO), "show", "%s:%s/%s" % (ref, BRIDGE_REL, name)],
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if r.returncode != 0 or not r.stdout.strip():
+        raise SystemExit("не прочитал из " + ref + ": " + BRIDGE_REL + "/" + name)
+    return r.stdout
+
+
+def bridge_drift(ref: str = "origin/master", app_root: Path | None = None,
+                 names: list[str] | None = None, reader=None) -> list[dict]:
+    """Расхождение **моста установленной программы** с эталоном — только чтение.
+
+    ⚠️ Дыра (живой случай 07.12, промт КАРМАНА #1409): сверка боевого места
+    смотрела только на папку демонов (`bin`) ⇒ правка, которая лежит в мосте
+    программы (надзиратель демонов: правдивый отчёт о падении, пометка
+    плановой остановки), на месте **не проверялась вовсе**. Сверка говорила
+    «боевое место в порядке — совпадает с эталоном», а правки в машине не
+    было ⇒ дыра между «PR слит» и «машина починена» — ровно та, ради которой
+    сверка и сделана (живой случай 30.11). Мост виден по файлу, который несёт
+    правку: `bridge/minigen_daemons.py` — надзиратель демонов.
+    """
+    root = Path(app_root) if app_root else (PROGRAM_ROOT / "app" / "bridge")
+    read = reader or bridge_file
+    out: list[dict] = []
+    for name in (names if names is not None else bridge_names(ref)):
+        try:
+            want = read(name, ref)
+        except SystemExit:
+            want = None
+        target = root / name
+        if want is None:
+            state = "эталона нет"
+        elif not target.is_file():
+            state = "нет"
+        else:
+            try:
+                same = target.read_bytes() == want
+            except OSError:
+                same = False
+            state = "такой же" if same else "отстаёт"
+        out.append({"name": name, "state": state})
+    return out
+
+
+def check_live(ref: str = "origin/master", bin_dir: Path | None = None,
+               app_root: Path | None = None) -> dict:
     """Сверка: что на боевом месте против эталона и чем это грозит.
 
     Ничего не пишет и ничего не перезапускает — только читает.
@@ -1210,6 +1270,15 @@ def check_live(ref: str = "origin/master", bin_dir: Path | None = None) -> dict:
     delivery_ok, why = live_delivery(root)
     transfer_ok, transfer_why = live_transfer(root)
     drifted = [f["name"] for f in files if f["state"] in ("отстаёт", "нет")]
+    # ⚠️ Мост программы — тоже боевое место (07.12, промт #1409): папка демонов
+    # и мост установленной программы стареют по-разному, и сверка должна
+    # видеть обе половины.
+    bridge = bridge_drift(ref, app_root)
+    bridge_drifted = [b["name"] for b in bridge if b["state"] in ("отстаёт", "нет")]
+    # ⚠️ Пустой эталон — это **не** «мост в порядке», а «мост не проверен»
+    # (например, shallow-клон без `origin/master` — так в CI). Прибор, который
+    # не видит ни одного файла, не имеет права говорить «всё хорошо».
+    bridge_unknown = not bridge
     target = target_hash(ref)
 
     # Версия установленной программы (пишет раскатка) — «что на месте».
@@ -1236,10 +1305,13 @@ def check_live(ref: str = "origin/master", bin_dir: Path | None = None) -> dict:
         bundle_state = "неизвестен (нет метки сборки)"
 
     return {"ref": ref, "target": target, "files": files, "drifted": drifted,
+            "bridge": bridge, "bridge_drifted": bridge_drifted,
+            "bridge_unknown": bridge_unknown,
             "delivery_ok": delivery_ok, "delivery_why": why,
             "transfer_ok": transfer_ok, "transfer_why": transfer_why,
             "installed": installed, "bundle": bundle, "bundle_state": bundle_state,
-            "stale": bool(drifted) or not delivery_ok or not transfer_ok}
+            "stale": (bool(drifted) or bool(bridge_drifted) or bridge_unknown
+                      or not delivery_ok or not transfer_ok)}
 
 
 def print_live_check(report: dict) -> None:
@@ -1252,6 +1324,21 @@ def print_live_check(report: dict) -> None:
             print("   %-26s %s" % (item["name"], item["state"]))
     same = sum(1 for i in report["files"] if i["state"] == "такой же")
     print("   совпадают с эталоном: %d из %d" % (same, len(report["files"])))
+    # ⚠️ Мост установленной программы — вторая половина боевого места (07.12,
+    # промт #1409). Без этой строки сверка говорила «в порядке», а правка в
+    # мосте (правдивый отчёт о падении демона) на машине не была.
+    print("--- мост программы (установленная копия) ---")
+    if not report.get("bridge"):
+        print("   ⚠️ эталон моста недоступен (нет %s в этом дереве?) — мост НЕ проверен"
+              % report.get("ref"))
+    else:
+        for item in report.get("bridge") or []:
+            if item["state"] != "такой же":
+                print("   %-26s %s" % (item["name"], item["state"]))
+        btotal = len(report.get("bridge") or [])
+        bsame = sum(1 for i in (report.get("bridge") or [])
+                    if i["state"] == "такой же")
+        print("   совпадают с эталоном: %d из %d" % (bsame, btotal))
     print("--- доставка текста запроса ---")
     if report["delivery_ok"]:
         print("   ок — %s" % report["delivery_why"])
@@ -1270,6 +1357,11 @@ def print_live_check(report: dict) -> None:
         print("--- вывод ---")
         print("   ⚠️ боевое место отстаёт от эталона: правка живёт в репозитории,")
         print("      а машина её не получила ⇒ дефект повторится (живой случай 30.11).")
+        if report.get("bridge_drifted"):
+            print("      Мост программы отстал (%d файл(ов), напр. %s) ⇒ окно"
+                  % (len(report["bridge_drifted"]),
+                     report["bridge_drifted"][0]))
+            print("      надо пересобрать (npm run build) и поставить раскаткой.")
         print("      Раскатка — по слову владельца (постулат 3):")
         print("      python %s" % (Path(__file__).resolve()))
     else:
