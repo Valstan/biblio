@@ -11,8 +11,12 @@
 
 - **причина падения — в отчёте**: рядом с отчётом о сбое лежит отдельный
   отчёт с последними строками журнала демона (traceback'ом);
-- **текст задачи не меняется**: отпечаток сбоя прежний ⇒ окно повторов
-  работает, одно и то же падение не плодит задачи (промт #185);
+- **текст задачи стабилен**: он зависит только от исхода (демон снова жив
+  либо остался лежать), а не от причины ⇒ окно повторов работает, одно и
+  то же падение не плодит задачи (промт #185);
+- **текст задачи правдив** (промт КАРМАНА #1409): прежний текст «программа
+  осталась без этой функции» был неправдой — надзиратель поднимает демона
+  через минуту ⇒ демон снова жив, а программа не осталась без функции;
 - **причина — не задача**: отдельный отчёт не превращается в задачу
   «починить код»;
 - **плановую замену кода не зовут сбоем**: раскатка меняет файлы демонов —
@@ -141,14 +145,35 @@ class DeathReasonTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
-    def test_the_crash_report_keeps_its_text(self) -> None:
-        """Текст задачи прежний — отпечаток прежний ⇒ окно повторов работает."""
+    def test_the_crash_report_says_what_happened(self) -> None:
+        """⚠️ Промт КАРМАНА #1409: текст задачи **правдивый**.
+
+        Прежний текст («программа осталась без этой функции») был неправдой:
+        надзиратель поднимает демона через минуту (живой случай 05–06.12:
+        журнал машины — «ДЕМОНЫ: сетевой сторож не жил — поднял (pid 25856)»).
+        Теперь текст говорит, чем кончилось: демон снова жив (чинить надо его
+        код) либо остался лежать (вот тогда программа осталась без функции).
+        """
         self._write_log("Traceback (most recent call last):\n  RuntimeError: нет аккаунта\n")
         with _Patch(self.capture):
-            daemons._report_daemon_death(SPEC)
-        self.assertEqual(self.capture.crashes,
-                         ["демон «лечащий» (аккаунты) упал — программа осталась "
-                          "без этой функции"])
+            daemons._report_daemon_death(SPEC, raised=True)
+        self.assertEqual(len(self.capture.crashes), 1)
+        text = self.capture.crashes[0]
+        self.assertIn("лечащий", text)
+        self.assertIn("упал", text)
+        self.assertIn("снова жив", text)
+        self.assertNotIn("осталась без", text,
+                         "текст врёт: демон снова жив — программа не осталась "
+                         "без этой функции")
+
+    def test_the_crash_report_says_the_function_is_lost(self) -> None:
+        """Демон не поднялся — вот тогда правда: программа без этой функции."""
+        with _Patch(self.capture):
+            daemons._report_daemon_death(SPEC, raised=False)
+        self.assertEqual(len(self.capture.crashes), 1)
+        text = self.capture.crashes[0]
+        self.assertIn("упал и не поднялся", text)
+        self.assertIn("осталась без этой функции", text)
 
     def test_the_reason_is_reported_next_to_the_crash(self) -> None:
         """Причина — отдельным отчётом: её видно сразу после отчёта о сбое."""

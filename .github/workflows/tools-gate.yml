@@ -45,6 +45,8 @@ jobs:
         run: python3 tools/minimax-project-areas/test_config_write_race.py
       - name: Приёмка перезапуска контура
         run: python3 tools/minimax-project-areas/test_minigen_contour_restart.py
+      - name: Приёмка падения демона (правдивый отчёт, плановые остановки, след)
+        run: python3 tools/minimax-project-areas/test_daemon_planned_stop.py
       - name: Приёмка «без мигающих окон»
         run: python3 tools/minimax-project-areas/test_no_console_windows.py
       - name: Приёмка списка раскатки (все файлы, что грузят демоны)
@@ -145,3 +147,8 @@ jobs:
         run: python3 tools/minimax-project-areas/test_fleet_prompt_hygiene.py
       - name: Приёмка главного десктопа как единицы обслуживания (заказ 05.12)
         run: python3 tools/minimax-project-areas/test_main_desktop_service.py
+      # ⚠️ Промт КАРМАНА #1391: демон спрашивал надзирателя по порту 8098 —
+      # это страница управления архивированной панели (23.11), там никто не
+      # слушает ⇒ демон всегда поднимал себя сам, вдвое с надзирателем.
+      - name: Приёмка «надзиратель — там, где он живёт» (промт #1391)
+        run: python3 tools/minimax-project-areas/test_supervisor_address.py
