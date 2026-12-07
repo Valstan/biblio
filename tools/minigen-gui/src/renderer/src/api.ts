@@ -38,6 +38,8 @@ import type {
   NetworkState,
   OwnerQuestionAnswer,
   OwnerQuestionsSnapshot,
+  OwnerService,
+  OwnerSwitchResult,
   ProgramVersion,
   PromptsSnapshot,
   PromptsView,
@@ -204,6 +206,11 @@ export const api = {
     call<{ pending?: PendingAction; restored?: boolean }>('chat.pending', chat ? { chat } : {}),
   chatReset: (chat?: string) => call<{ ok: boolean }>('chat.reset', chat ? { chat } : {}),
   daemonsStatus: () => call<DaemonStatus>('daemons.status'),
+  // ── обслуживание главного десктопа (заказ владельца 07.12.2026) ───────────
+  // Кто ведёт ротацию главного десктопа: полная версия или лайт-версия.
+  ownerStatus: () => call<OwnerService>('owner.status'),
+  ownerSwitch: (owner: 'lite' | 'full') =>
+    call<OwnerSwitchResult>('owner.switch', { owner }),
   programVersion: () => call<ProgramVersion>('program.version'),
   lineageShow: () => call<{ lineage: LineageInfo }>('lineage.show'),
   mapShow: () => call<GeneMap>('map.show'),

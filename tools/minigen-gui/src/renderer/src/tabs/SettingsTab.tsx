@@ -11,6 +11,7 @@ import type {
   DbImportPlan,
   DbStatus,
   LineageInfo,
+  OwnerService,
   ProgramVersion,
   Settings,
   Snapshot
@@ -126,6 +127,11 @@ export default function SettingsTab({ settings, snapshot, onSaved }: Props) {
   const [dbDecisions, setDbDecisions] = useState<Record<string, DbDecision>>({})
   const [dbNote, setDbNote] = useState('')
   const [dbError, setDbError] = useState('')
+  // ── обслуживание главного десктопа (заказ владельца 07.12.2026) ───────────
+  // Полная версия («МиниГен») или лайт-версия ведут ротацию входа главного
+  // десктопа. Переключение — одной кнопкой; состояние видно тут же.
+  const [owner, setOwner] = useState<OwnerService | null>(null)
+  const [ownerNote, setOwnerNote] = useState('')
 
   useEffect(() => {
     if (settings && !form) setForm(settings)
@@ -192,6 +198,9 @@ export default function SettingsTab({ settings, snapshot, onSaved }: Props) {
       void api.daemonsStatus().then(setDaemons).catch(() => undefined)
       void api.programVersion().then(setVersion).catch(() => undefined)
       void api.lineageShow().then((data) => setLineage(data?.lineage ?? null)).catch(() => undefined)
+      // ⚠️ Кто ведёт обслуживание главного десктопа — тоже по таймеру: окно
+      // открывается раньше моста, и разовый запрос в этот момент падает.
+      void api.ownerStatus().then(setOwner).catch(() => undefined)
       void loadCopy()
       void loadTokens()
       void loadDb()
@@ -233,6 +242,34 @@ export default function SettingsTab({ settings, snapshot, onSaved }: Props) {
     if (action === 'restart') await api.daemonsRestart(name)
     setDaemons(await api.daemonsStatus())
     setNote(`${action}: готово`)
+  }
+
+  /**
+   * Переключить обслуживание главного десктопа: лайт-версия ↔ полная версия.
+   *
+   * ⚠️ Это **решение владельца** (заказ 07.12.2026): обслуживание главного
+   * десктопа переведено на лайт-версию, и переключать его вручную (правкой
+   * файла-маркера) — неправильно. Поэтому кнопка спрашивает подтверждение и
+   * показывает, кто ведёт ротацию сейчас.
+   */
+  const ownerSwitch = async (target: 'lite' | 'full') => {
+    const toLite = target === 'lite'
+    const question = toLite
+      ? 'Передать обслуживание главного десктопа лайт-версии?\n\n' +
+        'Лайт-версия будет вести смену входа главного десктопа, полная версия — ' +
+        'остальные области. Остановить полную версию целиком не нужно.'
+      : 'Вернуть обслуживание главного десктопа полной версии?\n\n' +
+        'Лайт-версия отпустит главный десктоп, его сменой входа снова займётся ' +
+        'демон авто-лечения.'
+    if (!window.confirm(question)) return
+    setOwnerNote('переключаю…')
+    try {
+      const res = await api.ownerSwitch(target)
+      if (res?.status) setOwner(res.status)
+      setOwnerNote(res?.ok ? res.why || 'готово' : res?.error || res?.why || 'не вышло')
+    } catch (err) {
+      setOwnerNote(`не вышло: ${String((err as Error).message || err)}`)
+    }
   }
 
   /**
@@ -946,6 +983,38 @@ export default function SettingsTab({ settings, snapshot, onSaved }: Props) {
           <button className="ghost" onClick={() => void daemonAction('restart')}>
             Перезапустить всех
           </button>
+        </div>
+      </div>
+
+      <div className="card">
+        <h3>Обслуживание главного десктопа</h3>
+        <p className="muted small">
+          Сменой входа главного десктопа ведёт{' '}
+          <strong>{owner?.service ?? 'полная версия'}</strong>
+          {owner?.owner === 'lite'
+            ? owner.alive
+              ? ` (владелец маркера — pid ${owner.pid})`
+              : ' (маркер указывает на умерший процесс — ротацию заберёт полная версия)'
+            : ' (демон авто-лечения)'}
+          . Остальными областями ведёт полная версия: их аккаунты живут 20–25 минут,
+          поэтому останавливать демона авто-лечения целиком не нужно.
+        </p>
+        <p className="muted small">
+          Лайт-версия поставлена: {owner?.lite_installed ? 'да' : 'нет'} · служба:{' '}
+          {owner?.lite_daemon_running ? 'работает' : 'не работает'} · окно:{' '}
+          {owner?.lite_window_running ? 'открыто' : 'закрыто'}
+        </p>
+        {ownerNote ? <p className="muted small">{ownerNote}</p> : null}
+        <div className="row">
+          {owner?.owner === 'lite' ? (
+            <button className="ghost" onClick={() => void ownerSwitch('full')}>
+              Вернуть обслуживание основной версии
+            </button>
+          ) : (
+            <button className="ghost" onClick={() => void ownerSwitch('lite')}>
+              Переключить обслуживание на лайт-версию
+            </button>
+          )}
         </div>
       </div>
 

@@ -860,6 +860,41 @@ export interface DaemonStatus {
   supervisor?: SupervisorInfo | null
 }
 
+/**
+ * Кто ведёт обслуживание главного десктопа (заказ владельца 07.12.2026).
+ *
+ * Маркер — `%LOCALAPPDATA%\mcode-web\minigen-account-owner.json`; его читают
+ * и полная версия (`minimax-autheal.py`), и лайт-версия.
+ */
+export interface OwnerService {
+  /** `lite` — ротацию ведёт лайт-версия; `full` — полная версия. */
+  owner: string
+  /** Процесс-владелец маркера (0 — «живого владельца нет»). */
+  pid: number
+  /** Жив ли этот процесс. */
+  alive: boolean
+  since_ms: number
+  note: string
+  profile: string
+  /** Человеческое название: «лайт-версия» / «полная версия». */
+  service: string
+  /** Лайт-версия поставлена на машину. */
+  lite_installed: boolean
+  /** Служба лайт-версии (без окна) работает. */
+  lite_daemon_running: boolean
+  /** Окно лайт-версии открыто. */
+  lite_window_running: boolean
+  lite_processes?: { pid: number; daemon: boolean; cmd?: string }[]
+}
+
+/** Ответ на переключение обслуживания главного десктопа. */
+export interface OwnerSwitchResult {
+  ok: boolean
+  why?: string
+  error?: string
+  status?: OwnerService
+}
+
 export interface ProgramVersion {
   commit: string
   installed_at: number

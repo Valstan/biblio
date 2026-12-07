@@ -70,6 +70,7 @@ import minigen_baskets as baskets_mod  # noqa: E402 — корзины разд�
 import minigen_prompts as prompts_mod  # noqa: E402
 import minigen_council as council_mod  # noqa: E402
 import minigen_install as install_mod  # noqa: E402
+import minigen_owner as owner_mod    # noqa: E402 — переключатель «лайт / полная»
 import minigen_repos as repos_mod      # noqa: E402
 import minigen_errors as errors_mod     # noqa: E402 — свои критические ошибки (#185)
 import minigen_fleet as fleet_mod       # noqa: E402 — флот: живые агенты и круг (30.11)
@@ -639,6 +640,10 @@ class Bridge:
             "daemons.start": self.cmd_daemons_start,
             "daemons.stop": self.cmd_daemons_stop,
             "daemons.restart": self.cmd_daemons_restart,
+            # кто ведёт обслуживание главного десктопа: полная версия или лайт
+            # (заказ владельца 07.12.2026 — переключение в один клик)
+            "owner.status": self.cmd_owner_status,
+            "owner.switch": self.cmd_owner_switch,
             # версия программы
             "program.version": self.cmd_program_version,
             # модель нейросети: каталог (родные настройки платформы) и
@@ -4854,6 +4859,34 @@ class Bridge:
 
     def cmd_daemons_status(self, args: dict[str, Any]) -> dict[str, Any]:
         return state.jsonable(daemons.status())
+
+    # ─────────────────────────────── обслуживание главного десктопа
+    #
+    # ⚠️ Заказ владельца 07.12.2026: обслуживание главного десктопа переведено
+    # на лайт-версию, и переключать это вручную (правкой файла) — неправильно.
+    # Кнопка в панели делает ровно то же, что окно лайт-версии: ставит маркер
+    # `minigen-account-owner.json` и поднимает/опускает службу лайт-версии.
+
+    def cmd_owner_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Кто ведёт обслуживание главного десктопа сейчас."""
+        return state.jsonable(owner_mod.status())
+
+    def cmd_owner_switch(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Переключить обслуживание главного десктопа: лайт-версия ↔ полная."""
+        target = str(args.get("owner") or "").strip().lower()
+        if target not in ("lite", "full"):
+            return {"ok": False, "error": "надо lite или full, а не «%s»" % target}
+        try:
+            res = owner_mod.switch(target)
+        except Exception as exc:  # noqa: BLE001 — мост не должен падать
+            return {"ok": False, "error": str(exc)}
+        try:
+            self.core.log("Панель «МиниГен»: обслуживание главного десктопа — %s (%s)"
+                          % ("лайт-версия" if target == "lite" else "полная версия",
+                             res.get("why") or "маркер обновлён"))
+        except Exception:  # noqa: BLE001
+            pass
+        return state.jsonable(res)
 
     def cmd_daemons_start(self, args: dict[str, Any]) -> dict[str, Any]:
         name = str(args.get("name") or "")
