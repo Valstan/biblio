@@ -1275,6 +1275,10 @@ def check_live(ref: str = "origin/master", bin_dir: Path | None = None,
     # видеть обе половины.
     bridge = bridge_drift(ref, app_root)
     bridge_drifted = [b["name"] for b in bridge if b["state"] in ("отстаёт", "нет")]
+    # ⚠️ Пустой эталон — это **не** «мост в порядке», а «мост не проверен»
+    # (например, shallow-клон без `origin/master` — так в CI). Прибор, который
+    # не видит ни одного файла, не имеет права говорить «всё хорошо».
+    bridge_unknown = not bridge
     target = target_hash(ref)
 
     # Версия установленной программы (пишет раскатка) — «что на месте».
@@ -1302,10 +1306,11 @@ def check_live(ref: str = "origin/master", bin_dir: Path | None = None,
 
     return {"ref": ref, "target": target, "files": files, "drifted": drifted,
             "bridge": bridge, "bridge_drifted": bridge_drifted,
+            "bridge_unknown": bridge_unknown,
             "delivery_ok": delivery_ok, "delivery_why": why,
             "transfer_ok": transfer_ok, "transfer_why": transfer_why,
             "installed": installed, "bundle": bundle, "bundle_state": bundle_state,
-            "stale": (bool(drifted) or bool(bridge_drifted)
+            "stale": (bool(drifted) or bool(bridge_drifted) or bridge_unknown
                       or not delivery_ok or not transfer_ok)}
 
 
@@ -1323,12 +1328,17 @@ def print_live_check(report: dict) -> None:
     # промт #1409). Без этой строки сверка говорила «в порядке», а правка в
     # мосте (правдивый отчёт о падении демона) на машине не была.
     print("--- мост программы (установленная копия) ---")
-    for item in report.get("bridge") or []:
-        if item["state"] != "такой же":
-            print("   %-26s %s" % (item["name"], item["state"]))
-    btotal = len(report.get("bridge") or [])
-    bsame = sum(1 for i in (report.get("bridge") or []) if i["state"] == "такой же")
-    print("   совпадают с эталоном: %d из %d" % (bsame, btotal))
+    if not report.get("bridge"):
+        print("   ⚠️ эталон моста недоступен (нет %s в этом дереве?) — мост НЕ проверен"
+              % report.get("ref"))
+    else:
+        for item in report.get("bridge") or []:
+            if item["state"] != "такой же":
+                print("   %-26s %s" % (item["name"], item["state"]))
+        btotal = len(report.get("bridge") or [])
+        bsame = sum(1 for i in (report.get("bridge") or [])
+                    if i["state"] == "такой же")
+        print("   совпадают с эталоном: %d из %d" % (bsame, btotal))
     print("--- доставка текста запроса ---")
     if report["delivery_ok"]:
         print("   ок — %s" % report["delivery_why"])

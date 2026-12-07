@@ -50,19 +50,51 @@ def snapshot(root: pathlib.Path) -> dict:
     return out
 
 
-def fill_bridge(rollout, program: pathlib.Path) -> list[str]:
-    """Положить мост программы на место — как в эталоне (файлы из master).
+def bridge_etalon() -> tuple[list[str], dict]:
+    """Эталон моста программы — из **этого дерева** (как в CI, где `origin/master`
+    может не быть: checkout shallow, ref'а нет).
 
-    ⚠️ Мост установленной программы — вторая половина боевого места
-    (живой случай 07.12, промт КАРМАНА #1409): надзиратель демонов и
-    правдивый отчёт о падении живут в `bridge/`, а не в папке демонов.
+    ⚠️ Урок живого случая 07.12 (промах CI): прибор, который не нашёл ни
+    одного файла эталона, не должен говорить «мост в порядке» — он ничего не
+    видел. Поэтому эталон берём с диска, а не из ref'а.
     """
+    src = HERE.parent.parent / "tools" / "minigen-gui" / "bridge"
+    names = sorted(p.name for p in src.glob("*.py") if p.is_file())
+    blobs = {name: (src / name).read_bytes() for name in names}
+    return names, blobs
+
+
+def fill_bridge(program: pathlib.Path, names: list[str],
+                blobs: dict) -> None:
+    """Положить мост программы на место — как в эталоне."""
     bridge_dir = program / "app" / "bridge"
     bridge_dir.mkdir(parents=True, exist_ok=True)
-    names = rollout.bridge_names("origin/master")
     for name in names:
-        (bridge_dir / name).write_bytes(rollout.bridge_file(name, "origin/master"))
-    return names
+        (bridge_dir / name).write_bytes(blobs[name])
+
+
+def patch(rollout, live, program, source, master, bnames, bblobs):
+    """Подменить пути и эталоны — чтобы проверка шла по подделкам."""
+    old = (rollout.BIN, rollout.PROGRAM_ROOT, rollout.PROGRAM_SRC, rollout.own_ref,
+           rollout.master_file, rollout.target_hash, rollout.built_commit,
+           rollout.resolve_hash, rollout.bridge_names, rollout.bridge_file)
+    rollout.BIN = live
+    rollout.PROGRAM_ROOT = program
+    rollout.PROGRAM_SRC = source
+    rollout.own_ref = lambda repo: "origin/master"
+    rollout.master_file = lambda name, ref="origin/master": master[name]
+    rollout.target_hash = lambda ref="origin/master": "deadbeef"
+    rollout.built_commit = lambda *a, **k: ""
+    rollout.resolve_hash = lambda rev: ""
+    rollout.bridge_names = lambda ref="origin/master": list(bnames)
+    rollout.bridge_file = lambda name, ref="origin/master": bblobs[name]
+    return old
+
+
+def unpatch(rollout, old) -> None:
+    (rollout.BIN, rollout.PROGRAM_ROOT, rollout.PROGRAM_SRC, rollout.own_ref,
+     rollout.master_file, rollout.target_hash, rollout.built_commit,
+     rollout.resolve_hash, rollout.bridge_names, rollout.bridge_file) = old
 
 
 def main() -> int:
@@ -74,6 +106,8 @@ def main() -> int:
             print("   FAIL: " + message)
 
     rollout = load_module("rollout_check", HERE / "minigen_rollout.py")
+    # Эталон моста — из этого дерева (в CI ref'а `origin/master` может не быть).
+    bnames, bblobs = bridge_etalon()
 
     # ── 1) сверка вообще есть ──────────────────────────────────────────────
     print("1) сверка боевого места есть и ничего не пишет")
@@ -202,27 +236,12 @@ def main() -> int:
             path.write_bytes(blob)
         # ⚠️ Мост установленной программы — тоже боевое место (07.12, #1409):
         # без него «совпадает» не значит «правка на месте».
-        fill_bridge(rollout, program)
+        fill_bridge(program, bnames, bblobs)
         # Боевое место отстало: ядро без `stdin_text`.
         (live / "minigen_core.py").write_bytes(repo_core.replace(b"stdin_text",
                                                                 b"prompt_text"))
 
-        old_bin = rollout.BIN
-        old_root = rollout.PROGRAM_ROOT
-        old_src = rollout.PROGRAM_SRC
-        old_ref = rollout.own_ref
-        old_master = rollout.master_file
-        old_target = rollout.target_hash
-        old_bundle = rollout.built_commit
-        old_resolve = rollout.resolve_hash
-        rollout.BIN = live
-        rollout.PROGRAM_ROOT = program
-        rollout.PROGRAM_SRC = source
-        rollout.own_ref = lambda repo: "origin/master"
-        rollout.master_file = lambda name, ref="origin/master": master[name]
-        rollout.target_hash = lambda ref="origin/master": "deadbeef"
-        rollout.built_commit = lambda *a, **k: ""
-        rollout.resolve_hash = lambda rev: ""
+        old = patch(rollout, live, program, source, master, bnames, bblobs)
         before = snapshot(live)
         out = io.StringIO()
         argv = sys.argv
@@ -232,14 +251,7 @@ def main() -> int:
                 rc = rollout.main()
         finally:
             sys.argv = argv
-            rollout.BIN = old_bin
-            rollout.PROGRAM_ROOT = old_root
-            rollout.PROGRAM_SRC = old_src
-            rollout.own_ref = old_ref
-            rollout.master_file = old_master
-            rollout.target_hash = old_target
-            rollout.built_commit = old_bundle
-            rollout.resolve_hash = old_resolve
+            unpatch(rollout, old)
         after = snapshot(live)
 
         check(before == after,
@@ -257,14 +269,7 @@ def main() -> int:
             path = live / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(blob)
-        rollout.BIN = live
-        rollout.PROGRAM_ROOT = program
-        rollout.PROGRAM_SRC = source
-        rollout.own_ref = lambda repo: "origin/master"
-        rollout.master_file = lambda name, ref="origin/master": master[name]
-        rollout.target_hash = lambda ref="origin/master": "deadbeef"
-        rollout.built_commit = lambda *a, **k: ""
-        rollout.resolve_hash = lambda rev: ""
+        old = patch(rollout, live, program, source, master, bnames, bblobs)
         out2 = io.StringIO()
         argv = sys.argv
         try:
@@ -273,14 +278,7 @@ def main() -> int:
                 rc2 = rollout.main()
         finally:
             sys.argv = argv
-            rollout.BIN = old_bin
-            rollout.PROGRAM_ROOT = old_root
-            rollout.PROGRAM_SRC = old_src
-            rollout.own_ref = old_ref
-            rollout.master_file = old_master
-            rollout.target_hash = old_target
-            rollout.built_commit = old_bundle
-            rollout.resolve_hash = old_resolve
+            unpatch(rollout, old)
         check(rc2 == 0,
               "--check вернул код %s, а место совпадает (ждали 0): %s"
               % (rc2, out2.getvalue()))
@@ -297,14 +295,16 @@ def main() -> int:
             path = live / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(blob)
-        names = fill_bridge(rollout, program)
-        check(bool(names), "в эталоне не найдено файлов моста программы")
+        fill_bridge(program, bnames, bblobs)
+        check(bool(bnames), "в дереве не найдено файлов моста программы")
         watcher = "minigen_daemons.py"
-        check(watcher in names,
-              "в мосте программы нет надзирателя демонов: %s" % names)
+        check(watcher in bnames,
+              "в мосте программы нет надзирателя демонов: %s" % bnames[:5])
 
         # Папка демонов совпадает с эталоном, а мост — нет.
-        drift = rollout.bridge_drift("origin/master", program / "app" / "bridge")
+        drift = rollout.bridge_drift("origin/master", program / "app" / "bridge",
+                                     names=bnames,
+                                     reader=lambda n, r="origin/master": bblobs[n])
         states = {item["name"]: item["state"] for item in drift}
         check(all(item["state"] == "такой же" for item in drift),
               "свежий мост назван отставшим: %s"
@@ -314,7 +314,9 @@ def main() -> int:
         (bridge_dir / watcher).write_bytes(
             (bridge_dir / watcher).read_bytes()
             + "# правка не доехала\n".encode("utf-8"))
-        drift2 = rollout.bridge_drift("origin/master", bridge_dir)
+        drift2 = rollout.bridge_drift("origin/master", bridge_dir,
+                                      names=bnames,
+                                      reader=lambda n, r="origin/master": bblobs[n])
         states2 = {item["name"]: item["state"] for item in drift2}
         check(states2.get(watcher) == "отстаёт",
               "изменённый файл моста не назван отставшим: %s"
@@ -322,7 +324,9 @@ def main() -> int:
 
         # Пропавший файл моста — тоже расхождение.
         (bridge_dir / watcher).unlink()
-        drift3 = rollout.bridge_drift("origin/master", bridge_dir)
+        drift3 = rollout.bridge_drift("origin/master", bridge_dir,
+                                      names=bnames,
+                                      reader=lambda n, r="origin/master": bblobs[n])
         states3 = {item["name"]: item["state"] for item in drift3}
         check(states3.get(watcher) == "нет",
               "потерянный файл моста не назван потерянным: %s"
@@ -330,26 +334,11 @@ def main() -> int:
 
         # Проверка целиком: папка демонов совпадает, мост отстал ⇒ сверка
         # говорит «отстаёт» и возвращает 1 (живой случай 07.12).
-        fill_bridge(rollout, program)
+        fill_bridge(program, bnames, bblobs)
         (bridge_dir / watcher).write_bytes(
             (bridge_dir / watcher).read_bytes()
             + "# правка не доехала\n".encode("utf-8"))
-        old_bin = rollout.BIN
-        old_root = rollout.PROGRAM_ROOT
-        old_src = rollout.PROGRAM_SRC
-        old_ref = rollout.own_ref
-        old_master = rollout.master_file
-        old_target = rollout.target_hash
-        old_bundle = rollout.built_commit
-        old_resolve = rollout.resolve_hash
-        rollout.BIN = live
-        rollout.PROGRAM_ROOT = program
-        rollout.PROGRAM_SRC = source
-        rollout.own_ref = lambda repo: "origin/master"
-        rollout.master_file = lambda name, ref="origin/master": master[name]
-        rollout.target_hash = lambda ref="origin/master": "deadbeef"
-        rollout.built_commit = lambda *a, **k: ""
-        rollout.resolve_hash = lambda rev: ""
+        old = patch(rollout, live, program, source, master, bnames, bblobs)
         out = io.StringIO()
         argv = sys.argv
         try:
@@ -358,14 +347,7 @@ def main() -> int:
                 rc = rollout.main()
         finally:
             sys.argv = argv
-            rollout.BIN = old_bin
-            rollout.PROGRAM_ROOT = old_root
-            rollout.PROGRAM_SRC = old_src
-            rollout.own_ref = old_ref
-            rollout.master_file = old_master
-            rollout.target_hash = old_target
-            rollout.built_commit = old_bundle
-            rollout.resolve_hash = old_resolve
+            unpatch(rollout, old)
         text = out.getvalue()
         check(rc == 1,
               "--check вернул код %s, а мост отстал (ждали 1): %s" % (rc, text))
@@ -375,6 +357,40 @@ def main() -> int:
               "--check не назвал отставший файл моста: %s" % text)
         check("пересобрать" in text,
               "--check не подсказал, что мост пересобирают: %s" % text)
+
+    # ── 7) прибор, который ничего не видел, не имеет права говорить «в порядке» ─
+    print("7) недоступный эталон моста — это «не проверено», а не «в порядке»")
+    with tempfile.TemporaryDirectory() as tmp:
+        live = pathlib.Path(tmp) / "bin"
+        program = pathlib.Path(tmp) / "program"
+        source = pathlib.Path(tmp) / "source"
+        program.mkdir(parents=True, exist_ok=True)
+        source.mkdir(parents=True, exist_ok=True)
+        for name, blob in master.items():
+            path = live / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+        fill_bridge(program, bnames, bblobs)
+
+        # Эталон моста недоступен (например, shallow-клон без ref'а).
+        old = patch(rollout, live, program, source, master, bnames, bblobs)
+        rollout.bridge_names = lambda ref="origin/master": []
+        out = io.StringIO()
+        argv = sys.argv
+        try:
+            sys.argv = ["minigen_rollout.py", "--check"]
+            with contextlib.redirect_stdout(out):
+                rc = rollout.main()
+        finally:
+            sys.argv = argv
+            unpatch(rollout, old)
+        text = out.getvalue()
+        check(rc == 1,
+              "--check вернул код %s, а мост не проверен (ждали 1): %s" % (rc, text))
+        check("не проверен" in text.lower(),
+              "--check не сказал, что мост не проверен: %s" % text)
+        check("в порядке" not in text,
+              "--check сказал «в порядке», хотя мост не видел: %s" % text)
 
     if failures:
         print("❌ приёмка сверки боевого места: FAIL (%d)" % len(failures))
