@@ -86,6 +86,42 @@ JOURNAL = Path(os.environ.get("LOCALAPPDATA", "")) / "mcode-web" / "journal.log"
 # обнулять «уже лечили» — иначе пул Кармана выжигается повторными лечениями.
 STATE_FILE = Path(os.environ.get("LOCALAPPDATA", "")) / "mcode-web" / "autheal-state.json"
 
+# ── Развод с лайт-версией МиниГена (заказ владельца 07.12.2026) ────────────
+#
+# Лайт-версия (`tools/minigen-lite/`) обслуживает главный десктоп одной
+# функцией: бесшовная переавторизация профиля по умолчанию. Полная версия
+# делает то же самое ⇒ без развода они дрались бы за один вход и сожгли бы
+# по аккаунту из пула Кармана.
+#
+# Развод — файловый и двусторонний:
+#   * `minigen-account-owner.json` — **маркер**: кто владеет ротацией главного
+#     десктопа сейчас (`lite` — лайт-версия, `full` — полная);
+#   * `minimax-account-switch.lock` — **лок** критической секции «взяли аккаунт →
+#     поставили»: обе версии берут его, поэтому две записи в стор не накладываются.
+#
+# ⚠️ Маркера нет или он нечитаем ⇒ поведение **прежнее** (владеет полная
+# версия). Правка только добавляет — ничего прежнего не меняет.
+OWNER_FILE = Path(os.environ.get("LOCALAPPDATA", "")) / "mcode-web" / "minigen-account-owner.json"
+SWITCH_LOCK_FILE = Path(os.environ.get("LOCALAPPDATA", "")) / "mcode-web" / "minimax-account-switch.lock"
+#: Сколько секунд лок считается живым (зависший — снимается по времени).
+SWITCH_LOCK_STALE = 180
+#: Сколько ждём лок, прежде чем сдаться.
+SWITCH_LOCK_WAIT = 30
+
+# ── Ручная правка владельца (заказ владельца 07.12.2026) ────────────────────
+#
+# Владелец вручную меняет аккаунт главного десктопа. Демон в это время не
+# должен ни менять аккаунт, ни перезапускать десктоп: иначе две правки
+# накладываются (09.12: демон взял аккаунт у Кармана и перезапустил десктоп
+# сразу после ручной смены — работа встала).
+#: Сколько секунд после ручной смены аккаунта демон уступает владельцу.
+OWNER_GUARD_WINDOW = 900
+#: Короткое окно для «вход стёрли» (владелец вышел из аккаунта) — тут уступаем
+#: ненадолго, чтобы не драться с ручной правкой.
+OWNER_LOGOUT_WINDOW = 60
+#: Как часто писать в журнал про тихий простой области (секунды).
+IDLE_NOTIFY_GAP = 300
+
 FAST_INTERVAL = 10       # секунд между проверками области, которая жива
 HEAL_QUIET = 180         # секунд до следующей проверки области, которую только
                         # что вылечили (сразу после лечения ловить нечего —
@@ -131,10 +167,11 @@ MIN_TOKEN_LIFE_MIN = 30 # минимальный остаток жизни acces
 MAX_PULL_TRIES = 3      # сколько аккаунтов пробуем взять, пока не найдём живой токен
 LOST_LOGIN_STATES = ("logout_pending", "none", "lease-expired", "logged_out", "signed_out")
 
-_state = {"last_heal": {}, "install": {}, "probe": {}, "pulls": {}, "backoff": {}, "activated": {}, "burst": {}, "alarm": {}, "pause_notice": {}, "failure": {}}
+_state = {"last_heal": {}, "install": {}, "probe": {}, "pulls": {}, "backoff": {}, "activated": {}, "burst": {}, "alarm": {}, "pause_notice": {}, "failure": {}, "idle": {}}
 _last_verdict = {}      # прошлый вердикт по области — чтобы не писать в журнал
                         # одно и то же «лечить нечего» каждые 15 секунд
 _next_check = {}        # slug → время следующей проверки области
+_lite_notice = {}       # slug → «уже сказали, что область обслуживает лайт»
 
 
 # ────────────────────────────────────────────────────────── журнал и утилиты
@@ -158,6 +195,8 @@ def load_cooldowns() -> None:
             _state["pause_notice"] = {str(k): v for k, v in (data.get("pause_notice") or {}).items()}
             _state["failure"] = {str(k): v for k, v in (data.get("failure") or {}).items()
                                  if isinstance(v, dict)}
+            _state["idle"] = {str(k): v for k, v in (data.get("idle") or {}).items()
+                              if isinstance(v, dict)}
     except (OSError, ValueError, TypeError):
         _state["last_heal"] = {}
         _state["install"] = {}
@@ -167,6 +206,7 @@ def load_cooldowns() -> None:
         _state["activated"] = {}
         _state["burst"] = {}
         _state["alarm"] = {}
+        _state["idle"] = {}
 
 
 def save_cooldowns() -> None:
@@ -373,6 +413,212 @@ def _fmt(ms) -> str:
     return mtime.fmt_ms(ms)
 
 
+# ────────────────────────────────────────────────────────── развод с лайт-версией
+
+def _pid_alive(pid: int) -> bool:
+    """Жив ли процесс с таким pid."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-Process -Id %d -ErrorAction SilentlyContinue) -ne $null" % pid],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return "True" in (out.stdout or "")
+    except Exception:  # noqa: BLE001 — не смогли проверить ⇒ считаем живым
+        return True
+
+
+def lite_owns_main() -> bool:
+    """Владеет ли ротацией главного десктопа лайт-версия?
+
+    Да, если маркер говорит `lite` **и** процесс-владелец жив. Мёртвый
+    маркер (окно лайт-версии закрыли) ⇒ полная версия берёт главный десктоп
+    себе обратно.
+    """
+    try:
+        data = json.loads(OWNER_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or str(data.get("owner") or "") != "lite":
+        return False
+    try:
+        pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not pid:
+        return False
+    return _pid_alive(pid)
+
+
+@contextlib.contextmanager
+def account_switch_lock(timeout: int = SWITCH_LOCK_WAIT, stale: int = SWITCH_LOCK_STALE):
+    """Лок критической секции «взяли аккаунт → поставили» (общий с лайт-версией).
+
+    Файл берётся эксклюзивно (`O_CREAT|O_EXCL`) ⇒ две версии не могут держать
+    его одновременно; зависший лок снимается по времени.
+    """
+    got = False
+    deadline = time.time() + timeout
+    try:
+        SWITCH_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    while time.time() < deadline:
+        try:
+            fd = os.open(str(SWITCH_LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, json.dumps({"pid": os.getpid(),
+                                         "at": time.time()}).encode("utf-8"))
+            finally:
+                os.close(fd)
+            got = True
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - SWITCH_LOCK_FILE.stat().st_mtime
+                if age > stale:
+                    try:
+                        SWITCH_LOCK_FILE.unlink()
+                    except OSError:
+                        pass
+                    continue
+            except OSError:
+                continue
+            time.sleep(1.0)
+        except OSError:
+            time.sleep(1.0)
+    try:
+        yield got
+    finally:
+        if got:
+            try:
+                SWITCH_LOCK_FILE.unlink()
+            except OSError:
+                pass
+
+
+# ────────────────────────────────────────── ручная правка владельца
+
+def _profile_meta(area_dir: Path) -> dict:
+    """`profile.json` области: e-mail, id Кармана, время последней смены входа."""
+    try:
+        data = json.loads((area_dir / "profile.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def current_account(area_dir: Path) -> str:
+    """Кто сейчас залогинен в области (e-mail аккаунта либо его id у Кармана)."""
+    switch = load_switch()
+    try:
+        rec = (switch.read_store(area_dir).get("records") or {}).get(switch.store_key(area_dir)) or {}
+    except Exception:  # noqa: BLE001
+        rec = {}
+    email = str(rec.get("email") or "").strip()
+    if email:
+        return email
+    meta = _profile_meta(area_dir)
+    email = str(meta.get("email") or "").strip()
+    if email:
+        return email
+    karman = meta.get("karman_account_id")
+    return ("id:%s" % karman) if karman else ""
+
+
+def seed_install_accounts() -> None:
+    """Запомнить, какой аккаунт сейчас стоит в каждой области.
+
+    ⚠️ Это **база** для owner-guard: без неё демон не отличит ручную смену
+    аккаунта владельцем от своей и станет драться с владельцем (09.12).
+    Снимок делается один раз — при старте демона, когда мы ещё ничего не
+    меняли ⇒ «вот что стояло, когда мы поднялись».
+    """
+    changed = False
+    for area in all_areas():
+        slug = area["slug"]
+        known = (_state.get("install") or {}).get(slug)
+        if isinstance(known, dict) and known.get("account"):
+            continue
+        account = current_account(area["dir"])
+        if not account:
+            continue
+        rec = dict(known or {})
+        rec.setdefault("generation", store_generation(area["dir"]))
+        rec.setdefault("at", int(time.time() * 1000))
+        rec["account"] = account
+        _state.setdefault("install", {})[slug] = rec
+        changed = True
+    if changed:
+        save_cooldowns()
+
+
+def owner_changed_recently(area: dict, window: int = OWNER_GUARD_WINDOW) -> tuple:
+    """Менял ли владелец вход вручную (только что)? Возвращает (да, секунд назад).
+
+    ⚠️ Признак — **аккаунт не тот, что поставили мы**, и правка свежая.
+    Один `updated_at` в `profile.json` для этого не годится: профиль
+    переписывает сам десктоп при каждом входе. Судим по СМЕНЕ САМОГО АККАУНТА.
+
+    Маркера нет (мы сами ничего не ставили) ⇒ поведение прежнее: уступки нет.
+    """
+    slug = area["slug"]
+    known = (_state.get("install") or {}).get(slug) or {}
+    ours = str(known.get("account") or "").strip()
+    now_acct = current_account(area["dir"])
+    if not ours or not now_acct or ours == now_acct:
+        return False, 0
+    ts = 0
+    meta = _profile_meta(area["dir"])
+    try:
+        ts = int(meta.get("switched_at_ms") or 0)
+    except (TypeError, ValueError):
+        ts = 0
+    # Файл входа переписало само приложение (ручная правка) — у него своё время.
+    try:
+        store_mtime = int((area["dir"] / "auth" / "prod" / "en" / "mcode-public"
+                           / "auth.json").stat().st_mtime * 1000)
+    except OSError:
+        store_mtime = 0
+    ts = max(ts, store_mtime)
+    age = int(time.time() - ts / 1000.0) if ts else 10 ** 9
+    if age < 0 or age > window:
+        return False, 0
+    return True, age
+
+
+# ────────────────────────────────────────── тихий простой
+
+def note_idle(area: dict, verdict: str, reason: str) -> None:
+    """Зафиксировать ТИХИЙ ПРОСТОЙ области — в журнале и в состоянии.
+
+    ⚠️ Простой = область не работает, а лечащий по делу ничего не может
+    сделать (ждём кулдаун, ключ или решение владельца). Такое молчание и было
+    причиной «десктоп стоит, а в журнале всё спокойно» ⇒ пишем отдельной
+    строкой (не чаще раза в IDLE_NOTIFY_GAP секунд) и кладём запись в
+    состояние — отчёт цикла автопилота читает её оттуда.
+    """
+    slug = area["slug"]
+    now = int(time.time() * 1000)
+    idle = _state.setdefault("idle", {})
+    rec = idle.get(slug) or {}
+    if not rec.get("since_ms"):
+        rec["since_ms"] = now
+    rec.update({"area": area["title"], "verdict": verdict, "reason": reason,
+                "seen_ms": now})
+    idle[slug] = rec
+    if now - int(rec.get("notified_ms") or 0) >= IDLE_NOTIFY_GAP:
+        rec["notified_ms"] = now
+        save_cooldowns()
+        log("ТИХИЙ ПРОСТОЙ (%s): %s — %s" % (area["title"], verdict, reason))
+
+
 # ────────────────────────────────────────────────────────── области
 
 def all_areas() -> list:
@@ -398,7 +644,18 @@ def all_areas() -> list:
         try:
             main = core.main_area()
             if Path(main["dir"]).is_dir():
-                out.append(main)
+                # ⚠️ **Развод с лайт-версией**: если ротацию главного десктопа
+                # взяла на себя лайт-версия (маркер `lite` + живой владелец) —
+                # полная версия главный десктоп НЕ трогает. Иначе две версии
+                # дрались бы за один вход и сожгли бы по аккаунту из пула.
+                if lite_owns_main():
+                    if not _lite_notice.get("main"):
+                        _lite_notice["main"] = True
+                        log("главный десктоп обслуживает лайт-версия — полная версия "
+                            "его не трогает")
+                else:
+                    _lite_notice.pop("main", None)
+                    out.append(main)
         except Exception:  # noqa: BLE001 — ядро сломано: главный просто не виден
             pass
     return out
@@ -1324,7 +1581,7 @@ def rotate_local(switch, area: dict) -> tuple:
     return bool(ok), str(why or "")
 
 
-def renew(switch, area: dict, burst: list = None) -> tuple:
+def renew(switch, area: dict, burst: list = None, respect_owner: bool = True) -> tuple:
     """Поставить области новый аккаунт.
 
     ⚠️ ПРОМТ КАРМАНА #174: это **автомат аккаунтов**. Функция меняет вход
@@ -1358,7 +1615,26 @@ def renew(switch, area: dict, burst: list = None) -> tuple:
     # «десктоп без входа» уже ничего не видит, а десктоп при этом может
     # продолжать показывать экран «Create an account or log in to continue».
     was_logged_out = bool(login_lost(area["dir"]))
-    rc, why = pull_account(switch, area)
+    # ⚠️ **Ручная правка владельца** (07.12.2026): владелец сам меняет аккаунт
+    # главного десктопа. Тогда демон не меняет вход и не перезапускает десктоп
+    # (иначе две правки накладываются и работа встаёт).
+    # ⚠️ `respect_owner=False` — команда владельца («Новый вход (токен)» в
+    # панели): там уступка не нужна, владелец позвал сам.
+    manual, manual_age = (False, 0) if not respect_owner else owner_changed_recently(area)
+    if manual:
+        log("%s: владелец сменил вход вручную (%d с назад) — вход не трогаю, "
+            "десктоп не перезапускаю" % (area["title"], manual_age))
+        return False, "владелец сменил вход вручную — уступаю"
+    # ⚠️ **Лок смены входа** (развод с лайт-версией): критическая секция «взяли
+    # аккаунт → поставили» — общая с лайт-версией. Лок не даёт двум версиям
+    # писать в стор одновременно (две копии авторизации делят одноразовый
+    # refresh и ломают друг друга).
+    with account_switch_lock() as got_lock:
+        if not got_lock:
+            log("%s: лок смены входа занят (другая версия МиниГена меняет вход) — "
+                "пропускаю" % area["title"])
+            return False, "лок смены входа занят другой версией МиниГена"
+        rc, why = pull_account(switch, area)
     if rc != 0:
         # ⚠️ Пул не дал ⇒ **своя ротация**: живой аккаунт из области, где
         # владелец **не работает**. Это последний довод, но он **спасает
@@ -1397,13 +1673,16 @@ def renew(switch, area: dict, burst: list = None) -> tuple:
     # отказ больше не должен висеть в памяти (иначе область «застрянет» на
     # вердикте «ОТКАЗ ПО ОЧКАМ»).
     _state.setdefault("failure", {}).pop(slug, None)
+    # Простоя больше нет ⇒ снимаем его запись (в отчёте цикла простоя не будет).
+    _state.setdefault("idle", {}).pop(slug, None)
     if last and gap < 900:
         log("%s: прошлый аккаунт прожил всего %d мин — активность тяжёлая, "
             "пул Кармана горит быстро" % (area["title"], int(gap // 60)))
     # Помним, какое поколение токена поставили и когда: это точный якорь
     # «текущего аккаунта» (profile.json переписывает сам десктоп при входе).
     _state["install"][slug] = {"generation": store_generation(area["dir"]),
-                                "at": int(time.time() * 1000)}
+                                "at": int(time.time() * 1000),
+                                "account": current_account(area["dir"])}
     save_cooldowns()
 
     # Бонусные очки нового аккаунта — до «Продолжай», чтобы агент начал
@@ -1493,6 +1772,19 @@ def network_unhealthy() -> str:
 
 def heal(area: dict, switch, force: bool = False) -> bool:
     slug = area["slug"]
+    # ⚠️ **Ручная правка владельца** (07.12.2026): если владелец только что
+    # сменил аккаунт сам — не трогаем вход и не перезапускаем десктоп. Иначе
+    # демон и владелец меняют вход подряд (09.12: демон взял аккаунт у Кармана
+    # и перезапустил десктоп сразу после ручной смены — всё встало).
+    manual, manual_age = (False, 0) if force else owner_changed_recently(area)
+    if manual:
+        note = ("владелец сменил вход вручную (%d с назад) — не трогаю вход "
+                "и не перезапускаю десктоп" % manual_age)
+        if _state.get("pause_notice", {}).get("owner_%s" % slug) != note:
+            _state.setdefault("pause_notice", {})["owner_%s" % slug] = note
+            save_cooldowns()
+            log("%s: %s" % (area["title"], note))
+        return False
     # Сначала — есть ли что лечить. Иначе в журнал идёт «пропуск — кулдаун»
     # даже для исправной области, и это выглядит как «автоматика пропустила».
     diag = diagnose(area)
@@ -1506,6 +1798,8 @@ def heal(area: dict, switch, force: bool = False) -> bool:
                 log("%s: %s" % (area["title"], diag["reason"]))
             else:
                 log("%s: лечить нечего (%s)" % (area["title"], diag["reason"]))
+        if _state.get("idle", {}).pop(slug, None) is not None:
+            save_cooldowns()
         return False
     _last_verdict[slug] = diag["verdict"]
 
@@ -1555,9 +1849,47 @@ def heal(area: dict, switch, force: bool = False) -> bool:
             # набежать и до него, и кулдаун остаётся в силе.
             inst = points_installed_at(area["dir"], area["slug"])
             fresh = bool(inst and inst > last * 1000)
+        if diag["verdict"] == "ОТКАЗ ПО ОЧКАМ" and not fresh:
+            # ⚠️ 07.12.2026, жалоба владельца: «опять закончились очки на основном
+            # десктопе, и МиниГен его не переактивировал». Отказ по очкам записан
+            # ДО нашего последнего лечения ⇒ вердикт может быть УСТАРЕВШИМ (нить
+            # умерла на старом аккаунте). Раньше это означало «жди кулдаун 30 минут»
+            # — и область всё это время стояла. Теперь: живая проверка текущего
+            # аккаунта; очки действительно кончились ⇒ лечим СЕЙЧАС; очки есть ⇒
+            # отказ был устаревшим, не лечим и не жжём аккаунт.
+            last_probe = _state["probe"].get(slug, 0)
+            if time.time() - last_probe < PROBE_COOLDOWN:
+                # ⚠️ Не засоряем журнал: одну и ту же причину пишем только раз
+                # за окно PROBE_COOLDOWN (иначе — строка каждые 10 секунд).
+                note_key = "probe_note_%s" % slug
+                note = "отказ по очкам записан до нашего лечения — живая проверка уже шла, жду следующей"
+                if _state.get("pause_notice", {}).get(note_key) != note:
+                    _state.setdefault("pause_notice", {})[note_key] = note
+                    save_cooldowns()
+                    log("%s: %s" % (area["title"], note))
+                return False
+            _state["probe"][slug] = time.time()
+            save_cooldowns()
+            verdict_live, why_live = probe_exhausted(area["dir"], area.get("folder", ""))
+            log("%s: живая проверка после отказа по очкам: %s (%s)" % (
+                area["title"], verdict_live, why_live))
+            if verdict_live == "да":
+                fresh = True
+                gap = max(gap, EARLY_REHEAL_GAP)
+            elif verdict_live == "нет":
+                log("%s: очки на месте — отказ был устаревшим, не лечу" % area["title"])
+                return False
+            else:
+                log("%s: живая проверка неясно (%s) — аккаунт не жгу, жду кулдаун" % (
+                    area["title"], why_live))
+                return False
         if not (fresh and gap >= EARLY_REHEAL_GAP):
             log("%s: пропуск — кулдаун (лечили %d с назад, осталось %d с; вердикт: %s)" % (
                 area["title"], int(gap), int(COOLDOWN - gap), diag["verdict"]))
+            # ⚠️ **Тихий простой**: область стоит, а лечащий по делу ничего не
+            # может сделать. Фиксируем это отдельной строкой и в состоянии —
+            # иначе «десктоп стоит, а в журнале всё спокойно».
+            note_idle(area, diag["verdict"], "ждём кулдаун %d с" % int(COOLDOWN - gap))
             return False
         log("%s: лечу РАНЬШЕ СРОКА — аккаунт, который поставили, уже негоден "
             "(прошло %d с), ждать кулдаун значит держать область мёртвой" % (
@@ -1596,7 +1928,26 @@ def heal(area: dict, switch, force: bool = False) -> bool:
     # «продлевая аккаунты минимакса, меняя их на новые, неиспользованные»):
     # дневной бонус даёт очки без расхода пула Кармана. Продлилось — новый
     # аккаунт не нужен, нить продолжит сторож сессий.
-    if diag["verdict"] in ("ОТКАЗ ПО ОЧКАМ", "ПОЧТИ БЕЗ ОЧКОВ"):
+    # ⚠️ 07.12.2026, жалоба владельца: «очки кончились, а МиниГен не переактивировал;
+    # есть живые свежие аккаунты». При ПОЛНОМ отказе по очкам сначала берём СВЕЖИЙ
+    # аккаунт у Кармана. Раньше первым шёл claim (дневной бонус) — но он идемпотентен
+    # по суткам: у аккаунта, который бонус уже собрал, он НИЧЕГО не даёт, область
+    # оставалась мёртвой, а пул Кармана зря не тратился. Продление (claim) теперь —
+    # запасной путь, если свежих аккаунтов нет. Для «почти без очков» (аккаунт ещё
+    # жив, расход близок к порогу) порядок прежний: сначала claim.
+    if diag["verdict"] == "ОТКАЗ ПО ОЧКАМ":
+        ok, why = renew(switch, area, burst)
+        if ok:
+            _state["probe"].pop(slug, None)
+            save_cooldowns()
+            return True
+        log("%s: свежий аккаунт не взят (%s) — пробую продлить текущий (claim)" % (
+            area["title"], why))
+        if extend_account(switch, area):
+            log("%s: аккаунт продлён (claim) — новый аккаунт не беру" % area["title"])
+            return False
+        return False
+    if diag["verdict"] == "ПОЧТИ БЕЗ ОЧКОВ":
         if extend_account(switch, area):
             log("%s: аккаунт продлён (claim) — новый аккаунт не беру" % area["title"])
             return False
@@ -1659,6 +2010,7 @@ def main() -> int:
 
     switch = load_switch()
     load_cooldowns()
+    seed_install_accounts()
 
     if args.status:
         return show_status()
@@ -1703,7 +2055,7 @@ def main() -> int:
                     # Ручное лечение: тот же путь, что и автоматическое, но
                     # без диагностики и кулдауна (владелец позвал сам).
                     log("%s: ручное лечение по команде владельца" % area["title"])
-                    ok, why = renew(switch, area)
+                    ok, why = renew(switch, area, respect_owner=False)
                     log("%s: %s" % (area["title"], why))
                     _next_check[area["slug"]] = time.time() + HEAL_QUIET
                     continue
