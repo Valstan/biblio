@@ -166,19 +166,26 @@ def _pythonw() -> str:
     return exe
 
 
-def start_lite_daemon() -> tuple[bool, str]:
-    """Поднять службу лайт-версии (без окна). Возвращает `(ок, пояснение)`."""
+def start_lite_daemon(take: bool = False) -> tuple[bool, str]:
+    """Поднять службу лайт-версии (без окна). Возвращает `(ок, пояснение)`.
+
+    `take=True` — служба **перехватывает** ротацию, даже если маркер сейчас
+    отдан полной версии (иначе она бы вышла, увидев `owner=full`).
+    """
     if not LITE_DAEMON.is_file():
         return False, ("служба лайт-версии не установлена (%s нет) — "
                        "поставь лайт-версию (tools/minigen-lite/install.ps1)" % LITE_DAEMON)
     running = [p for p in lite_processes() if p.get("daemon")]
-    if running:
+    if running and not take:
         return True, "служба лайт-версии уже работает (pid %s)" % running[0]["pid"]
     flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
              | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
              | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    argv = [_pythonw(), str(LITE_DAEMON), "--daemon"]
+    if take:
+        argv.append("--take")
     try:
-        proc = subprocess.Popen([_pythonw(), str(LITE_DAEMON), "--daemon"],
+        proc = subprocess.Popen(argv,
                                 cwd=str(LITE_DAEMON.parent),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, creationflags=flags)
@@ -258,7 +265,31 @@ def switch(target: str) -> dict:
                     "why": ("лайт-версия не установлена (%s нет) — поставь её "
                             "(tools/minigen-lite/install.ps1)" % LITE_DAEMON),
                     "status": status()}
-        ok, why = start_lite_daemon()
+        # ⚠️ Порядок важен. Маркер ставит **сама служба** (`--take`): она
+        #    пишет `owner=lite` вместе со своим живым pid одной записью ⇒
+        #    полная версия видит «лайт» и отдаёт главный десктоп сразу.
+        #    Если бы маркер поставили заранее (pid=0), полная версия ещё
+        #    секунду-другую считала бы десктоп своим ⇒ две смены подряд.
+        #    ⚠️ В первой версии кнопки маркер вообще не ставился: служба
+        #    стартовала, видела `owner=full` и выходила сама — переключение
+        #    не срабатывало.
+        running = [p for p in lite_processes() if p.get("daemon")]
+        cur = read_owner()
+        if (str(cur.get("owner") or "") == "lite"
+                and pid_alive(int(cur.get("pid") or 0))):
+            # Уже есть живой владелец маркера — второй экземпляр не поднимаем
+            # (две копии жегли бы аккаунты из пула подряд).
+            return {"ok": True,
+                    "why": "ротацию главного десктопа уже ведёт лайт-версия (pid %s)"
+                           % cur.get("pid"),
+                    "status": status()}
+        if running:
+            # Служба жива, но маркер не её ⇒ она вот-вот выйдет (увидит
+            # `owner=full`). Останавливаем её и поднимаем заново с `--take` —
+            # иначе переключение упирается в ожидание.
+            stop_lite_daemon()
+            time.sleep(1.0)
+        ok, why = start_lite_daemon(take=True)
         if not ok:
             return {"ok": False, "why": why, "status": status()}
         # Ждём, пока маркер укажет на живого владельца (служба или окно).
@@ -267,12 +298,14 @@ def switch(target: str) -> dict:
             owner = read_owner()
             if (str(owner.get("owner") or "") == "lite"
                     and pid_alive(int(owner.get("pid") or 0))):
-                return {"ok": True, "why": "ротацию главного десктопа ведёт лайт-версия",
+                return {"ok": True, "why": "ротацию главного десктопа ведёт лайт-версия (%s)"
+                        % why,
                         "status": status()}
             time.sleep(1.0)
         return {"ok": False,
-                "why": ("служба лайт-версии не взяла маркер за %d с — смотри "
-                        "%%LOCALAPPDATA%%\\mcode-web\\minigen-lite.log" % TAKE_TIMEOUT),
+                "why": ("служба лайт-версии не взяла маркер за %d с (%s) — смотри "
+                        "%%LOCALAPPDATA%%\\mcode-web\\minigen-lite.log"
+                        % (TAKE_TIMEOUT, why)),
                 "status": status()}
     # ── возврат полной версии
     if not write_owner("full", "обслуживание вернули основной версии", pid=0):

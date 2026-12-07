@@ -104,9 +104,11 @@ class OwnerSwitchTest(unittest.TestCase):
 
     def test_switch_to_lite_waits_for_live_owner(self) -> None:
         owner.LITE_DAEMON.write_text("# заглушка службы\n", encoding="utf-8")
+        seen: dict[str, object] = {}
 
-        def fake_start() -> tuple[bool, str]:
+        def fake_start(take: bool = False) -> tuple[bool, str]:
             # Служба взяла маркер на себя (как это делает minigen_lite_daemon.py).
+            seen["take"] = take
             owner.write_owner("lite", "служба лайт-версии", pid=os.getpid())
             return True, "служба поднята"
 
@@ -119,6 +121,30 @@ class OwnerSwitchTest(unittest.TestCase):
         self.assertTrue(res["ok"], res.get("why"))
         self.assertEqual(res["status"]["owner"], "lite")
         self.assertEqual(res["status"]["service"], "лайт-версия")
+        # ⚠️ Служба обязана стартовать с `--take`: иначе она увидит в маркере
+        #    `owner=full` и выйдет сама — переключение не сработает.
+        self.assertTrue(seen.get("take"),
+                        "служба должна подниматься с take=True")
+
+    def test_switch_to_lite_keeps_a_live_owner(self) -> None:
+        # Уже есть живой владелец маркера ⇒ вторую копию не поднимаем
+        # (две копии жегли бы аккаунты из пула подряд).
+        owner.LITE_DAEMON.write_text("# заглушка службы\n", encoding="utf-8")
+        owner.write_owner("lite", "окно лайт-версии", pid=os.getpid())
+        called: list[bool] = []
+
+        def fake_start(take: bool = False) -> tuple[bool, str]:
+            called.append(take)
+            return True, "не должна вызываться"
+
+        old_start = owner.start_lite_daemon
+        owner.start_lite_daemon = fake_start
+        try:
+            res = owner.switch("lite")
+        finally:
+            owner.start_lite_daemon = old_start
+        self.assertTrue(res["ok"], res.get("why"))
+        self.assertEqual(called, [])
 
     def test_switch_to_full_returns_marker(self) -> None:
         owner.write_owner("lite", "окно лайт-версии", pid=os.getpid())
