@@ -69,9 +69,12 @@ import json
 import os
 import re
 import sqlite3
+import ssl
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -118,6 +121,15 @@ COOLDOWN_SEC = 1800
 MIN_TOKEN_LIFE_MIN = 30
 #: Сколько аккаунтов пробуем взять подряд, пока не найдём живой токен.
 MAX_PULL_TRIES = 3
+#: Отказы провайдера, которые означают «очки кончились». Набор — как в
+#: `minimax-points.py` основной версии (там же — разбор ответа вендора).
+QUOTA_PATTERNS = re.compile(
+    r"insufficient[_ ]balance|FreeUsageLimitError|GoUsageLimitError|"
+    r"Monthly usage limit reached|available balance|insufficient_quota|"
+    r"out of budget|quota exceeded|usage limit|余额不足|额度不足",
+    re.IGNORECASE)
+#: Таймаут живой проверки аккаунта (секунды).
+PROBE_TIMEOUT = 30
 
 #: Куда искать `minimax-switch.py` — единственную реализацию механики входа.
 _SWITCH_HINTS = (
@@ -515,6 +527,19 @@ class LiteCore:
             if http != 200:
                 self.log("вендор не принял выданный токен (HTTP %s) — беру следующий" % http)
                 continue
+            # ⚠️ **Живая проверка кандидата** (07.12.2026): пул Кармана содержит
+            # аккаунты, у которых «клетку забрали раньше — очки уже потрачены»
+            # (это пишет сам Карман). Панель вендора показывает дневной грант,
+            # а не остаток ⇒ мёртвый аккаунт выглядит как «1000 очков». Ставить
+            # его в профиль нельзя: десктоп будет биться в отказ по очкам.
+            probe, why_probe = self.probe_token(access)
+            if probe in ("exhausted", "invalid"):
+                self.log("Карман отдал мёртвый аккаунт (%s: %s) — беру следующий"
+                         % (probe, why_probe))
+                continue
+            if probe == "unknown":
+                self.log("проба кандидата неясна (%s) — беру его: сеть ≠ смерть аккаунта"
+                         % why_probe)
             info = {
                 "access": access,
                 "refresh": str(payload.get("refresh_token") or ""),
@@ -524,10 +549,114 @@ class LiteCore:
                 "tier": payload.get("tier"),
                 "why": payload.get("why"),
                 "attempt": attempt,
+                "probe": probe,
             }
-            return True, "Карман отдал аккаунт (id=%s, tier=%s)" % (
-                account.get("id"), payload.get("tier")), info
+            return True, ("Карман отдал аккаунт (id=%s, email=%s, tier=%s; проба: %s)"
+                          % (account.get("id"), account.get("email"),
+                             payload.get("tier"), probe)), info
         return False, "Карман %d раз подряд отдал негодный токен — беру следующий позже" % MAX_PULL_TRIES, {}
+
+    # ── живая проверка аккаунта ──────────────────────────────────────────────
+    #
+    # ⚠️ Зачем: панель вендора показывает **дневной грант** (400/1000), а не
+    # остаток очков — аккаунт с потраченными очками выглядит там как «1000
+    # очков». Правдиво сказать «очки кончились» может только сам провайдер:
+    # один дешёвый запрос к модели (`max_tokens=1`, «ping») различает «жив»,
+    # «кончились» и «токен не принимают». Проба стоит ~10 токенов и не трогает
+    # сессии профиля.
+
+    def provider_of(self) -> tuple:
+        """(baseURL, модель) профиля по его родному конфигу."""
+        try:
+            import yaml
+            cfg = yaml.safe_load(
+                (self.profile_dir / "config.yaml").read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001 — нет yaml/конфига ⇒ проба невозможна
+            return "", ""
+        providers = cfg.get("provider") or {}
+        if not isinstance(providers, dict) or not providers:
+            return "", ""
+        pid = "minimax" if "minimax" in providers else list(providers)[0]
+        pconf = providers.get(pid) or {}
+        options = pconf.get("options") or {}
+        base = str(options.get("baseURL") or "").rstrip("/")
+        models = list((pconf.get("models") or {}).keys())
+        ref = str(cfg.get("defaultModel") or "")
+        model = ref.split("/", 1)[1] if "/" in ref else ""
+        if model not in models:
+            model = models[0] if models else ""
+        return base, model
+
+    @staticmethod
+    def _classify(code: int, body: str) -> str:
+        """Как трактовать ответ вендора: ok / exhausted / invalid / unknown.
+
+        ⚠️ Сетевой/неизвестный ответ — это `unknown`, а НЕ «кончились очки»:
+        ложный отказ по очкам лечится сменой аккаунта, а это жжёт пул.
+        """
+        if code == 200:
+            return "ok"
+        if code in (401, 403):
+            return "invalid"
+        if code == 402:
+            return "exhausted"
+        if QUOTA_PATTERNS.search(body or ""):
+            return "exhausted"
+        if code == 429:
+            return "unknown"      # rate limit, а не кончившиеся очки
+        return "unknown"
+
+    def probe_token(self, access: str) -> tuple:
+        """Живая проверка ТОКЕНА: один дешёвый запрос к модели.
+
+        Возвращает (`ok` / `exhausted` / `invalid` / `unknown`, пояснение).
+        """
+        base, model = self.provider_of()
+        if not access:
+            return "invalid", "нет access-токена"
+        if not base or not model:
+            return "unknown", "у профиля нет конфига провайдера — проба невозможна"
+        body = json.dumps({"model": model, "max_tokens": 1,
+                           "messages": [{"role": "user", "content": "ping"}]}).encode("utf-8")
+        req = urllib.request.Request(
+            base + "/messages", data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     "anthropic-version": "2023-06-01",
+                     "Authorization": "Bearer " + access})
+        try:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        except Exception as exc:  # noqa: BLE001
+            return "unknown", "проба не собралась: %s" % exc
+        try:
+            with opener.open(req, timeout=PROBE_TIMEOUT) as resp:
+                resp.read()
+                return "ok", "вендор ответил %s" % resp.status
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:400]
+            except Exception:  # noqa: BLE001
+                detail = ""
+            status = self._classify(exc.code, detail)
+            if status == "exhausted":
+                return status, ("вендор отказал по лимиту (HTTP %s): %s"
+                                % (exc.code, detail[:200] or "без тела"))
+            if status == "invalid":
+                return status, "вендор не принимает вход (HTTP %s)" % exc.code
+            return "unknown", "вендор вернул HTTP %s: %s" % (exc.code, detail[:200] or "без тела")
+        except Exception as exc:  # noqa: BLE001 — сеть/вендор недоступны
+            return "unknown", "проба не прошла: %s: %s" % (type(exc).__name__, exc)
+
+    def probe_current(self) -> tuple:
+        """Живая проверка ТЕКУЩЕГО входа профиля (токен из стора)."""
+        try:
+            sw = self.switch
+            rec = (sw.read_store(self.profile_dir).get("records") or {}).get(
+                sw.store_key(self.profile_dir)) or {}
+        except Exception as exc:  # noqa: BLE001
+            return "unknown", "стор профиля не прочитан: %s" % exc
+        return self.probe_token(str(rec.get("accessToken") or ""))
 
     # ── применение авторизации ──────────────────────────────────────────────
 
@@ -571,9 +700,12 @@ class LiteCore:
     def extend(self) -> tuple[bool, str]:
         """Продлить текущий аккаунт дневным бонусом (claim).
 
-        Claim идемпотентен по суткам: повтор вернёт «уже получено» без очков.
-        Продлённым считаем только то, что панель подтвердила: клетка «сегодня»
-        забрана и в ней есть очки.
+        Claim идемпотентен по суткам: если дневная клетка уже забрана, очки
+        **не добавятся**. Поэтому «продление успешно» — это не «панель ответила
+        200», а «очки реально прибавились»: сравниваем клетку ДО и ПОСЛЕ.
+        Иначе лайт-версия при отказе по очкам вечно продлевала мёртвый аккаунт
+        и рапортовала об успехе (живой случай 07.12.2026: «продлён текущий
+        аккаунт — клетка 7, очки 1000, забрано да», а очки по-прежнему кончились).
 
         ⚠️ Лайт-версия не тянет тяжёлый модуль лечащего основной версии:
         запрос сделан теми же средствами, что и там (панель вендора).
@@ -585,6 +717,12 @@ class LiteCore:
             token = rec.get("accessToken") or ""
             if not token:
                 return False, "в сторе профиля нет access-токена"
+            # Клетка ДО продления: отличаем «очки добавились» от «дневной
+            # бонус уже был забран, ничего не изменилось».
+            _status0, payload0 = sw.panel(token)
+            cell0 = sw.today_cell(payload0) if payload0 else {}
+            points_before = int(cell0.get("points") or 0)
+            claimed_before = bool(sw.claimed(cell0))
             url = "%s/claim?timezone_id=%s" % (sw.PANEL_BASE, sw.SIGNIN_TZ)
             req = sw.urllib.request.Request(
                 url, headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
@@ -596,17 +734,30 @@ class LiteCore:
                 return False, "claim не прошёл: %s" % exc
             status, payload = sw.panel(token)
             cell = sw.today_cell(payload) if payload else {}
-            ok = bool(status == 200 and sw.claimed(cell) and int(cell.get("points") or 0) > 0)
-            return ok, ("клетка %s, очки %s, забрано %s" % (
-                cell.get("day_no"), cell.get("points"),
-                "да" if sw.claimed(cell) else "нет"))
+            points_after = int(cell.get("points") or 0)
+            claimed_after = bool(sw.claimed(cell))
+            added = points_after > points_before
+            detail = ("клетка %s, очки %s→%s, забрано %s" % (
+                cell.get("day_no"), points_before, points_after,
+                "да" if claimed_after else "нет"))
+            if not added and claimed_before:
+                return False, detail + " — дневной бонус уже был забран, очки не добавились"
+            ok = bool(status == 200 and claimed_after and points_after > 0)
+            return ok, detail
         except Exception as exc:  # noqa: BLE001
             return False, "продление не прошло: %s: %s" % (type(exc).__name__, exc)
 
     # ── полный цикл ─────────────────────────────────────────────────────────
 
-    def renew(self, force: bool = False, extend_first: bool = True) -> dict:
+    def renew(self, force: bool = False, extend_first: bool = False) -> dict:
         """Полный цикл обслуживания: получить → применить → проверить.
+
+        ⚠️ **Порядок (заказ владельца 07.12.2026)**: при отказе по очкам сначала
+        берётся **свежий аккаунт** у Кармана, и только если свежих нет (или они
+        не годятся) — продление текущего (`claim`). Раньше было наоборот, и
+        лайт-версия при отказе 50110 только продлевала тот же аккаунт: `claim`
+        идемпотентен по суткам (дневная клетка уже забрана) ⇒ очки не
+        возвращались, а лайт рапортовал об успехе и пул не трогал.
 
         `force=True` — сменить аккаунт, даже если свежего отказа не видно
         (ручная проба владельца).
@@ -624,49 +775,60 @@ class LiteCore:
                 result["why"] = "%s (%s)" % (hit["why"], _fmt_ms(hit["at_ms"]))
                 self.log("отказ по очкам: %s" % result["why"])
 
-            # 1) Продление — бесплатно, пул Кармана не тратится.
-            if extend_first:
-                ok, why = self.extend()
-                self.log("продление текущего аккаунта: %s (%s)" % ("ок" if ok else "нет", why))
+            # 1) СВЕЖИЙ АККАУНТ — основной путь (пул Кармана не жалеем:
+            #    старый аккаунт с потраченными очками уже не спасти).
+            fresh_why = ""
+            if not extend_first:
+                ok, fresh_why, account = self.acquire()
+                self.log("получение свежего аккаунта: %s" % fresh_why)
                 if ok:
-                    result.update({"ok": True, "action": "продлён текущий аккаунт",
-                                   "why": why})
-                    self._save_state(switched=False)
-                    return result
+                    ok2, why2 = self.apply(account)
+                    self.log("применение входа: %s" % why2)
+                    if ok2:
+                        alive, why3 = self.verify()
+                        self.log("проверка входа вендором: %s" % why3)
+                        if alive:
+                            # Бонусные очки нового аккаунта — чтобы сразу поехала работа.
+                            try:
+                                _ok, why4 = self.extend()
+                                self.log("бонусные очки нового аккаунта: %s" % why4)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            self._save_state(switched=True)
+                            result.update({
+                                "ok": True, "action": "аккаунт заменён",
+                                "why": ("новый аккаунт %s (%s); вход подтверждён вендором"
+                                        % (account.get("email") or "?",
+                                           fresh_why or "")),
+                                "email": account.get("email"),
+                                "karman_id": account.get("karman_id"),
+                            })
+                            return result
+                        self.log("новый вход не подтверждён вендором (%s) — не оставляю его"
+                                 % why3)
+                    else:
+                        self.log("вход не поставился (%s)" % why2)
+                elif extend_first:
+                    pass
 
-            # 2) Получить свежий аккаунт.
-            ok, why, account = self.acquire()
-            self.log("получение аккаунта: %s" % why)
-            if not ok:
-                result.update({"ok": False, "action": "аккаунт не получен", "why": why})
+            # 2) ЗАПАСНОЙ ПУТЬ — продление текущего аккаунта (пул не тратим).
+            #    Но честно: claim может ничего не дать (дневной бонус уже забран),
+            #    поэтому после него — живая проверка текущего входа.
+            ok, why = self.extend()
+            self.log("продление текущего аккаунта: %s (%s)" % ("ок" if ok else "нет", why))
+            probe, why_probe = self.probe_current()
+            self.log("живая проверка текущего аккаунта: %s (%s)" % (probe, why_probe))
+            if probe == "ok":
+                result.update({"ok": True,
+                               "action": "продлён текущий аккаунт" if ok
+                               else "текущий аккаунт жив, дневной бонус уже забран",
+                               "why": why})
+                self._save_state(switched=False)
                 return result
-
-            # 3) Применить авторизацию (с бэкапом, бесшовно).
-            ok, why = self.apply(account)
-            self.log("применение входа: %s" % why)
-            if not ok:
-                result.update({"ok": False, "action": "вход не поставлен", "why": why})
-                return result
-
-            # 4) Проверить результат.
-            alive, why = self.verify()
-            self.log("проверка входа: %s" % why)
-            if not alive:
-                result.update({"ok": False, "action": "вход не подтверждён", "why": why})
-                return result
-
-            # 5) Бонусные очки нового аккаунта — чтобы сразу поехала работа.
-            try:
-                _ok, why = self.extend()
-                self.log("бонусные очки нового аккаунта: %s" % why)
-            except Exception:  # noqa: BLE001
-                pass
-
-            self._save_state(switched=True)
             result.update({
-                "ok": True, "action": "аккаунт заменён",
-                "why": "%s; вход подтверждён вендором" % (why or ""),
-                "email": account.get("email"), "karman_id": account.get("karman_id"),
+                "ok": False, "action": "лечение не удалось",
+                "why": ("свежий аккаунт: %s; продление: %s; проверка текущего: %s"
+                        % (fresh_why or "не получили", why, why_probe)),
             })
             return result
 
