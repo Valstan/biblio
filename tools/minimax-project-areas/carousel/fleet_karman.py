@@ -8,6 +8,26 @@
 нужен только для архивации, и токены разделов выданы не у всех проектов —
 поэтому опора флота — библиотечный канал и слитый PR.
 
+⚠️ **Промт КАРМАНА #1369: публикация задания по обслуживанию может СЛИТЬСЯ с
+прежней записью.** Правило пары КАРМАНА (`lib/prompts/pairing.ts`): заголовки
+делят хотя бы два общих слова по стему, запись свежая (окно 3 часа) — текст
+вливается в **прежнюю** запись, а новая не создаётся. В ответе `POST /api/prompts`
+тогда `merged=true`, а `id` — **прежний**. Для круга это молчание: id уже в
+списке «известных» у воркера ⇒ задание считается сделанным ⇒ проект не
+получает работу (живой случай 05.12: 16:10 — обслуживание trener, 16:18 —
+vMalmyzhe; нить проекта не запускалась ни разу).
+
+Лечение — **три** вещи, и все обязательны:
+
+  1. **Архив прежней записи раздела** (канал `/api/prompts/section`, токен
+     раздела у программы есть). Архивная запись не кандидат на слияние —
+     правило пары смотрит только живые записи.
+  2. **Уникальный заголовок** на каждую публикацию (дата и номер выпуска):
+     человек в корзине должен различать выпуски, а не видеть три одинаковых
+     «Обслуживание проекта X».
+  3. **Проверка `merged` в ответе**: `merged=true` — это не новая запись, а
+     слив в старую ⇒ задание **не выдано** (в круге это отказ публикации).
+
 Секреты — только из хранилища машины (`~/.brain_matrica/secrets.env`), никогда
 из репозитория и не из аргументов (D-038).
 """
@@ -15,6 +35,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -83,23 +105,140 @@ def read_section(section: str, archived: bool = False):
     return data, ""
 
 
-def publish(section: str, title: str, body: str):
-    """Положить промт в раздел корзины. Возвращает (id, ошибка)."""
+def publish(section: str, title: str, body: str) -> dict:
+    """Положить промт в раздел корзины.
+
+    Возвращает словарь: `id` (0 — не опубликован), `merged` (True — текст
+    **слит в прежнюю запись**, новая запись не создана), `error` (причина).
+
+    ⚠️ Промт КАРМАНА #1369: поле `merged` в ответе — это **не** деталь
+    оформления. `merged=true` означает, что новая запись **не создана**: сервис
+    влил текст в прежнюю (id остался прежним) ⇒ проект молча остался без
+    работы. Вызывающий обязан трактовать `merged=true` как **отказ**.
+    """
+    out = {"id": 0, "merged": False, "error": ""}
     data, err = _request("POST", "/api/prompts",
                           {"project": section, "title": title, "body": body})
     if data is None:
-        return 0, err
-    if isinstance(data, dict):
-        pid = data.get("id")
-        if pid:
-            return int(pid), ""
+        out["error"] = err
+        return out
+    if not isinstance(data, dict):
+        out["error"] = "ответ без данных"
+        return out
+    # ⚠️ merged читаем ПЕРВЫМ: при сливе id — прежний, и его легко принять за
+    # новую запись (именно так проект и молчал 05.12).
+    out["merged"] = bool(data.get("merged"))
+    pid = data.get("id")
+    if not pid:
         for key in ("prompt", "prompts"):
             item = data.get(key)
             if isinstance(item, dict) and item.get("id"):
-                return int(item["id"]), ""
+                pid = item["id"]
+                break
             if isinstance(item, list) and item and isinstance(item[0], dict):
-                return int(item[0].get("id") or 0), ""
-    return 0, "ответ без id"
+                pid = item[0].get("id")
+                break
+    try:
+        out["id"] = int(pid or 0)
+    except (TypeError, ValueError):
+        out["id"] = 0
+    if not out["id"]:
+        out["error"] = out["error"] or "ответ без id"
+    return out
+
+
+def section_secret_name(section: str) -> str:
+    """Имя секрета раздела: ``PROMPTS_TOKEN_<Раздел>`` (правило КАРМАНА).
+
+    Правило — **как у сервиса** (`lib/prompts/section-auth.ts`,
+    `sectionSecretName`): раздел в верхнем регистре, а всё, что не буква и не
+    цифра, ⇒ один ``_``. Своя копия правила, а не выдумка: подставить чужое
+    имя — значит положить токен не туда, и канал молча не откроется.
+
+        trener   → PROMPTS_TOKEN_TRENER
+        vMalmyzhe → PROMPTS_TOKEN_VMALMYZHE
+    """
+    cleaned = re.sub(r"[^A-Z0-9]+", "_", str(section or "").strip().upper())
+    return "PROMPTS_TOKEN_%s" % cleaned
+
+
+def section_token(section: str) -> str:
+    """Токен раздела из хранилища машины (пусто — токена нет).
+
+    ⚠️ Значение токена наружу не выходит: в журнал и в отчёт — только сам факт
+    («токен есть»/«токена нет»).
+    """
+    return str(secrets().get(section_secret_name(section)) or "").strip()
+
+
+#: Ответы сервиса на архив — человеческим языком.
+ARCHIVE_REASONS = {
+    400: "плохой id промта",
+    401: "токен не принят сервисом",
+    403: "токен не от того раздела",
+    404: "промта в разделе нет",
+    429: "сервис просит подождать",
+    503: "канал не настроен (секрет раздела не выдан комнате сервиса)",
+}
+
+
+def archive_prompt(section: str, prompt_id: int) -> tuple:
+    """Отправить промт раздела в архив (канал ``/api/prompts/section``).
+
+    Возвращает ``(сделано, причина)``. Причина — **человеческим языком**, когда
+    не сделано: молчание здесь означало бы, что запись будет висеть в корзине
+    вечно (живой случай 05.12: 25 выполненных записей в корзине).
+
+    ⚠️ Архив — это «сделано» (§16.1 канала раздела): проект архивирует промт
+    **после выполнения** задания, а не «взял в работу».
+    """
+    token = section_token(section)
+    if not token:
+        return False, ("токена раздела %s нет (файл %s)"
+                       % (section_secret_name(section), SECRETS_FILE))
+    base = (secrets().get("PROMPTS_URL") or "").rstrip("/")
+    if not base:
+        return False, "адрес сервиса не задан (PROMPTS_URL)"
+    body = json.dumps({"project": section, "id": int(prompt_id),
+                       "archived": True}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(base + "/api/prompts/section", data=body,
+                                 method="POST")
+    req.add_header("Authorization", "Bearer " + token)
+    req.add_header("Accept", "application/json")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with _opener().open(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            if resp.status != 200:
+                return False, "HTTP %s%s" % (resp.status,
+                                            ARCHIVE_REASONS.get(resp.status, ""))
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = {}
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                return False, str(payload.get("error") or "канал не принял архив")
+            return True, ""
+    except urllib.error.HTTPError as exc:
+        return False, "HTTP %s%s" % (exc.code, ARCHIVE_REASONS.get(exc.code, ""))
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def maintenance_title(section: str, seq: int = 0, now: float = 0.0) -> str:
+    """Заголовок задания по обслуживанию — **уникальный** на каждый выпуск.
+
+    ⚠️ Промт КАРМАНА #1369: одинаковые заголовки («Обслуживание проекта X:
+    безопасный рефакторинг без деградации функций») в корзине неразличимы, а
+    правило пары КАРМАНА по ним и склеивает выпуски. Дата и номер выпуска в
+    заголовке делают каждый выпуск видимым человеком; **само склеивание**
+    закрывает архив прежней записи (`archive_prompt`), а `merged` в ответе —
+    последняя проверка.
+    """
+    stamp = time.strftime("%Y-%m-%d", time.localtime(now or time.time()))
+    return ("Обслуживание проекта %s: безопасный рефакторинг без деградации функций "
+            "(выпуск %s, №%d)" % (section, stamp, int(seq or 0)))
+
 
 
 def maintenance_prompt(section: str, title: str, repo: str, clone: str,
