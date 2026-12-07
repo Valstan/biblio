@@ -50,6 +50,21 @@ def snapshot(root: pathlib.Path) -> dict:
     return out
 
 
+def fill_bridge(rollout, program: pathlib.Path) -> list[str]:
+    """Положить мост программы на место — как в эталоне (файлы из master).
+
+    ⚠️ Мост установленной программы — вторая половина боевого места
+    (живой случай 07.12, промт КАРМАНА #1409): надзиратель демонов и
+    правдивый отчёт о падении живут в `bridge/`, а не в папке демонов.
+    """
+    bridge_dir = program / "app" / "bridge"
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    names = rollout.bridge_names("origin/master")
+    for name in names:
+        (bridge_dir / name).write_bytes(rollout.bridge_file(name, "origin/master"))
+    return names
+
+
 def main() -> int:
     failures: list[str] = []
 
@@ -63,7 +78,8 @@ def main() -> int:
     # ── 1) сверка вообще есть ──────────────────────────────────────────────
     print("1) сверка боевого места есть и ничего не пишет")
     missing = [fname for fname in ("check_live", "live_drift", "live_delivery",
-                                   "live_transfer", "print_live_check")
+                                   "live_transfer", "print_live_check",
+                                   "bridge_drift", "bridge_names", "bridge_file")
                if not hasattr(rollout, fname)]
     for fname in missing:
         check(False, "в minigen_rollout.py нет функции %s" % fname)
@@ -184,6 +200,9 @@ def main() -> int:
             path = live / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(blob)
+        # ⚠️ Мост установленной программы — тоже боевое место (07.12, #1409):
+        # без него «совпадает» не значит «правка на месте».
+        fill_bridge(rollout, program)
         # Боевое место отстало: ядро без `stdin_text`.
         (live / "minigen_core.py").write_bytes(repo_core.replace(b"stdin_text",
                                                                 b"prompt_text"))
@@ -265,6 +284,97 @@ def main() -> int:
         check(rc2 == 0,
               "--check вернул код %s, а место совпадает (ждали 0): %s"
               % (rc2, out2.getvalue()))
+
+    # ── 6) сверка видит расхождение МОСТА программы ───────────────────────
+    print("6) сверка видит расхождение моста установленной программы")
+    with tempfile.TemporaryDirectory() as tmp:
+        live = pathlib.Path(tmp) / "bin"
+        program = pathlib.Path(tmp) / "program"
+        source = pathlib.Path(tmp) / "source"
+        program.mkdir(parents=True, exist_ok=True)
+        source.mkdir(parents=True, exist_ok=True)
+        for name, blob in master.items():
+            path = live / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+        names = fill_bridge(rollout, program)
+        check(bool(names), "в эталоне не найдено файлов моста программы")
+        watcher = "minigen_daemons.py"
+        check(watcher in names,
+              "в мосте программы нет надзирателя демонов: %s" % names)
+
+        # Папка демонов совпадает с эталоном, а мост — нет.
+        drift = rollout.bridge_drift("origin/master", program / "app" / "bridge")
+        states = {item["name"]: item["state"] for item in drift}
+        check(all(item["state"] == "такой же" for item in drift),
+              "свежий мост назван отставшим: %s"
+              % [i for i in drift if i["state"] != "такой же"])
+
+        bridge_dir = program / "app" / "bridge"
+        (bridge_dir / watcher).write_bytes(
+            (bridge_dir / watcher).read_bytes()
+            + "# правка не доехала\n".encode("utf-8"))
+        drift2 = rollout.bridge_drift("origin/master", bridge_dir)
+        states2 = {item["name"]: item["state"] for item in drift2}
+        check(states2.get(watcher) == "отстаёт",
+              "изменённый файл моста не назван отставшим: %s"
+              % states2.get(watcher))
+
+        # Пропавший файл моста — тоже расхождение.
+        (bridge_dir / watcher).unlink()
+        drift3 = rollout.bridge_drift("origin/master", bridge_dir)
+        states3 = {item["name"]: item["state"] for item in drift3}
+        check(states3.get(watcher) == "нет",
+              "потерянный файл моста не назван потерянным: %s"
+              % states3.get(watcher))
+
+        # Проверка целиком: папка демонов совпадает, мост отстал ⇒ сверка
+        # говорит «отстаёт» и возвращает 1 (живой случай 07.12).
+        fill_bridge(rollout, program)
+        (bridge_dir / watcher).write_bytes(
+            (bridge_dir / watcher).read_bytes()
+            + "# правка не доехала\n".encode("utf-8"))
+        old_bin = rollout.BIN
+        old_root = rollout.PROGRAM_ROOT
+        old_src = rollout.PROGRAM_SRC
+        old_ref = rollout.own_ref
+        old_master = rollout.master_file
+        old_target = rollout.target_hash
+        old_bundle = rollout.built_commit
+        old_resolve = rollout.resolve_hash
+        rollout.BIN = live
+        rollout.PROGRAM_ROOT = program
+        rollout.PROGRAM_SRC = source
+        rollout.own_ref = lambda repo: "origin/master"
+        rollout.master_file = lambda name, ref="origin/master": master[name]
+        rollout.target_hash = lambda ref="origin/master": "deadbeef"
+        rollout.built_commit = lambda *a, **k: ""
+        rollout.resolve_hash = lambda rev: ""
+        out = io.StringIO()
+        argv = sys.argv
+        try:
+            sys.argv = ["minigen_rollout.py", "--check"]
+            with contextlib.redirect_stdout(out):
+                rc = rollout.main()
+        finally:
+            sys.argv = argv
+            rollout.BIN = old_bin
+            rollout.PROGRAM_ROOT = old_root
+            rollout.PROGRAM_SRC = old_src
+            rollout.own_ref = old_ref
+            rollout.master_file = old_master
+            rollout.target_hash = old_target
+            rollout.built_commit = old_bundle
+            rollout.resolve_hash = old_resolve
+        text = out.getvalue()
+        check(rc == 1,
+              "--check вернул код %s, а мост отстал (ждали 1): %s" % (rc, text))
+        check("мост программы" in text,
+              "--check не сказал про мост программы: %s" % text)
+        check(watcher in text,
+              "--check не назвал отставший файл моста: %s" % text)
+        check("пересобрать" in text,
+              "--check не подсказал, что мост пересобирают: %s" % text)
 
     if failures:
         print("❌ приёмка сверки боевого места: FAIL (%d)" % len(failures))
