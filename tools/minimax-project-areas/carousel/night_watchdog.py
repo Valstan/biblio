@@ -66,20 +66,29 @@ RETRY_COOLDOWN_S = 300.0
 #: что считает каркас (`Path(SCRIPT_PATH).stem` ⇒ `minigen-night-carousel`),
 #: иначе замок смотрителя и замок режима «--watch» — разные файлы, и две
 #: копии полосы пройдут мимо друг друга.
-LANES = (
-    {"slug": "minigen-night-carousel",
-     "name": "полоса «МиниГена»",
-     "script": "minigen-night-carousel.py",
-     "match": "minigen-night-carousel"},
-    {"slug": "sarafan-night-carousel",
-     "name": "полоса «Сарафана»",
-     "script": "sarafan-night-carousel.py",
-     "match": "sarafan-night-carousel"},
-    {"slug": "matrica-night-carousel",
-     "name": "полоса «Матрицы РМЗ»",
-     "script": "matrica-night-carousel.py",
-     "match": "matrica-night-carousel"},
-)
+#:
+#: ⚠️ ПОЛОСЫ ОТКЛЮЧЕНЫ (решение владельца 08.12.2026).
+#:
+#: Решение владельца: ВСЕ старые ночные карусели (`minigen-night-carousel.py`,
+#: `sarafan-night-carousel.py`, `matrica-night-carousel.py`) и сам сторож
+#: `night_watchdog.py` отключены. Круглосуточной работой сессий теперь
+#: руководит Bunny (помощник владельца) — отдельные ночные полосы больше не
+#: нужны.
+#:
+#: Почему именно здесь: полосы создают посторонние рабочие области
+#: `p-<slug>` (каркас `area_dir()` ⇒ `AREAS_ROOT / ("p-" + slug)`), а `mcode exec`
+#: с `MINIMAX_DATA_DIR` сам создаёт каталог области ⇒ как только полоса
+#: доходила до успешного старта, появлялись `p-minigen`, `p-matricarmz2`,
+#: `p-matricarmz3`, `p-sarafan`. Новая единственная обычная рабочая область —
+#: десктоп MiniMax Code по умолчанию (`C:\Users\valstan\.minimax`).
+#:
+#: Что осталось работать: лечащий демон (`DAEMONS` ниже) — его смотритель
+#: по-прежнему поднимает, когда программа «МиниГен» остановлена.
+#:
+#: Как вернуть: вернуть три записи ниже (бэкап рядом: `*.bak-20261208-223136`).
+#: Второй замок — файл `NIGHT_CAROUSELS_DISABLED` рядом с полосами: пока он
+#: лежит, полосы не стартуют ни демоном, ни смотрителем, ни `--once`.
+LANES = ()
 
 #: Демоны, за которыми смотрит смотритель (заказ владельца 07.12.2026).
 #:

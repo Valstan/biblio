@@ -49,7 +49,11 @@ CLAIM_TTL_SEC = 900
 LOCK_STALE_SEC = 60
 
 #: Состояние смены Мозга — там видно, ждёт ли заявка оператора.
-SHIFT_STATE = Path.home() / ".minimax-areas" / "p-brain2" / "night-mode.json"
+#: ⚠️ 08.12.2026: путь изменён вместе с `night_mode.py` — область `p-brain2`
+#: снесена, состояние смены живёт в `%LOCALAPPDATA%\bunny-autopilot\`.
+SHIFT_STATE = (Path(os.environ.get("LOCALAPPDATA",
+                                   str(Path.home() / "AppData" / "Local")))
+               / "bunny-autopilot" / "night-mode.json")
 
 
 def operator_request_pending() -> bool:
