@@ -110,6 +110,20 @@ SWITCH_LOCK_FILE = "minimax-account-switch.lock"
 LITE_STATE_FILE = "minigen-lite-state.json"
 #: Журнал лайт-версии.
 LITE_LOG_FILE = "minigen-lite.log"
+#: Отдельный журнал **критических** событий — его читает панель.
+#:
+#: ⚠️ Файл основного журнала урезать нельзя (в нём вся история), поэтому
+#: оператору показываем отдельный список важного, а промежуточные состояния
+#: («лечить нечего», «кулдаун»…) остаются только в основном файле.
+LITE_CRITICAL_LOG_FILE = "minigen-lite-critical.log"
+#: Окно «недавно упавшие ходы», за которым идём к вендору (миллисекунды).
+#:
+#: ⚠️ Живой случай 07.12.2026: с 16:44 до 17:08 квота M3.1-Flash была
+#: исчерпана, задачи падали с 50110, а лайт писал «свежих отказов по очкам
+#: нет» — потому что в базе рантайма отказ провайдера попадает в
+#: `local_runtime_sessions.error_code` только когда сессия **закончилась**
+#: ошибкой. Живая сессия держит error_code пустым.
+FAILED_TURN_WINDOW_MS = 15 * 60 * 1000
 
 #: Сколько секунд лок считается живым (зависший — снимается по времени).
 LOCK_STALE_SEC = 180
@@ -130,6 +144,51 @@ QUOTA_PATTERNS = re.compile(
     re.IGNORECASE)
 #: Таймаут живой проверки аккаунта (секунды).
 PROBE_TIMEOUT = 30
+
+# ─────────────────────────────────────────── главный десктоп MiniMax Code
+
+#: Программа десктопа MiniMax Code (профиль по умолчанию).
+#:
+#: ⚠️ Путь — тот же, что у ярлыков владельца («MiniMax Code» на рабочем столе
+#: и в «Пуск»): `%LOCALAPPDATA%\Programs\MiniMax Code\MiniMax Code.exe`
+#: **без аргументов**, рабочий каталог — каталог программы. Запуск с аргументом
+#: открыл бы чужую рабочую папку, поэтому лайт-версия запускает ровно то, что
+#: запускает владелец.
+#:
+#: ⚠️ Путь **не зашит**: он собирается из `%LOCALAPPDATA%` (у каждого
+#: пользователя свой каталог), а переопределяется переменной `MINIGEN_DESKTOP_EXE`
+#: (в публичном репозитории машинные пути не хранятся — D-038).
+DESKTOP_EXE = Path(os.environ.get(
+    "MINIGEN_DESKTOP_EXE",
+    str(Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Programs"
+        / "MiniMax Code" / "MiniMax Code.exe")))
+#: Каталог данных приложения (где лежит «метка сессии» — см. ниже).
+DESKTOP_USER_DATA = Path(os.environ.get("APPDATA", "")) / "MiniMax Agent"
+#: Каталог «моста программы» (`bin`) — там лежит `minimax-autheal.py` (демон
+#: полной версии, с которым лайт-версия разводится по маркеру).
+#:
+#: ⚠️ Путь **не зашит**: берётся из `MINIGEN_BIN`, по умолчанию —
+#: `%USERPROFILE%\bin` (в публичном репозитории машинные пути не хранятся,
+#: D-038).
+BIN_DIR = Path(os.environ.get("MINIGEN_BIN", str(Path.home() / "bin")))
+#: **Метка сессии** приложения: `crash-evidence-session.json`.
+#:
+#: ⚠️ Приложение пишет её при старте и **удаляет**, когда начинается штатный
+#: выход (см. `CrashEvidence.recordQuitStarted` в `app.asar`). Значит:
+#:
+#:   * метки **нет**, процесса нет ⇒ выход был **штатным** ⇒ владелец закрыл
+#:     десктоп сам ⇒ поднимать его нельзя (иначе лайт воскрешает закрытое
+#:     окно — ровно то, за что владелец ругал полную версию 18.11);
+#:   * метка **есть**, процесса нет ⇒ прошлый раз десктоп **упал или его убили**
+#:     ⇒ поднять можно.
+DESKTOP_SESSION_MARKER = DESKTOP_USER_DATA / "crash-evidence-session.json"
+#: Сколько ждём готовности десктопа после запуска (секунды).
+DESKTOP_READY_TIMEOUT_SEC = 120
+#: Пауза между попытками поднять десктоп (секунды) — без неё был бы цикл.
+DESKTOP_RAISE_COOLDOWN_SEC = 600
+
+#: Файл-лок службы лайт-версии: **один** экземпляр на машину.
+DAEMON_LOCK_FILE = "minigen-lite-daemon.lock"
 
 #: Куда искать `minimax-switch.py` — единственную реализацию механики входа.
 _SWITCH_HINTS = (
@@ -191,6 +250,129 @@ def load_switch(path: Path | str | None = None) -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+# ───────────────────────────────────────────────────────── журнал: что видит оператор
+
+class JournalFilter:
+    """Решает, что показывать оператору, а что — промежуточное состояние.
+
+    Заказ владельца (07.12.2026, 17:13): «в журнале, который видит оператор,
+    оставить только критические события» — списание очков, смена аккаунта,
+    серьёзные ошибки и значимые действия. Промежуточные состояния («итог:
+    лечить нечего…», «кулдаун: …», повторы «состояние жив») в панели **не**
+    показываются.
+
+    ⚠️ Файл основного журнала при этом **не урезается**: промежуточные строки
+    остаются в `minigen-lite.log` и в общей истории — фильтр работает только
+    на пути к панели.
+
+    Повтор одного и того же «устойчивого» сообщения (например, «уступка: …»
+    каждую минуту) в панели показывается **один раз**: дальше это шум.
+    """
+
+    #: События, которые оператор обязан видеть.
+    CRITICAL = (
+        "отказ по очкам",          # списали очки
+        "очки кончились",
+        "аккаунт заменён",         # активировали новый аккаунт
+        "новый аккаунт",
+        "получение свежего аккаунта",
+        "применение входа",
+        "проверка входа вендором",
+        "бонусные очки",
+        "продлён текущий аккаунт",
+        "текущий аккаунт жив",
+        "лечение не удалось",
+        "ошибка обслуживания",
+        "ошибка прохода",
+        "вход не поставился",
+        "не подтверждён вендором",
+        "вход не жив",
+        "нет входа",
+        "состояние входа: нет",
+        "обслуживание включено",
+        "обслуживание выключено",
+        "служба лайт-версии запущена",
+        "маркер владельца ротации",
+        "забрала ротацию",
+        "маркер вернули",
+        "уступка",                  # сработала защита (развод с полной версией)
+        "проба",                    # ручная диагностика
+        "живая проверка",
+        "сработала защита",
+    )
+    #: Устойчивые сообщения: показываем **первый** раз, дальше — шум.
+    ONCE = (
+        "уступка",
+        "маркер вернули",
+        "маркер владельца ротации",
+        "служба лайт-версии запущена",
+    )
+
+    def __init__(self) -> None:
+        self._seen: set[str] = set()
+
+    @staticmethod
+    def key(msg: str) -> str:
+        """Ключ повтора: текст без метки времени, обрезанный."""
+        text = str(msg or "")
+        if text.startswith("["):
+            text = text.split("]", 1)[-1].strip()
+        return text[:160]
+
+    def classify(self, msg: str) -> str:
+        """`critical` — показывать оператору; `routine` — промежуточное."""
+        low = str(msg or "").lower()
+        if not any(mark in low for mark in self.CRITICAL):
+            return "routine"
+        if any(mark in low for mark in self.ONCE):
+            k = self.key(msg)
+            if k in self._seen:
+                return "routine"
+            self._seen.add(k)
+        return "critical"
+
+
+def append_journal(msg: str, state_dir: Path | None = None,
+                   journal_filter: JournalFilter | None = None) -> bool:
+    """Записать строку в журнал лайт-версии.
+
+    Пишем **всегда** в основной файл (`minigen-lite.log` — он не урезается),
+    а критические события — ещё и в отдельный файл `minigen-lite-critical.log`,
+    который читает панель.
+
+    Возвращает `True`, если строка критическая.
+    """
+    stamp = _fmt_ms(int(time.time() * 1000))
+    line = "[%s] %s" % (stamp, msg)
+    folder = Path(state_dir) if state_dir else STATE_DIR
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / LITE_LOG_FILE).open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+    critical = journal_filter.classify(msg) == "critical" if journal_filter else False
+    if critical:
+        try:
+            with (folder / LITE_CRITICAL_LOG_FILE).open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+    return critical
+
+
+def read_critical_journal(state_dir: Path | None = None, limit: int = 30) -> list[str]:
+    """Последние `limit` критических записей — для панели."""
+    folder = Path(state_dir) if state_dir else STATE_DIR
+    path = folder / LITE_CRITICAL_LOG_FILE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return lines[-max(1, int(limit)):]
 
 
 # ────────────────────────────────────────────────────────── мелкие помощники
@@ -440,7 +622,7 @@ class LiteCore:
                     continue
                 cands.append((ts, "фоновая задача упала по очкам (%s)" % err[:40], ""))
             if not cands:
-                return None
+                return self._detect_live_exhaustion()
             cands.sort(reverse=True)
             at, why, sid = cands[0]
             return {"at_ms": at, "why": why, "session": sid}
@@ -448,6 +630,57 @@ class LiteCore:
             return None
         finally:
             con.close()
+
+    # ── живой детектор отказа (то, чего не видно по базе) ─────────────────
+
+    def _recent_failed_turns(self, since_ms: int) -> int:
+        """Сколько ходов упало с момента `since_ms` — дешёвый признак «что-то сломалось»."""
+        db = self._runtime_db()
+        if not db.is_file():
+            return 0
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
+        except sqlite3.Error:
+            return 0
+        try:
+            row = con.execute(
+                "select count(*) from local_runtime_turn_ingress "
+                "where status = 'failed' and coalesce(completed_at_ms, accepted_at_ms) >= ?",
+                (int(since_ms),)).fetchone()
+            return int(row[0] or 0) if row else 0
+        except sqlite3.Error:
+            return 0
+        finally:
+            con.close()
+
+    def _detect_live_exhaustion(self) -> dict | None:
+        """Отказ по очкам, который виден **прямо сейчас**.
+
+        ⚠️ **Почему это нужно** (живой случай 07.12.2026, 16:44–17:08): в базе
+        рантайма отказ провайдера попадает в `local_runtime_sessions.error_code`
+        только когда сессия **закончилась** ошибкой. Живая сессия, чей ход упал
+        по очкам, держит `error_code` пустым ⇒ по базе «свежих отказов» не видно,
+        хотя квота кончилась (задачи падали с 50110, а лайт писал «свежих
+        отказов по очкам нет»).
+
+        Поэтому: **дешёвый признак** (недавно упавшие ходы в
+        `local_runtime_turn_ingress`) + **живая проба вендора**
+        (`probe_current()`: один запрос `POST /messages`, `max_tokens=1`).
+        Ответ вендора — единственный честный источник «очки кончились сейчас»:
+        панель вендора показывает дневной **грант**, а не остаток.
+
+        ⚠️ `unknown` (сеть/429) и `invalid` (401/403) — это **не** «кончились
+        очки»: ложный отказ лечится сменой аккаунта, а это жжёт пул.
+        """
+        since = int(time.time() * 1000) - FAILED_TURN_WINDOW_MS
+        if not self._recent_failed_turns(since):
+            return None
+        verdict, why = self.probe_current()
+        if verdict != "exhausted":
+            return None
+        return {"at_ms": int(time.time() * 1000),
+                "why": "вендор отказал по очкам сейчас: %s" % why,
+                "session": ""}
 
     # ── проверка ─────────────────────────────────────────────────────────────
 
@@ -767,9 +1000,13 @@ class LiteCore:
             state = self.read_state()
             hit = self.detect_exhaustion()
             if not force and not hit:
-                result["action"] = "лечить нечего"
-                result["why"] = ("свежих отказов по очкам нет; аккаунт %s, состояние %s"
-                                 % (state.get("email") or "—", state.get("state")))
+                # ⚠️ «Лечить нечего» — это **успешный** проход, а не сбой: отказа
+                #    по очкам нет, аккаунт жив. Раньше здесь стояло `ok=False`, и
+                #    окно (GUI) считало это ошибкой — индикатор горел «ошибка»
+                #    часами, пока всё было живо (живой случай 07.12.2026).
+                result.update({"ok": True, "action": "лечить нечего",
+                               "why": ("свежих отказов по очкам нет; аккаунт %s, состояние %s"
+                                       % (state.get("email") or "—", state.get("state")))})
                 return result
             if hit:
                 result["why"] = "%s (%s)" % (hit["why"], _fmt_ms(hit["at_ms"]))
@@ -841,6 +1078,72 @@ class LiteCore:
         except (OSError, ValueError):
             return {}
 
+    # ── лок экземпляра: один процесс — один файл-лок ─────────────────────
+
+    def instance_lock_path(self, name: str) -> Path:
+        """Путь файла-лока экземпляра (служба / окно)."""
+        return self.state_dir / ("minigen-lite-%s.lock" % name)
+
+    def acquire_instance_lock(self, name: str) -> tuple[bool, str]:
+        """Взять лок экземпляра. Возвращает `(взяли, пояснение)`.
+
+        ⚠️ **Защита от второго экземпляра** (заказ владельца 08.12: «второй
+        экземпляр не поднимается, если служба уже жива»). Развод по маркеру
+        (`may_act`) не мешает **процессу** подняться — только запрещает ему
+        трогать вход. Лок закрывает и процесс: второй экземпляр честно уходит.
+
+        ⚠️ Мёртвый владелец (пал без отписки) ⇒ лок **забирается**: иначе после
+        падения службы её нельзя было бы поднять снова.
+        """
+        path = self.instance_lock_path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, json.dumps({"pid": os.getpid(),
+                                             "at": time.time()}).encode("utf-8"))
+                finally:
+                    os.close(fd)
+                return True, "лок взят"
+            except FileExistsError:
+                holder = 0
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    holder = int(data.get("pid") or 0)
+                except (OSError, ValueError):
+                    holder = 0
+                if holder and holder != os.getpid() and _pid_alive(holder):
+                    return False, ("экземпляр уже работает (pid %d) — второй не "
+                                   "поднимаю" % holder)
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+        return False, "лок занят"
+
+    def release_instance_lock(self, name: str) -> None:
+        """Отпустить лок экземпляра (при выходе)."""
+        try:
+            self.instance_lock_path(name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def record_desktop_pid(self, pids: list[int]) -> None:
+        """Запомнить pid главного десктопа (для состояния и отчёта)."""
+        data = self.load_state()
+        if not pids:
+            data.pop("desktop_pid", None)
+        else:
+            data["desktop_pid"] = pids[0]
+        data["desktop_seen_at_ms"] = int(time.time() * 1000)
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            self.state_path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                                       encoding="utf-8")
+        except OSError:
+            pass
+
     def _save_state(self, switched: bool = False) -> None:
         data = self.load_state()
         data["pid"] = os.getpid()
@@ -893,20 +1196,43 @@ class LiteCore:
         except OSError:
             pass
 
-    def clear_owner(self) -> None:
-        """Снять свой маркер (файл не удаляем — «ничего не удаляем»: пишем full).
+    def clear_owner(self, reason: str = "off") -> dict:
+        """Отпустить маркер ротации — **не мёртвому владельцу**.
 
-        ⚠️ PID в маркере **не пишем**: «full» без живого владельца — это обычное
-        состояние по умолчанию (ротацией ведёт полная версия). Если бы мы
-        оставили свой pid, то выключенная лайт-версия выглядела бы «живым
-        владельцем full» и удерживала бы маркер.
+        ⚠️ Живой случай 07.12.2026, 17:31:52: окно лайт-версии закрыли, и оно
+        отдало маркер «полной версии» (`owner=full`, pid=0) — а демона полной
+        версии на машине нет ⇒ ротацией не владел **никто**: главный десктоп
+        остался без присмотра, и при списании очков никто не подменил бы
+        аккаунт. Поэтому маркер отпускаем по-разному:
+
+        * `reason="closed"` — окно закрыли (это **не** решение владельца): если
+          полной версии нет, маркер остаётся **лайтом без живого pid** ⇒ по
+          общему контракту («мёртвый владелец ⇒ маркер считается пустым»)
+          ротацию заберёт служба лайт-версии, если она жива;
+        * `reason="off"` — владелец нажал «Выключить обслуживание»: маркер
+          отдаётся полной версии (с её живым pid, если она жива), иначе пишем
+          правду — «ротацией не владеет никто».
+
+        Возвращает, что именно записали: `{"owner", "pid", "note"}`.
         """
+        full_pid = self._full_owner_pid()
+        if full_pid:
+            owner, pid = "full", full_pid
+            note = "обслуживание вернули полной версии (pid %d)" % full_pid
+        elif str(reason) == "closed":
+            owner, pid = "lite", 0
+            note = ("окно лайт-версии закрыто; полная версия не запущена — "
+                    "ротацию заберёт служба лайт-версии")
+        else:
+            owner, pid = "full", 0
+            note = ("обслуживание лайт-версии выключено; полная версия не "
+                    "запущена — ротацией не владеет никто")
         data = {
-            "owner": "full",
-            "pid": 0,
+            "owner": owner,
+            "pid": int(pid),
             "since_ms": int(time.time() * 1000),
             "profile": str(self.profile_dir),
-            "note": "лайт-версия выключена — ротацией владеет полная версия",
+            "note": note,
         }
         try:
             self.owner_path.parent.mkdir(parents=True, exist_ok=True)
@@ -914,6 +1240,19 @@ class LiteCore:
                                        encoding="utf-8")
         except OSError:
             pass
+        return {"owner": owner, "pid": int(pid), "note": note}
+
+    def _full_owner_pid(self) -> int:
+        """pid **живого** демона авто-лечения полной версии (0 — его нет).
+
+        ⚠️ Нужен, чтобы отдавать маркер только живым владельцам: маркер с
+        мёртвым владельцем («full», pid=0) — это ровно тот случай, из-за
+        которого 07.12.2026 ротацией не владел никто.
+        """
+        for pid in self._autheal_pids():
+            if _pid_alive(pid):
+                return int(pid)
+        return 0
 
     def full_version_running(self) -> bool:
         """Жив ли демон авто-лечения основной версии.
@@ -940,6 +1279,208 @@ class LiteCore:
             return []
         return [line.strip() for line in (out.stdout or "").splitlines() if line.strip()]
 
+    def _autheal_pids(self) -> list[int]:
+        """pid живых демонов авто-лечения полной версии.
+
+        ⚠️ Нужны, чтобы отдавать маркер **живому** владельцу: по одному пути
+        к скрипту («minimax-autheal.py») живого процесса не отличить.
+        """
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+              "Where-Object { $_.CommandLine -match 'minimax-autheal' } | "
+              "ForEach-Object { $_.ProcessId }")
+        return self._pids_by_command(ps)
+
+    def lite_daemon_pids(self) -> list[int]:
+        """pid живых служб лайт-версии (`minigen_lite_daemon.py`).
+
+        ⚠️ Сторож окна пользуется этим: если служба жива, а в маркере pid
+        умершего процесса, значит служба вот-вот заберёт маркер сама ⇒
+        второй экземпляр поднимать нельзя (две копии сожгли бы два аккаунта
+        из пула).
+        """
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+              "Where-Object { $_.CommandLine -match 'minigen_lite_daemon' } | "
+              "ForEach-Object { $_.ProcessId }")
+        return self._pids_by_command(ps)
+
+    def lite_gui_pids(self) -> list[int]:
+        """pid живых **окон** лайт-версии (`minigen_lite_gui`).
+
+        ⚠️ Нужно автозапуску: если окно уже открыто, второй экземпляр не
+        поднимаем (иначе у владельца будет два окна, а развод по маркеру
+        заставит одно из них уступать второму).
+        """
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+              "Where-Object { $_.CommandLine -match 'minigen_lite_gui' } | "
+              "ForEach-Object { $_.ProcessId }")
+        return self._pids_by_command(ps)
+
+    # ── главный десктоп MiniMax Code ───────────────────────────────────────
+
+    def desktop_pids(self) -> list[int]:
+        """pid живых процессов **главного** десктопа MiniMax Code.
+
+        ⚠️ Главный десктоп отличается от «областей» тем, что запускается **без**
+        `--user-data-dir` в `.minimax-areas` (области запускаются с ним). Поэтому
+        отсекаем области — иначе «подъём десктопа» поднял бы чужую область.
+
+        Дети десктопа (renderer/gpu/crashpad) — тоже его процессы; для решения
+        «жив ли десктоп» они не мешают.
+        """
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name='MiniMax Code.exe'\" | "
+              "Where-Object { $_.CommandLine -and $_.CommandLine -notmatch 'minimax-areas' } | "
+              "ForEach-Object { $_.ProcessId }")
+        return self._pids_by_command(ps)
+
+    def desktop_running(self) -> bool:
+        """Жив ли главный десктоп MiniMax Code."""
+        return bool(self.desktop_pids())
+
+    def desktop_unclean_exit(self) -> bool:
+        """Был ли прошлый выход десктопа **нештатным** (упал или его убили)?
+
+        ⚠️ Приложение пишет метку сессии при старте и **удаляет** её, когда
+        начинается штатный выход (см. `CrashEvidence.recordQuitStarted` в
+        `app.asar`). Значит:
+
+        * метка **есть**, процесса нет ⇒ прошлый раз десктоп **упал или его
+          убили** ⇒ его можно поднять;
+        * метки **нет**, процесса нет ⇒ владелец закрыл десктоп **сам** ⇒
+          поднимать его нельзя (не воскрешаем закрытое окно).
+
+        ⚠️ На живом случае 08.12.2026 метка лежала при живом десктопе (00:35:52
+        — момент старта приложения) ⇒ наличие метки при **живом** процессе
+        ничего не значит; важна она только вместе с фактом «процесса нет».
+        """
+        try:
+            return DESKTOP_SESSION_MARKER.is_file()
+        except OSError:
+            return False
+
+    def desktop_state(self) -> dict:
+        """Сводка по десктопу: жив ли, закрыт ли штатно."""
+        pids = self.desktop_pids()
+        marker = self.desktop_unclean_exit()
+        alive = bool(pids)
+        return {
+            "alive": alive,
+            "pids": pids,
+            "marker": marker,
+            "exe": str(DESKTOP_EXE),
+            "closed_cleanly": (not alive) and (not marker),
+        }
+
+    def desktop_ready(self) -> bool:
+        """Готов ли десктоп к работе (процесс жив и профиль аутентифицирован).
+
+        ⚠️ «Процесс появился» ≠ «десктоп готов»: приложение поднимает рантайм
+        десятки секунд (живой случай 08.12: `sqlite-ready` — 28 с). Готовность
+        читаем из `auth-state.json` — это локальный файл, без запроса к вендору.
+        """
+        if not self.desktop_running():
+            return False
+        try:
+            app = self.switch.read_app_state(self.profile_dir)
+        except Exception:  # noqa: BLE001 — не готов ⇒ подождём
+            return False
+        return str(app.get("status") or "") == "authenticated"
+
+    def start_desktop(self) -> tuple[bool, str]:
+        """Запустить главный десктоп MiniMax Code — **штатным способом**.
+
+        Возвращает `(запущен, пояснение)`.
+
+        ⚠️ Запускаем ровно то, что запускает владелец (ярлык «MiniMax Code»):
+        сам `.exe` **без аргументов**, рабочий каталог — каталог программы. Никаких
+        `--user-data-dir`: это подняло бы область вместо главного десктопа.
+
+        ⚠️ Ждём **готовности**: приложение поднимает рантайм десятки секунд
+        (живой случай 08.12: `sqlite-ready` — 28 с), поэтому «процесс появился»
+        ещё не значит «десктоп готов».
+        """
+        if self.desktop_running():
+            return True, "десктоп уже работает"
+        if not DESKTOP_EXE.is_file():
+            return False, "не найден %s" % DESKTOP_EXE
+        try:
+            subprocess.Popen(
+                [str(DESKTOP_EXE)],
+                cwd=str(DESKTOP_EXE.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=(getattr(subprocess, "DETACHED_PROCESS", 0)
+                               | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)),
+            )
+        except Exception as exc:  # noqa: BLE001 — не удалось, работаем дальше
+            return False, "запуск десктопа не удался: %s: %s" % (type(exc).__name__, exc)
+        deadline = time.time() + DESKTOP_READY_TIMEOUT_SEC
+        while time.time() < deadline:
+            if self.desktop_ready():
+                return True, "десктоп запущен и готов"
+            time.sleep(2)
+        if self.desktop_running():
+            return True, "десктоп запущен (готовность не подтвердилась)"
+        return False, "десктоп не поднялся за %d с" % DESKTOP_READY_TIMEOUT_SEC
+
+    def ensure_desktop(self, force: bool = False) -> tuple[bool, str]:
+        """Поднять десктоп, если он не запущен — **один раз и не в цикле**.
+
+        Возвращает `(поднят/нечего делать, пояснение)`.
+
+        ⚠️ **Правило «не воскрешать закрытое окно»** (заказ владельца 08.12):
+        десктоп поднимается, только если прошлый раз он был убит или упал
+        (метка сессии на месте). Если владелец закрыл его сам (метки нет) — не
+        поднимаем.
+
+        ⚠️ **Один раз**: после подъёма пишем метку времени в состояние и не
+        пробуем снова, пока не пройдёт `DESKTOP_RAISE_COOLDOWN_SEC` — иначе
+        выходит цикл «упал → подняли → упал → подняли».
+
+        `force=True` — поднять безусловно (так поднимает владелец вручную).
+        """
+        state = self.load_state()
+        last = int(state.get("desktop_raised_ms") or 0)
+        now_ms = int(time.time() * 1000)
+        if self.desktop_running():
+            return False, "десктоп уже работает"
+        if last and (now_ms - last) < DESKTOP_RAISE_COOLDOWN_SEC * 1000:
+            return False, ("десктоп не поднимаю: прошлый подъём был %s назад "
+                           "(пауза %d с)" % (_fmt_ms(last), DESKTOP_RAISE_COOLDOWN_SEC))
+        if not force and not self.desktop_unclean_exit():
+            return False, ("десктоп закрыт штатно (владелец закрыл сам) — "
+                           "не поднимаю")
+        ok, why = self.start_desktop()
+        if ok:
+            data = self.load_state()
+            data["desktop_raised_ms"] = now_ms
+            try:
+                self.state_path.parent.mkdir(parents=True, exist_ok=True)
+                self.state_path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                                           encoding="utf-8")
+            except OSError:
+                pass
+        return ok, why
+
+    def _pids_by_command(self, ps: str) -> list[int]:
+        """pid живых python-процессов по запросу PowerShell."""
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True, text=True, timeout=25,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:  # noqa: BLE001
+            return []
+        pids: list[int] = []
+        for line in (out.stdout or "").splitlines():
+            line = line.strip()
+            if not line.isdigit():
+                continue
+            pid = int(line)
+            if _pid_alive(pid):
+                pids.append(pid)
+        return pids
+
     def full_version_honours_marker(self) -> bool:
         """Умеет ли **живой** демон полной версии уступать главный десктоп?
 
@@ -955,7 +1496,11 @@ class LiteCore:
         paths: list[Path] = []
         for raw in self._autheal_processes():
             paths.append(Path(raw))
-        paths.append(Path(r"C:\Users\valstan\bin\minimax-autheal.py"))
+        # ⚠️ Запасной путь — «как на машине», но **не зашит**: каталог `bin`
+        # берётся из переменной `MINIGEN_BIN` (как в мосте программы), а по
+        # умолчанию — `%USERPROFILE%\bin`. В публичном репозитории машинные
+        # пути не хранятся (D-038).
+        paths.append(BIN_DIR / "minimax-autheal.py")
         for path in paths:
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
@@ -1006,6 +1551,45 @@ class LiteCore:
                 return False, ("работает демон авто-лечения полной версии — лайт уступает; "
                                "чтобы включить лайт, выключи полную (или переключи режим)")
         return True, "можно"
+
+    def service_facts(self) -> dict:
+        """Текущие факты об обслуживании — из них окно считает индикатор.
+
+        ⚠️ Индикатор должен показывать **правду**, а не «последнюю ошибку»:
+        поэтому здесь только чтение состояния (ничего не меняем) и сбор фактов:
+        вход жив ли, аутентифицировано ли приложение, обслуживается ли ротация.
+
+        ⚠️ `read_state()` ходит к вендору (панель аккаунта) ⇒ звать его часто
+        нельзя; окно пересчитывает факты по такту (раз в несколько секунд),
+        а не на каждом перерисовывании.
+        """
+        try:
+            st = self.read_state()
+        except Exception as exc:  # noqa: BLE001 — читаем, а не чиним
+            return {"error": "%s: %s" % (type(exc).__name__, exc)}
+        may, why = self.may_act()
+        owner = self.read_owner()
+        owner_pid = int(owner.get("pid") or 0)
+        return {
+            "profile": str(self.profile_dir),
+            "email": st.get("email") or "",
+            "login_state": st.get("state") or "",
+            "app_status": st.get("app_status") or "",
+            "generation": st.get("generation"),
+            "points_today": st.get("points_today"),
+            "claimed_today": st.get("claimed_today"),
+            "next_points": st.get("next_points"),
+            "day_no": st.get("day_no"),
+            "may_act": may,
+            "why": why,
+            "owner": str(owner.get("owner") or ""),
+            "owner_pid": owner_pid,
+            #: Жив ли владелец маркера. ⚠️ Мёртвый владелец ⇒ маркер считается
+            #: пустым (общий контракт с полной версией) ⇒ ротацию забирает тот,
+            #: кто реально работает.
+            "owner_alive": bool(owner_pid and _pid_alive(owner_pid)),
+            "owner_note": str(owner.get("note") or ""),
+        }
 
     @contextlib.contextmanager
     def switch_lock(self, timeout: float = LOCK_WAIT_SEC,
