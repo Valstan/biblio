@@ -236,12 +236,46 @@ def program_alive(port: int = PROGRAM_PORT) -> bool:
         return False
 
 
+def proxy_port(url: str) -> int:
+    """Порт из адреса прокси (0 — не разобрали)."""
+    text = str(url or "").strip()
+    if not text:
+        return 0
+    tail = text.split("://", 1)[-1]
+    hostport = tail.split("/")[0]
+    try:
+        return int(hostport.rsplit(":", 1)[-1])
+    except (ValueError, IndexError):
+        return 0
+
+
+def proxy_port_alive(port: int, timeout: float = 2.0) -> bool:
+    """Жив ли локальный порт прокси (connect к нему отвечает)."""
+    if not port:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def apply_proxy_env() -> None:
     """Прокси- переменные из реестра машины (`proxy-env.json`) — в своё окружение.
 
     Демон должен видеть **живой** прокси: пользовательский реестр может
     отставать (Happ выключен ⇒ мёртвый порт) — тот же посыл, что в надзирателе
     демонов программы.
+
+    ⚠️ Живой случай 08.12.2026: реестр лежал на порту **11081** (резервный
+    тоннель), а тот тоннель не поднят ⇒ порт мёртв. Если такое значение
+    отдать демону, `urllib` пойдёт через мёртвый порт и запрос упадёт —
+    ровно та поломка, от которой лечит надзиратель демонов программы
+    (`minigen_proxy.decide()` ⇒ «мёртвый прокси не используется»).
+
+    Поэтому правило здесь то же: **реестр применяется только если его порт
+    отвечает**. Мёртвый порт ⇒ оставляем окружение как есть (демон пойдёт
+    напрямую, как и решил бы надзиратель программы).
     """
     try:
         data = json.loads((LOCAL / "proxy-env.json").read_text(encoding="utf-8"))
@@ -249,9 +283,33 @@ def apply_proxy_env() -> None:
         return
     if not isinstance(data, dict):
         return
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
-        value = data.get(key)
-        if isinstance(value, str) and value:
+    http = str(data.get("HTTP_PROXY") or "")
+    https = str(data.get("HTTPS_PROXY") or "")
+    socks = str(data.get("ALL_PROXY") or "")
+    ports: dict[int, bool] = {}
+
+    def alive(url: str) -> bool:
+        port = proxy_port(url)
+        if port not in ports:
+            ports[port] = proxy_port_alive(port)
+        return bool(ports[port])
+
+    if http and not alive(http):
+        http = ""
+    if https and not alive(https):
+        https = ""
+    if socks and not alive(socks):
+        socks = ""
+    if not http and not https:
+        # Реестр есть, но прокси в нём мёртв ⇒ не применяем его вовсе.
+        log("СМОТРИТЕЛЬ: прокси из реестра не отвечает — оставляю окружение как есть")
+        return
+    if not https:
+        https = http
+    values = {"HTTP_PROXY": http, "HTTPS_PROXY": https, "ALL_PROXY": socks,
+              "NO_PROXY": str(data.get("NO_PROXY") or "localhost,127.0.0.1,::1")}
+    for key, value in values.items():
+        if value:
             os.environ[key] = value
             os.environ[key.lower()] = value
 
