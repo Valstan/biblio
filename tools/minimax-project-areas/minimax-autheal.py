@@ -438,20 +438,38 @@ def _fmt(ms) -> str:
 # ────────────────────────────────────────────────────────── развод с лайт-версией
 
 def _pid_alive(pid: int) -> bool:
-    """Жив ли процесс с таким pid."""
+    """Жив ли процесс с таким pid (безопасно для Windows).
+
+    ⚠️ На Windows `os.kill(pid, 0)` **убивает процесс** (CPython зовёт
+    `TerminateProcess`) ⇒ там проверка своя: `OpenProcess` с
+    `PROCESS_QUERY_LIMITED_INFORMATION`. Отказ в доступе (5) — процесс есть,
+    он просто привилегированный. На POSIX — `os.kill(pid, 0)`.
+
+    ⚠️ Живой случай 08.12.2026: проверка через PowerShell **ломалась вне
+    Windows** — на гейте (ubuntu) `powershell` нет ⇒ проверка падала ⇒ мы
+    отвечали «процесс жив» ⇒ мёртвый владелец маркера удерживал ротацию.
+    Поэтому: POSIX — свой путь, Windows — `OpenProcess`.
+    """
     try:
         pid = int(pid)
     except (TypeError, ValueError):
         return False
     if pid <= 0:
         return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
     try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "(Get-Process -Id %d -ErrorAction SilentlyContinue) -ne $null" % pid],
-            capture_output=True, text=True, timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return "True" in (out.stdout or "")
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        return ctypes.windll.kernel32.GetLastError() == 5
     except Exception:  # noqa: BLE001 — не смогли проверить ⇒ считаем живым
         return True
 
