@@ -1296,20 +1296,61 @@ class Bridge:
         return res
 
     # ────────────────────────────────────────────────────────────── сессии
+    def _area_names(self) -> str:
+        """Слаги живых областей — подсказка для отказа («ищи здесь»).
+
+        ⚠️ Отказ должен говорить, **куда идти** (промт КАРМАНА #1403: «отказ —
+        с подсказкой»), иначе агент упирается в него по кругу.
+        """
+        try:
+            names = [str(a.get("slug") or "") for a in self.mods["core"].areas()]
+        except Exception:  # noqa: BLE001 — подсказка не должна ломать отказ
+            names = []
+        return ", ".join(n for n in names if n) or "нет"
+
     def _area(self, slug: str) -> dict[str, Any]:
         area = state.area_by_slug(self.mods, slug)
         if not area:
-            raise ValueError("нет такой области: %s" % slug)
+            # ⚠️ Отказ, а **не** сбой программы: «нет такой области» — это того,
+            # чего нет, а не поломка (канон промта КАРМАНА #1187: «программа не
+            # должна падать на том, чего нет»; тот же приём — `Refusal`, что
+            # завели для отказа по существу в #1124).
+            #
+            # Живой случай 06.12 (промт КАРМАНА #1442): области свели в общий
+            # десктоп, список `projects` пуст ⇒ `sessions.read` падал
+            # `ValueError`, мост считал это падением программы (`__crash__`),
+            # и в КАРМАН уходила задача «ошибка программы «МиниГен»: починить
+            # код» — про обычный «области нет». Правкой кода это не чинится.
+            raise code.Refusal("нет такой области: %s. Живые области: %s. "
+                               "Список — agents.list." % (slug, self._area_names()))
         return area
 
     def _session(self, area: dict[str, Any], session_id: str) -> dict[str, Any]:
         watcher = self.mods.get("sessionwatch")
         if watcher is None:
             raise ValueError("сторож сессий недоступен")
+        live: list[dict[str, Any]] = []
         for sess in watcher.sessions_of(area["dir"]):
+            live.append(sess)
             if sess["session_id"] == session_id or sess["session_id"].startswith(session_id):
                 return sess
-        raise ValueError("сессия не найдена: %s" % session_id)
+        # ⚠️ Отказ, а не сбой (промт КАРМАНА #1442): сессии, которой нет,
+        # правкой кода не починить — она закрыта, повёрнута или архивирована.
+        # Отказ **с подсказкой** (#1403): где искать вместо неё.
+        live_ids = [str(s.get("session_id") or "") for s in live]
+        if not live_ids:
+            where = "нет"
+        elif len(live_ids) <= 5:
+            where = ", ".join(live_ids)
+        else:
+            # ⚠️ После сведения областей (07.12) в общем десктопе **тысячи**
+            # живых сессий ⇒ перечислять их бессмысленно, говорим число.
+            where = "%d (список — sessions.list)" % len(live_ids)
+        raise code.Refusal(
+            "сессия не найдена: %s — её уже нет в живых (закрыта, повёрнута или "
+            "архивирована). Живые сессии области %s: %s. Полный список — "
+            "sessions.list (id сессии берётся и по началу — проверь, что он полный)."
+            % (session_id, area.get("slug") or "?", where))
 
     def cmd_sessions_list(self, args: dict[str, Any]) -> dict[str, Any]:
         area = self._area(str(args.get("slug") or ""))
