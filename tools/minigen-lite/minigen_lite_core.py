@@ -116,6 +116,17 @@ LITE_LOG_FILE = "minigen-lite.log"
 #: оператору показываем отдельный список важного, а промежуточные состояния
 #: («лечить нечего», «кулдаун»…) остаются только в основном файле.
 LITE_CRITICAL_LOG_FILE = "minigen-lite-critical.log"
+#: **Общий** журнал «МиниГена» (`journal.log` в папке состояния) — его читает
+#: панель. Лайт-версия пишет туда только то, что оператор обязан видеть (заказ
+#: владельца 08.12.2026): в том числе — продление аккаунта.
+#:
+#: ⚠️ Живой случай 08.12.2026: лайт писал только в `minigen-lite.log`, поэтому
+#: после 15:44 в общем журнале не было ни одной записи о продлении, а вместо
+#: неё оператор видел ложные «claim=ok» из прогона проверки
+#: `test_main_desktop_service.py` (проверка писала в боевой журнал).
+MAIN_JOURNAL_FILE = "journal.log"
+#: Название главного десктопа — как в общем журнале (`minigen_core.MAIN_TITLE`).
+MAIN_AREA_TITLE = "МОЗГ (главный десктоп)"
 #: Окно «недавно упавшие ходы», за которым идём к вендору (миллисекунды).
 #:
 #: ⚠️ Живой случай 07.12.2026: с 16:44 до 17:08 квота M3.1-Flash была
@@ -363,6 +374,109 @@ def append_journal(msg: str, state_dir: Path | None = None,
     return critical
 
 
+#: Значения `claim_result` вендора (Карман, `lib/minimax/claim.ts`):
+#: 1 — «забрали сегодня» (очки начислены), 2 — «уже получено сегодня» (очки
+#: НЕ начисляются: claim идемпотентен по суткам).
+CLAIM_CLAIMED = 1
+CLAIM_ALREADY = 2
+
+
+def _claim_code(body: Any) -> int | None:
+    """Код результата claim из ответа вендора (или None).
+
+    ⚠️ Вендор кладёт `claim_result` в **`data`**, а не в корень ответа (живая
+    проверка 08.12.2026): `{"base_resp":{...},"data":{...,"claim_result":2}}`.
+    Раньше код читался из корня ⇒ всегда «?» ⇒ по коду нельзя было понять,
+    начислились очки или нет.
+    """
+    if not isinstance(body, dict):
+        return None
+    data = body.get("data")
+    raw = data.get("claim_result") if isinstance(data, dict) else None
+    if raw is None:
+        raw = body.get("claim_result")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _claim_text(code: int | None) -> str:
+    """Текст результата claim для журнала: «ok» (ответ разобран) или «?»."""
+    return "ok" if code in (CLAIM_CLAIMED, CLAIM_ALREADY) else "?"
+
+
+def _claim_note(code: int | None) -> str:
+    """Пояснение к коду claim — чтобы «claim=ok» не читалось как «очки есть»."""
+    if code == CLAIM_CLAIMED:
+        return " (код 1: забрали сегодня)"
+    if code == CLAIM_ALREADY:
+        return " (код 2: уже получено сегодня)"
+    return ""
+
+
+def _fmt_amount(value: float | None) -> str:
+    """Остаток очков — строкой («—», если узнать не удалось)."""
+    return "—" if value is None else ("%.2f" % float(value))
+
+
+def _vendor_remaining(sw: Any, token: str) -> float | None:
+    """Настоящий остаток очков аккаунта (`credit/details`).
+
+    ⚠️ Панель `signin/status` показывает **номинал** дневного гранта (400 или
+    1000), а не остаток ⇒ по ней нельзя судить о продлении (именно на номинале
+    была построена неверная проверка «продлён»). Остаток — сумма
+    `remaining_amount` по грантам; очки **накапливаются** (грант живёт ~30 суток).
+    """
+    if not token:
+        return None
+    url = "https://agent.minimax.io/minimax-cloud/api/v1/credit/details"
+    req = sw.urllib.request.Request(
+        url, headers={"Accept": "application/json", "Authorization": "Bearer " + token},
+        method="GET")
+    try:
+        with sw._open_direct_then_proxy(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 — остаток не узнали ⇒ None
+        return None
+    details = payload.get("details") if isinstance(payload, dict) else None
+    if not isinstance(details, list):
+        return None
+    total = 0.0
+    for row in details:
+        if not isinstance(row, dict):
+            continue
+        try:
+            total += float(row.get("remaining_amount") or 0)
+        except (TypeError, ValueError):
+            continue
+    return round(total, 2)
+
+
+def append_main_journal(msg: str, folder: Path | None = None) -> bool:
+    """Строка в **общий** журнал «МиниГена» (`journal.log`) — его читает панель.
+
+    Заказ владельца 08.12.2026: в общем журнале должна быть видна запись о
+    продлении аккаунта главного десктопа («продление аккаунта (claim) — …»).
+    Лайт-версия раньше писала только в `minigen-lite.log` ⇒ оператор этих
+    записей не видел вовсе.
+
+    `folder` — папка журнала. По умолчанию папка состояния (там же боевой
+    `journal.log`); в проверках — временная папка ⇒ боевой журнал не трогается.
+
+    Метка времени — как в общем журнале (`minigen_core.log` → `mtime.fmt_now()`).
+    """
+    stamp = _fmt_now_full()
+    line = "[%s] %s: %s" % (stamp, MAIN_AREA_TITLE, msg)
+    try:
+        target = Path(folder) if folder else STATE_DIR
+        target.mkdir(parents=True, exist_ok=True)
+        with (target / MAIN_JOURNAL_FILE).open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+        return True
+    except OSError:
+        return False
+
 def read_critical_journal(state_dir: Path | None = None, limit: int = 30) -> list[str]:
     """Последние `limit` критических записей — для панели."""
     folder = Path(state_dir) if state_dir else STATE_DIR
@@ -376,6 +490,15 @@ def read_critical_journal(state_dir: Path | None = None, limit: int = 30) -> lis
 
 
 # ────────────────────────────────────────────────────────── мелкие помощники
+
+def _fmt_now_full() -> str:
+    """Метка времени по Москве в формате общего журнала (`%Y-%m-%d %H:%M:%S`)."""
+    try:
+        from datetime import datetime, timedelta, timezone
+        tz = timezone(timedelta(hours=3))
+        return datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:  # noqa: BLE001
+        return str(int(time.time()))
 
 def _pid_alive(pid: int) -> bool:
     """Жив ли процесс с таким pid."""
@@ -437,11 +560,26 @@ class LiteCore:
     # ── служебное ────────────────────────────────────────────────────────────
 
     def log(self, msg: str) -> None:
+
         """Строка в журнал (в окно и в файл журнала)."""
         try:
             self._log_cb(msg)
         except Exception:  # noqa: BLE001 — журнал не должен ронять работу
             pass
+
+    def journal_main(self, msg: str) -> None:
+        """Строка в **общий** журнал «МиниГена» (его читает панель).
+
+        Заказ владельца 08.12.2026: запись о продлении аккаунта главного
+        десктопа должна быть видна в общем журнале. Папка журнала — папка
+        состояния (`state_dir`): в бою это mcode-web рядом с журналом, в
+        проверках — временная папка (боевой журнал не трогается).
+        """
+        try:
+            append_main_journal(msg, self.state_dir)
+        except Exception:  # noqa: BLE001 — журнал не должен ронять работу
+            pass
+
 
     @property
     def switch(self) -> Any:
@@ -935,13 +1073,16 @@ class LiteCore:
 
         Claim идемпотентен по суткам: если дневная клетка уже забрана, очки
         **не добавятся**. Поэтому «продление успешно» — это не «панель ответила
-        200», а «очки реально прибавились»: сравниваем клетку ДО и ПОСЛЕ.
-        Иначе лайт-версия при отказе по очкам вечно продлевала мёртвый аккаунт
-        и рапортовала об успехе (живой случай 07.12.2026: «продлён текущий
-        аккаунт — клетка 7, очки 1000, забрано да», а очки по-прежнему кончились).
+        200» и не «у клетки есть очки», а «очки **реально** прибавились»:
+        сравниваем настоящий остаток (`credit/details`) ДО и ПОСЛЕ.
+
+        ⚠️ Живой случай 08.12.2026: проверка «продлён» опиралась на **номинал**
+        клетки (`points` = 400/1000 — это дневной грант, а не остаток) ⇒
+        аккаунт с нулевым остатком считался продлённым, а настоящее продление
+        (смена аккаунта) в общий журнал не попадало вовсе.
 
         ⚠️ Лайт-версия не тянет тяжёлый модуль лечащего основной версии:
-        запрос сделан теми же средствами, что и там (панель вендора).
+        запросы сделаны теми же средствами, что и там (панель и леджер вендора).
         """
         try:
             sw = self.switch
@@ -949,36 +1090,59 @@ class LiteCore:
                 sw.store_key(self.profile_dir)) or {}
             token = rec.get("accessToken") or ""
             if not token:
-                return False, "в сторе профиля нет access-токена"
-            # Клетка ДО продления: отличаем «очки добавились» от «дневной
-            # бонус уже был забран, ничего не изменилось».
-            _status0, payload0 = sw.panel(token)
-            cell0 = sw.today_cell(payload0) if payload0 else {}
-            points_before = int(cell0.get("points") or 0)
-            claimed_before = bool(sw.claimed(cell0))
+                return False, "claim=?, в сторе профиля нет access-токена"
+            # Настоящий остаток ДО: по нему и судим, добавились очки или нет.
+            rem_before = _vendor_remaining(sw, token)
             url = "%s/claim?timezone_id=%s" % (sw.PANEL_BASE, sw.SIGNIN_TZ)
             req = sw.urllib.request.Request(
                 url, headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
                 method="POST", data=b"")
             try:
                 with sw._open_direct_then_proxy(req, timeout=20) as resp:
-                    resp.read()
+                    raw = resp.read().decode("utf-8", "replace")
             except Exception as exc:  # noqa: BLE001
-                return False, "claim не прошёл: %s" % exc
+                return False, "claim=?, claim не прошёл: %s" % exc
+            try:
+                body = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                body = {}
+            code = _claim_code(body)
             status, payload = sw.panel(token)
             cell = sw.today_cell(payload) if payload else {}
-            points_after = int(cell.get("points") or 0)
             claimed_after = bool(sw.claimed(cell))
-            added = points_after > points_before
-            detail = ("клетка %s, очки %s→%s, забрано %s" % (
-                cell.get("day_no"), points_before, points_after,
-                "да" if claimed_after else "нет"))
-            if not added and claimed_before:
-                return False, detail + " — дневной бонус уже был забран, очки не добавились"
-            ok = bool(status == 200 and claimed_after and points_after > 0)
+            rem_after = _vendor_remaining(sw, token)
+            known = rem_before is not None and rem_after is not None
+            added = bool(known and rem_after > rem_before)
+            # Продление = очки реально прибавились. Остаток неизвестен ⇒ верим
+            # вендору: claim_result 1 = «забрали сегодня» (очки начислены),
+            # 2 = «уже получено сегодня» (очки НЕ начислены).
+            ok = added if known else (code == CLAIM_CLAIMED)
+            detail = ("claim=%s%s, клетка %s (status %s, очки %s), остаток %s→%s" % (
+                _claim_text(code), _claim_note(code), cell.get("day_no"),
+                cell.get("status"), cell.get("points"),
+                _fmt_amount(rem_before), _fmt_amount(rem_after)))
+            if not added and code == CLAIM_ALREADY:
+                detail += " — дневной бонус уже был забран, очки не добавились"
+            if not added and code == CLAIM_CLAIMED and not known:
+                detail += " — остаток узнать не удалось, верим коду ответа"
             return ok, detail
         except Exception as exc:  # noqa: BLE001
-            return False, "продление не прошло: %s: %s" % (type(exc).__name__, exc)
+            return False, "claim=?, продление не прошло: %s: %s" % (type(exc).__name__, exc)
+
+    def probe_extend(self) -> tuple[bool, str]:
+        """Пробное продление текущего аккаунта — с честной записью в журнал.
+
+        Тот же путь, что и при ротации: `extend()` + строка в **общий** журнал
+        «МиниГена». Ничего не меняет: ни вход, ни аккаунт, ни пул Кармана.
+
+        ⚠️ Нужен, чтобы увидеть в общем журнале запись о продлении, не дожидаясь
+        очередной смены аккаунта (заказ владельца 08.12.2026).
+        """
+        ok, why = self.extend()
+        self.log("пробное продление аккаунта: %s (%s)" % ("ок" if ok else "нет", why))
+        self.journal_main("продление аккаунта (claim) — %s ⇒ %s" % (
+            why, "продлён" if ok else "не продлён"))
+        return ok, why
 
     # ── полный цикл ─────────────────────────────────────────────────────────
 
@@ -1029,6 +1193,8 @@ class LiteCore:
                             try:
                                 _ok, why4 = self.extend()
                                 self.log("бонусные очки нового аккаунта: %s" % why4)
+                                self.journal_main("продление аккаунта (claim) — %s ⇒ %s" % (
+                                    why4, "продлён" if _ok else "не продлён"))
                             except Exception:  # noqa: BLE001
                                 pass
                             self._save_state(switched=True)
@@ -1053,6 +1219,8 @@ class LiteCore:
             #    поэтому после него — живая проверка текущего входа.
             ok, why = self.extend()
             self.log("продление текущего аккаунта: %s (%s)" % ("ок" if ok else "нет", why))
+            self.journal_main("продление аккаунта (claim) — %s ⇒ %s" % (
+                why, "продлён" if ok else "не продлён"))
             probe, why_probe = self.probe_current()
             self.log("живая проверка текущего аккаунта: %s (%s)" % (probe, why_probe))
             if probe == "ok":

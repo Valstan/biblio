@@ -18,6 +18,7 @@
 """
 
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -56,6 +57,14 @@ watcher = _load("minimax_sessionwatch", "minimax-sessionwatch.py")
 
 # Маркер владельца ротации — наш временный (см. `_TMP_OWNER`).
 autheal.OWNER_FILE = _TMP_OWNER
+#: Журнал — **временный**: проверка не должна писать в боевой `journal.log`.
+#:
+#: ⚠️ Живой случай 08.12.2026: прогон этой проверки оставлял в боевом журнале
+#: строки «продление аккаунта (claim) — claim=ok, …» ⇒ оператор видел
+#: «продление», которого не было (фикстура проверки отвечала вместо вендора).
+_TMP_JOURNAL = Path(tempfile.mkdtemp(prefix="minigen-journal-test-")) / "journal.log"
+autheal.JOURNAL = _TMP_JOURNAL
+core.JOURNAL = _TMP_JOURNAL
 
 
 def test_main_area_shape():
@@ -155,51 +164,93 @@ def test_watcher_does_not_touch_owner_sessions():
 
 def test_account_extended_before_rotation():
     """Продление аккаунта (claim) — раньше, чем новый аккаунт из пула."""
-    class _FakeResp:
-        def __init__(self, text):
-            self._text = text
+class _FakeResp:
+    """Ответ вендора — как в живой сети, но без неё."""
 
-        def __enter__(self):
-            return self
+    def __init__(self, text):
+        self._text = text
 
-        def __exit__(self, *exc):
-            return False
+    def __enter__(self):
+        return self
 
-        def read(self):
-            return self._text.encode("utf-8")
+    def __exit__(self, *exc):
+        return False
 
-    class _FakeSwitch:
-        """Подмена механики входа: панель отвечает «бонус забран, очки есть»."""
+    def read(self):
+        return self._text.encode("utf-8")
 
-        PANEL_BASE = "https://example.invalid/signin"
-        SIGNIN_TZ = "Europe%2FMoscow"
 
-        def read_store(self, area):
-            return {"records": {"k": {"accessToken": "tok"}}}
+class _FakeSwitch:
+    """Подмена механики входа: ответы вендора — как живые (08.12.2026).
 
-        def store_key(self, area):
-            return "k"
+    ⚠️ Раньше фикстура отдавала `{"claim_result": "ok"}` в **корне** — живого
+    вендора так не бывает: `claim_result` лежит в `data` и бывает числом
+    (1 — забрали сегодня, 2 — уже получено сегодня). Фикстура с «ok» в корне
+    давала ложные строки «claim=ok» и закрепляла неверную проверку
+    «продлён = у клетки есть очки».
+    """
 
-        def _open_direct_then_proxy(self, req, timeout=20):
-            return _FakeResp('{"claim_result": "ok"}')
+    PANEL_BASE = "https://example.invalid/signin"
+    SIGNIN_TZ = "Europe%2FMoscow"
 
-        def panel(self, token):
-            return 200, {"data": {"days": [{"is_today": True, "status": 3, "points": 1000}]}}
+    def __init__(self, claim_code: int = 1):
+        self.claim_code = claim_code
 
-        def today_cell(self, payload):
-            return (payload.get("data") or {}).get("days", [{}])[0]
+    def read_store(self, area):
+        return {"records": {"k": {"accessToken": "tok", "email": "u@example.invalid"}}}
 
-        def claimed(self, cell):
-            return int(cell.get("status") or 0) == 3
+    def store_key(self, area):
+        return "k"
 
+    def _open_direct_then_proxy(self, req, timeout=20):
+        return _FakeResp(json.dumps({
+            "base_resp": {"status_code": 0, "status_msg": "ok"},
+            "data": {"day_no": 2, "points": 400, "claim_result": self.claim_code},
+        }))
+
+    def panel(self, token):
+        return 200, {"data": {"days": [{"is_today": True, "day_no": 2,
+                                       "status": 3, "points": 400}]}}
+
+    def today_cell(self, payload):
+        return (payload.get("data") or {}).get("days", [{}])[0]
+
+    def claimed(self, cell):
+        return int(cell.get("status") or 0) == 3
+
+
+def test_account_extended_before_rotation():
+    """Продление аккаунта (claim) — раньше, чем новый аккаунт из пула."""
     area = {"slug": "main", "title": core.MAIN_TITLE, "dir": core.MAIN_DIR}
     # Продление обязано быть чистой функцией состояния: отказ снимается.
     autheal._state.setdefault("failure", {})["main"] = {"at": 1, "why": "отказ по очкам"}
-    ok = autheal.extend_account(_FakeSwitch(), area)
+    ok = autheal.extend_account(_FakeSwitch(claim_code=1), area)
     assert ok is True, "аккаунт с забранным бонусом должен продлеваться"
     assert "main" not in (autheal._state.get("failure") or {}), "отказ снят"
     autheal._state.setdefault("failure", {}).pop("main", None)
 
+
+def test_not_extended_when_bonus_already_taken():
+    """Код 2 («уже получено сегодня») ⇒ очки НЕ начислены ⇒ продления нет.
+
+    ⚠️ Живой случай 08.12.2026: claim идемпотентен по суткам, а проверка
+    «продлён» смотрела на номинал клетки (400/1000) ⇒ аккаунт с нулевым
+    остатком считался продлённым, и полная версия новый аккаунт не брала.
+    """
+    area = {"slug": "main", "title": core.MAIN_TITLE, "dir": core.MAIN_DIR}
+    ok = autheal.extend_account(_FakeSwitch(claim_code=2), area)
+    assert ok is False, "бонус уже забран ⇒ продления нет"
+
+
+def test_journal_is_temporary():
+    """Проверка не пишет в боевой журнал МиниГена."""
+    journal = Path(str(autheal.JOURNAL))
+    assert journal.name == "journal.log", journal
+    web = Path(os.environ.get("LOCALAPPDATA", "")) / "mcode-web"
+    assert web not in journal.parents, \
+        "журнал проверки должен быть вне боевого журнала: %s" % journal
+    assert str(journal).startswith(str(Path(tempfile.gettempdir()))), \
+        "журнал проверки должен быть временным: %s" % journal
 
 if __name__ == "__main__":
     failed = 0

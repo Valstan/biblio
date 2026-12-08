@@ -1357,21 +1357,58 @@ def diagnose(area: dict) -> dict:
     return out
 
 
+#: Значения `claim_result` вендора (Карман, `lib/minimax/claim.ts`):
+#: 1 — «забрали сегодня» (очки начислены), 2 — «уже получено сегодня» (очки
+#: НЕ начисляются: claim идемпотентен по суткам).
+CLAIM_CLAIMED = 1
+CLAIM_ALREADY = 2
+
+
+def _claim_code(body) -> int | None:
+    """Код результата claim из ответа вендора (или None).
+
+    ⚠️ Вендор кладёт `claim_result` в **`data`**, а не в корень ответа (живая
+    проверка 08.12.2026): `{"base_resp":{...},"data":{...,"claim_result":2}}`.
+    Раньше код читался из корня ⇒ всегда «?» ⇒ по коду нельзя было понять,
+    начислились очки или нет.
+    """
+    if not isinstance(body, dict):
+        return None
+    data = body.get("data")
+    raw = data.get("claim_result") if isinstance(data, dict) else None
+    if raw is None:
+        raw = body.get("claim_result")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _claim_text(code) -> str:
+    """Текст результата claim для журнала: «ok» (ответ разобран) или «?»."""
+    return "ok" if code in (CLAIM_CLAIMED, CLAIM_ALREADY) else "?"
+
+
+def _claim_note(code) -> str:
+    """Пояснение к коду claim — чтобы «claim=ok» не читалось как «очки есть»."""
+    if code == CLAIM_CLAIMED:
+        return " (код 1: забрали сегодня)"
+    if code == CLAIM_ALREADY:
+        return " (код 2: уже получено сегодня)"
+    return ""
+
 # ────────────────────────────────────────────────────────── лечение
 
-def claim_bonus(switch, area_dir: Path) -> str:
-    """Активировать бонусные очки нового аккаунта (claim).
+def _claim_bonus_full(switch, area_dir: Path) -> tuple:
+    """Claim дневного бонуса — подробно: (текст для журнала, код ответа).
 
-    Важно: **чтение панели очки не начисляет** — начисляет только `claim`
-    (`POST …/signin/claim`). Рантайм обычно забирает бонус сам, когда
-    начинает работать под аккаунтом, но не всегда (и не успевает при
-    мгновенном рестарте) ⇒ делаем claim явно и проверяем результат по панели.
-    Claim идемпотентен по суткам: повтор вернёт «уже получено» без очков.
+    Код ответа — `data.claim_result` (см. `_claim_code`): 1 = «забрали сегодня»
+    (очки начислены), 2 = «уже получено сегодня» (очки не начислены).
     """
     rec = (switch.read_store(area_dir).get("records") or {}).get(switch.store_key(area_dir)) or {}
     token = rec.get("accessToken") or ""
     if not token:
-        return "нет access-токена в сторе"
+        return "claim=?, нет access-токена в сторе", None
     url = "%s/claim?timezone_id=%s" % (switch.PANEL_BASE, switch.SIGNIN_TZ)
     req = urllib.request.Request(
         url,
@@ -1389,12 +1426,68 @@ def claim_bonus(switch, area_dir: Path) -> str:
         except ValueError:
             body = {}
     except Exception as exc:  # noqa: BLE001
-        return "claim не прошёл: %s" % exc
+        return "claim=?, claim не прошёл: %s" % exc, None
+    code = _claim_code(body)
     # проверка по панели: клетка «сегодня» должна стать «забрано» (status 3)
     status, payload = switch.panel(token)
     cell = switch.today_cell(payload)
-    return "claim=%s, панель %s, клетка %s (status %s, очки %s)" % (
-        body.get("claim_result", "?"), status, cell.get("day_no"), cell.get("status"), cell.get("points"))
+    return ("claim=%s%s, панель %s, клетка %s (status %s, очки %s)" % (
+        _claim_text(code), _claim_note(code), status, cell.get("day_no"),
+        cell.get("status"), cell.get("points"))), code
+
+
+def claim_bonus(switch, area_dir: Path) -> str:
+    """Активировать бонусные очки нового аккаунта (claim).
+
+    Важно: **чтение панели очки не начисляет** — начисляет только `claim`
+    (`POST …/signin/claim`). Рантайм обычно забирает бонус сам, когда
+    начинает работать под аккаунтом, но не всегда (и не успевает при
+    мгновенном рестарте) ⇒ делаем claim явно и проверяем результат по панели.
+    Claim идемпотентен по суткам: повтор вернёт «уже получено» без очков.
+    """
+    return _claim_bonus_full(switch, area_dir)[0]
+
+def _main_remaining(switch, area: dict) -> float | None:
+    """Настоящий остаток очков аккаунта (`credit/details`) — или None.
+
+    Через watchdog очков (`minimax-points.py`): там уже есть разбор леджера
+    вендора и кэш. Кэш обходим (`force=True`) — нас интересует остаток **сейчас**.
+    """
+    mod = load_points()
+    if not mod:
+        return None
+    try:
+        rec = (switch.read_store(area["dir"]).get("records") or {}).get(
+            switch.store_key(area["dir"])) or {}
+        email = rec.get("email") or ""
+        if not email:
+            return None
+        value = mod.remaining_points(area["dir"], email, force=True)
+        return float(value) if value is not None else None
+    except Exception:  # noqa: BLE001 — остаток не узнали ⇒ None
+        return None
+
+
+def _main_extended(switch, area: dict, code) -> bool:
+    """Продлён ли **главный десктоп** — по факту, а не по номиналу клетки.
+
+    ⚠️ Живой случай 08.12.2026: «продлён» определялось как «у клетки панели есть
+    очки» — а это **номинал** дневного гранта (400/1000), а не остаток. Итог:
+    аккаунт с нулевым остатком считался продлённым, полная версия писала
+    «аккаунт продлён ⇒ новый аккаунт не беру», а квота не возвращалась.
+
+    Продлённым считаем то, что вендор подтвердил начислением: `claim_result` = 1
+    («забрали сегодня»). Код 2 («уже получено сегодня») ⇒ очки **не** начислены
+    (claim идемпотентен по суткам). Если код неизвестен — пробуем остаток.
+    """
+    if code == CLAIM_CLAIMED:
+        return True
+    if code == CLAIM_ALREADY:
+        return False
+    rem = _main_remaining(switch, area)
+    if rem is None:
+        return False
+    return rem > 0
 
 
 def extend_account(switch, area: dict) -> bool:
@@ -1406,10 +1499,10 @@ def extend_account(switch, area: dict) -> bool:
     и только если продление не вышло — брать следующий аккаунт.
 
     Claim идемпотентен по суткам: повтор вернёт «уже получено» без очков.
-    Продлённым считаем только то, что панель подтвердила: клетка «сегодня»
-    забрана (status 3) и в ней есть очки.
+    Продлённым считаем только то, что **подтвердило начисление очков**
+    (`claim_result` = 1), а не наличие номинала у клетки панели.
     """
-    res = claim_bonus(switch, area["dir"])
+    res, code = _claim_bonus_full(switch, area["dir"])
     ok = False
     try:
         rec = (switch.read_store(area["dir"]).get("records") or {}).get(
@@ -1422,6 +1515,9 @@ def extend_account(switch, area: dict) -> bool:
                   and int(cell.get("points") or 0) > 0)
     except Exception:  # noqa: BLE001 — панель не ответила ⇒ продления нет
         ok = False
+    if area.get("slug") == "main":
+        # ⚠️ Главный десктоп: номинал клетки — не остаток ⇒ по нему судить нельзя.
+        ok = _main_extended(switch, area, code)
     log("%s: продление аккаунта (claim) — %s ⇒ %s" % (
         area["title"], res, "продлён" if ok else "не продлён"))
     if ok:
@@ -1431,7 +1527,6 @@ def extend_account(switch, area: dict) -> bool:
         _state["last_heal"][area["slug"]] = time.time()
         save_cooldowns()
     return ok
-
 
 def desktop_running(slug: str) -> bool:
     """Запущен ли сейчас десктоп области.
