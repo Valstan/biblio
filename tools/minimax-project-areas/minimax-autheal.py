@@ -260,14 +260,36 @@ _switch_cache = {}
 
 
 def load_switch():
-    """Подключаем minimax-switch.py как модуль (он — единственная реализация механики)."""
+    """Подключаем minimax-switch.py как модуль (он — единственная реализация механики).
+
+    ⚠️ Живой случай 08.12.2026: гейт CI (ubuntu) упал — `FileNotFoundError` на
+    `C:\\Users\\valstan\\bin/minimax-switch.py`. Путь боевой машины на гейте не
+    существует, а новая проверка «владелец менял вход?» позвала `current_account`
+    ⇒ `load_switch()` раньше, из `renew()`, не доходила.
+
+    Поэтому: сперва боевая папка, а если там файла нет — **копия рядом** (в
+    репозитории она лежит рядом с лечащим, как и `minimax-points.py`).
+    """
     if "mod" in _switch_cache:
         return _switch_cache["mod"]
-    spec = importlib.util.spec_from_file_location("minimax_switch", str(SWITCH))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    _switch_cache["mod"] = mod
-    return mod
+    candidates = [SWITCH, _HERE / "minimax-switch.py"]
+    last_error: Exception | None = None
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("minimax_switch", str(path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        except Exception as exc:  # noqa: BLE001 — следующий кандидат
+            last_error = exc
+            continue
+        _switch_cache["mod"] = mod
+        return mod
+    if last_error is not None:
+        raise last_error
+    raise FileNotFoundError("не найден minimax-switch.py (пробовали: %s)"
+                             % ", ".join(str(p) for p in candidates))
 
 
 _points_cache = {}
