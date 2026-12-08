@@ -29,8 +29,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import pathlib
+import socket
 import sys
 import tempfile
 import time
@@ -327,6 +329,169 @@ class NightWatchdogTest(unittest.TestCase):
         self.assertTrue(match.group(1).endswith("night_watchdog.py"))
         # и демон-смотритель — не из «классической» тройки: его считаем отдельно
         self.assertNotIn("carousel/night_watchdog.py", rollout.CLASSIC_DAEMONS)
+
+
+class WatchdogDaemonTest(unittest.TestCase):
+    """Смотритель поднимает демона, когда программа остановлена (07.12.2026).
+
+    Заказ владельца: после остановки моста лечащий демон остаётся мёртвым —
+    программа его больше не поднимает. Смотритель переживает программу ⇒
+    демена поднимает он; но пока программа жива, смотритель не лезет
+    (две копии лечащего брали аккаунты у Кармана дважды — урок 22.11).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        os.environ["LOCALAPPDATA"] = str(self.root / "local")
+        self.mod = load_module("night_watchdog_daemon_under_test",
+                               CAROUSEL / "night_watchdog.py")
+        self.mod.BIN = self.root / "bin"
+        self.mod.LOCAL = self.root / "local" / "mcode-web"
+        self.mod.LOG = self.mod.LOCAL / "night-watchdog.log"
+        self.mod.PID_FILE = self.mod.LOCAL / "night-watchdog.pid"
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        self.spec = self.mod.DAEMONS[0]
+        (self.bin_dir / str(self.spec["script"])).write_text(FAKE_LANE, encoding="utf-8")
+        self.procs: list[tuple[int, str]] = []
+        self.mod.list_python_processes = self._fake_procs
+        self.program_alive = False
+        self.mod.program_alive = lambda *a, **k: self.program_alive
+
+    def marker_of(self) -> pathlib.Path:
+        return self.bin_dir / ("%s.marker" % self.spec["script"])
+
+    def _fake_procs(self) -> list[tuple[int, str]]:
+        out = list(self.procs)
+        if self.marker_of().exists():
+            out.append((4242, "python C:\\Users\\valstan\\bin\\%s" % self.spec["script"]))
+        return out
+
+    def tearDown(self) -> None:
+        os.environ.pop("LOCALAPPDATA", None)
+        self.tmp.cleanup()
+
+    def test_the_watchdog_watches_the_healer_daemon(self) -> None:
+        """⚠️ Лечащий демон должен быть под присмотром."""
+        scripts = [str(spec.get("script") or "") for spec in self.mod.DAEMONS]
+        self.assertIn("minimax-autheal.py", scripts,
+                      "лечащий демон должен быть в списке демонов смотрителя")
+
+    def test_a_dead_daemon_is_raised_when_the_program_is_stopped(self) -> None:
+        """⚠️ Программа остановлена ⇒ демона поднимает смотритель."""
+        self.procs = []
+        self.program_alive = False
+        res = self.mod.check_once()
+        entry = res[str(self.spec["slug"])]
+        self.assertTrue(entry.get("ok"), entry)
+        self.assertFalse(entry.get("already"), entry)
+        self.assertTrue(self.marker_of().exists(),
+                        "лечащий демон должен быть поднят")
+
+    def test_a_live_program_keeps_the_daemon_to_itself(self) -> None:
+        """⚠️ Программа жива ⇒ смотритель демона не трогает (вторая копия)."""
+        self.procs = []
+        self.program_alive = True
+        res = self.mod.check_once()
+        entry = res[str(self.spec["slug"])]
+        self.assertTrue(entry.get("ok"), entry)
+        self.assertFalse(self.marker_of().exists(),
+                         "при живой программе демона не поднимают: %s" % entry)
+
+    def test_a_live_daemon_is_not_duplicated(self) -> None:
+        """⚠️ Живой демон — вторую копию не поднимаем."""
+        self.procs = [(4242, "python C:\\Users\\valstan\\bin\\%s" % self.spec["match"])]
+        self.program_alive = False
+        res = self.mod.check_once()
+        entry = res[str(self.spec["slug"])]
+        self.assertTrue(entry.get("ok"), entry)
+        self.assertTrue(entry.get("alive"), entry)
+        self.assertFalse(self.marker_of().exists(),
+                         "живой демон — поднимать нечего")
+
+
+class WatchdogProxyTest(unittest.TestCase):
+    """Реестр прокси применяется только если его порт **жив** (08.12.2026).
+
+    Живой случай: `proxy-env.json` лежал на порту 11081 (резервный тоннель),
+    а тот тоннель не поднят ⇒ порт мёртв. Отдать демону такое значение хуже,
+    чем ничего: `urllib` пойдёт через мёртвый порт и запрос упадёт. То же
+    правило и в надзирателе демонов программы (`minigen_proxy.decide()`:
+    «прокси из реестра не отвечает ⇒ идём напрямую»).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        os.environ["LOCALAPPDATA"] = str(self.root / "local")
+        self.mod = load_module("night_watchdog_proxy_under_test",
+                               CAROUSEL / "night_watchdog.py")
+        self.mod.LOCAL = self.root / "local" / "mcode-web"
+        self.mod.LOCAL.mkdir(parents=True, exist_ok=True)
+        self.registry = self.mod.LOCAL / "proxy-env.json"
+        self.saved = {k: os.environ.get(k) for k in
+                      ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")}
+
+    def tearDown(self) -> None:
+        for key, value in self.saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        os.environ.pop("LOCALAPPDATA", None)
+        self.tmp.cleanup()
+
+    def write_registry(self, port: int) -> None:
+        self.registry.write_text(json.dumps({
+            "HTTP_PROXY": "http://127.0.0.1:%d" % port,
+            "HTTPS_PROXY": "http://127.0.0.1:%d" % port,
+            "ALL_PROXY": "socks5://127.0.0.1:%d" % port,
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+        }), encoding="utf-8")
+
+    def test_a_dead_proxy_in_the_registry_is_not_applied(self) -> None:
+        """⚠️ Мёртвый прокси в реестре — окружение не портим."""
+        dead = self._closed_port()
+        self.write_registry(dead)
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"   # «было до нас»
+        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:1"
+        self.mod.apply_proxy_env()
+        self.assertEqual(os.environ.get("HTTP_PROXY"), "http://127.0.0.1:1",
+                         "мёртвый прокси из реестра применять нельзя")
+
+    def test_a_live_proxy_in_the_registry_is_applied(self) -> None:
+        """⚠️ Живой прокси из реестра — применяем (демон идёт через него)."""
+        port = self._open_port()
+        self.write_registry(port)
+        self.mod.apply_proxy_env()
+        self.assertEqual(os.environ.get("HTTP_PROXY"),
+                         "http://127.0.0.1:%d" % port,
+                         "живой прокси из реестра должен применяться")
+        self.assertEqual(os.environ.get("HTTPS_PROXY"),
+                         "http://127.0.0.1:%d" % port)
+
+    def test_a_missing_registry_leaves_the_environment_alone(self) -> None:
+        """⚠️ Реестра нет ⇒ окружение не трогаем."""
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:2"
+        self.mod.apply_proxy_env()
+        self.assertEqual(os.environ.get("HTTP_PROXY"), "http://127.0.0.1:2")
+
+    def _closed_port(self) -> int:
+        """Порт, который никто не слушает (берём и закрываем)."""
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+        sock.close()
+        return port
+
+    def _open_port(self) -> int:
+        """Порт, который отвечает (слушаем в потоке)."""
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        self.addCleanup(sock.close)
+        return int(sock.getsockname()[1])
 
 
 if __name__ == "__main__":

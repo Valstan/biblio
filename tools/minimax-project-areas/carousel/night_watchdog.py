@@ -16,7 +16,11 @@
 3. **Не поднимает вторую копию**: полоса жива ⇒ ничего; полоса умерла ⇒ подъём
    **под замком** (`lane_lock.py`), чтобы два надзирателя (например, этот и
    режим «--watch» каркаса) не подняли две полосы ⇒ два писателя в одном
-   дереве (ADR-0011).
+   дереве (ADR-0011);
+4. **Следит за демонами** (лечащий демон): программа «МиниГен» поднимает их
+   при себе, но **после её остановки** демон остаётся мёртвым (заказ владельца
+   07.12.2026). Пока программа жива — демон её; программа остановлена ⇒ демена
+   поднимает смотритель (он переживает программу).
 
 Кто поднимает сам смотритель: надзиратель демонов программы «МиниГен»
 (`bridge/minigen_daemons.py`) — демон «смотритель ночных полос». Программа
@@ -33,7 +37,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -74,6 +80,27 @@ LANES = (
      "script": "matrica-night-carousel.py",
      "match": "matrica-night-carousel"},
 )
+
+#: Демоны, за которыми смотрит смотритель (заказ владельца 07.12.2026).
+#:
+#: ⚠️ Живой случай: программа «МиниГен» поднимает лечащего демона, но **после
+#: её остановки** демон остаётся мёртвым — поднимать его больше некому (владелец
+#: и жаловался на это). Смотритель переживает программу (он отдельный отсоединённый
+#: процесс) ⇒ демена поднимает он.
+#:
+#: ⚠️ Две копии лечащего брали аккаунты у Кармана дважды (урок 22.11) ⇒ пока
+#: программа жива, демоном занимается её надзиратель, а смотритель не лезет
+#: (см. `program_alive`).
+DAEMONS = (
+    {"slug": "minimax-autheal",
+     "name": "лечащий демон",
+     "script": "minimax-autheal.py",
+     "match": "minimax-autheal.py"},
+)
+
+#: Порт программы «МиниГен» (её надзиратель демонов — он же поднимает демонов).
+#: Порт закрыт ⇒ программа остановлена ⇒ демона поднимает смотритель.
+PROGRAM_PORT = 8097
 
 
 # ─────────────────────────────────────────────────────────────── журнал
@@ -185,6 +212,108 @@ def lane_alive(lane: dict, procs: list[tuple[int, str]]) -> list[int]:
     return lane_pids(procs, str(lane.get("match") or ""))
 
 
+def daemon_script(spec: dict) -> Path:
+    """Скрипт демона на машине (раскатанная копия в `bin`)."""
+    return BIN / str(spec.get("script") or "")
+
+
+def daemon_alive(spec: dict, procs: list[tuple[int, str]]) -> list[int]:
+    """Жив ли демон (PID'ы его процесса)."""
+    return lane_pids(procs, str(spec.get("match") or ""))
+
+
+def program_alive(port: int = PROGRAM_PORT) -> bool:
+    """Жива ли программа «МиниГен» (её надзиратель демонов слушает :8097).
+
+    Порт открыт ⇒ демонов ведёт программа, и смотритель не лезет (две копии
+    лечащего брали аккаунты у Кармана дважды — урок 22.11). Порт закрыт ⇒
+    программа остановлена ⇒ демена поднимает смотритель.
+    """
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def proxy_port(url: str) -> int:
+    """Порт из адреса прокси (0 — не разобрали)."""
+    text = str(url or "").strip()
+    if not text:
+        return 0
+    tail = text.split("://", 1)[-1]
+    hostport = tail.split("/")[0]
+    try:
+        return int(hostport.rsplit(":", 1)[-1])
+    except (ValueError, IndexError):
+        return 0
+
+
+def proxy_port_alive(port: int, timeout: float = 2.0) -> bool:
+    """Жив ли локальный порт прокси (connect к нему отвечает)."""
+    if not port:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def apply_proxy_env() -> None:
+    """Прокси- переменные из реестра машины (`proxy-env.json`) — в своё окружение.
+
+    Демон должен видеть **живой** прокси: пользовательский реестр может
+    отставать (Happ выключен ⇒ мёртвый порт) — тот же посыл, что в надзирателе
+    демонов программы.
+
+    ⚠️ Живой случай 08.12.2026: реестр лежал на порту **11081** (резервный
+    тоннель), а тот тоннель не поднят ⇒ порт мёртв. Если такое значение
+    отдать демону, `urllib` пойдёт через мёртвый порт и запрос упадёт —
+    ровно та поломка, от которой лечит надзиратель демонов программы
+    (`minigen_proxy.decide()` ⇒ «мёртвый прокси не используется»).
+
+    Поэтому правило здесь то же: **реестр применяется только если его порт
+    отвечает**. Мёртвый порт ⇒ оставляем окружение как есть (демон пойдёт
+    напрямую, как и решил бы надзиратель программы).
+    """
+    try:
+        data = json.loads((LOCAL / "proxy-env.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    http = str(data.get("HTTP_PROXY") or "")
+    https = str(data.get("HTTPS_PROXY") or "")
+    socks = str(data.get("ALL_PROXY") or "")
+    ports: dict[int, bool] = {}
+
+    def alive(url: str) -> bool:
+        port = proxy_port(url)
+        if port not in ports:
+            ports[port] = proxy_port_alive(port)
+        return bool(ports[port])
+
+    if http and not alive(http):
+        http = ""
+    if https and not alive(https):
+        https = ""
+    if socks and not alive(socks):
+        socks = ""
+    if not http and not https:
+        # Реестр есть, но прокси в нём мёртв ⇒ не применяем его вовсе.
+        log("СМОТРИТЕЛЬ: прокси из реестра не отвечает — оставляю окружение как есть")
+        return
+    if not https:
+        https = http
+    values = {"HTTP_PROXY": http, "HTTPS_PROXY": https, "ALL_PROXY": socks,
+              "NO_PROXY": str(data.get("NO_PROXY") or "localhost,127.0.0.1,::1")}
+    for key, value in values.items():
+        if value:
+            os.environ[key] = value
+            os.environ[key.lower()] = value
+
+
 def check_once(procs: list[tuple[int, str]] | None = None,
                cooldown: dict | None = None) -> dict:
     """Один проход: мёртвые полосы — поднять (под замком).
@@ -228,6 +357,44 @@ def check_once(procs: list[tuple[int, str]] | None = None,
             cooldown[slug] = time.time()
             log("СМОТРИТЕЛЬ: %s — поднять не смог (%s)"
                 % (lane.get("name"), res.get("error") or "причина неизвестна"))
+
+    # ── демоны: их поднимает программа, но после её остановки — смотритель
+    for spec in DAEMONS:
+        slug = str(spec.get("slug") or "")
+        script = daemon_script(spec)
+        alive = daemon_alive(spec, procs)
+        if alive:
+            out[slug] = {"ok": True, "alive": alive, "note": "демон жив"}
+            continue
+        if program_alive():
+            # Программа жива ⇒ демоном занимается её надзиратель (не лезем).
+            out[slug] = {"ok": True, "note": "программа жива — демон её"}
+            continue
+        last = float(cooldown.get(slug) or 0.0)
+        if last and (time.time() - last) < RETRY_COOLDOWN_S:
+            out[slug] = {"ok": False, "error": "недавняя неудача — ждём %d с"
+                         % int(RETRY_COOLDOWN_S - (time.time() - last))}
+            continue
+        if not script.is_file():
+            cooldown[slug] = time.time()
+            out[slug] = {"ok": False, "error": "нет скрипта демона: %s" % script}
+            log("СМОТРИТЕЛЬ: %s — нет скрипта (%s)" % (spec.get("name"), script))
+            continue
+        apply_proxy_env()
+        res = lock.start_worker(slug, script,
+                                alive_check=lambda spec=spec: bool(
+                                    daemon_alive(spec, list_python_processes())),
+                                python=sys.executable)
+        out[slug] = dict(res, name=spec.get("name"))
+        if res.get("ok") and not res.get("already"):
+            log("СМОТРИТЕЛЬ: %s умер — поднял (pid %s) (программа остановлена)"
+                % (spec.get("name"), res.get("pid")))
+        elif res.get("ok"):
+            log("СМОТРИТЕЛЬ: %s — вторую копию не поднимаю" % spec.get("name"))
+        else:
+            cooldown[slug] = time.time()
+            log("СМОТРИТЕЛЬ: %s — поднять не смог (%s)"
+                % (spec.get("name"), res.get("error") or "причина неизвестна"))
     return out
 
 
@@ -249,6 +416,15 @@ def status(procs: list[tuple[int, str]] | None = None) -> int:
         print("  %-26s %-10s %s"
               % (lane.get("name"), "ЖИВА" if alive else "МЕРТВА",
                  script if script.is_file() else "(нет скрипта: %s)" % script))
+    for spec in DAEMONS:
+        alive = daemon_alive(spec, procs)
+        script = daemon_script(spec)
+        print("  %-26s %-10s %s"
+              % (spec.get("name"), "ЖИВ" if alive else "МЁРТВ",
+                 script if script.is_file() else "(нет скрипта: %s)" % script))
+    print("Программа «МиниГен»: %s"
+          % ("жива — демонов ведёт её надзиратель"
+             if program_alive() else "остановлена — демонов поднимает смотритель"))
     print("Журнал: %s" % LOG)
     return 0
 

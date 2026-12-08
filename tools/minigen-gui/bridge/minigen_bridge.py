@@ -47,6 +47,7 @@ import minigen_lock                    # noqa: E402 — ровно один на
 import minigen_owner as owner_mod      # noqa: E402 — переключатель «лайт / полная»
 import minigen_proxy as proxy_mod      # noqa: E402 — сверка прокси с реестром машины
 import minigen_questions as questions  # noqa: E402 — вопросы владельца и ответ кнопкой
+import minigen_refusal as refusal_mod  # noqa: E402 — отказ по существу ≠ сбой (#1187, #1403)
 import minigen_state as state          # noqa: E402 — единый сбор состояния
 
 
@@ -169,16 +170,53 @@ class Bridge:
     def dispatch(self, cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         handler = self.handlers.get(cmd)
         if handler is None:
+            # Неизвестная команда — это **отказ**, а не сбой программы:
+            # правкой кода тут нечего чинить.
             return {"error": "неизвестная команда: %s" % cmd, "__failed__": True}
         try:
             result = handler(args or {})
+        except refusal_mod.Refusal as exc:
+            # ⚠️ Отказ по существу («нет такой области/демона/папки») — это
+            # **не** падение программы: правкой кода здесь нечего чинить.
+            # Живой случай 06.12 (промт КАРМАНА #1442): «сессии нет» уходило
+            # в задачи как «ошибка программы «МиниГен»: починить код».
+            #
+            # ⚠️ Правило промта #185 остаётся в силе: **настоящий** сбой
+            # моста — вид `crash` (см. ниже), отказ — вид `tool`.
+            result = {"error": str(exc), "__failed__": True}
+            self._report_refusal(cmd, result)
         except Exception as exc:  # noqa: BLE001
             # ⚠️ Честный отчёт о сбое: команда УПАЛА. Протокол обязан сказать
             # об этом (`ok: false`), а не отдать «успешный» пустой ответ —
             # иначе окно показывает нули и молчит о поломке.
+            #
+            # ⚠️ Промт КАРМАНА #185: **исключение моста** — сбой самой
+            # программы (`__crash__` ⇒ вид `crash`), а не «ошибка инструмента»
+            # (когда команда отработала и честно вернула отказ).
             result = {"error": "%s: %s" % (type(exc).__name__, exc),
-                      "__failed__": True}
+                      "__failed__": True, "__crash__": True}
+            self._report_crash(cmd, result)
         return result
+
+    def _report_refusal(self, cmd: str, result: dict[str, Any]) -> None:
+        """Отказ — в журнал **видом `tool`**, не `crash`.
+
+        ⚠️ Вид `crash` — это «починить код программы». Отказ сюда попадать не
+        должен: его чинит не код, а владелец (правильный вопрос/область).
+        """
+        try:
+            self.core.report("error", "tool", "%s: %s"
+                             % (cmd, str((result or {}).get("error") or "")))
+        except Exception:  # noqa: BLE001 — отчёт — дополнительный канал
+            pass
+
+    def _report_crash(self, cmd: str, result: dict[str, Any]) -> None:
+        """Сбой самой программы — видом `crash` (промт #185)."""
+        try:
+            errors_mod.report_crash(self.core, "%s: %s"
+                                    % (cmd, str((result or {}).get("error") or "")))
+        except Exception:  # noqa: BLE001 — отчёт — дополнительный канал
+            pass
 
     # ──────────────────────────────────────────────────────────────── запуск
     def heal_areas(self) -> None:
@@ -243,13 +281,27 @@ class Bridge:
         """Кто из демонов жив и кто надзирает."""
         return state.jsonable(daemons.status())
 
+    def _daemon_spec(self, name: str) -> dict[str, Any]:
+        """Найти демона по имени — **с подсказкой, куда идти** (промт #1403).
+
+        ⚠️ «Нет такого демона» — это отказ, а не сбой программы: правкой
+        кода тут нечего чинить ⇒ поднимаем `Refusal`, и мост отдаст
+        `__failed__` **без** `__crash__`.
+        """
+        spec = daemons.by_name(name)
+        if spec:
+            return spec
+        names = [str(s.get("name") or "") for s in (daemons.DAEMONS or [])
+                 if s.get("name")]
+        raise refusal_mod.not_found(
+            "такого демона", name, options=names,
+            hint="список демонов — командой «daemons.status»")
+
     def cmd_daemons_start(self, args: dict[str, Any]) -> dict[str, Any]:
         """Поднять демона (или всех)."""
         name = str(args.get("name") or "")
         if name:
-            spec = daemons.by_name(name)
-            if not spec:
-                return {"error": "нет демона «%s»" % name}
+            spec = self._daemon_spec(name)
             return state.jsonable(daemons.start(spec))
         return state.jsonable(daemons.start_all())
 
@@ -257,9 +309,7 @@ class Bridge:
         """Остановить демона (или всех)."""
         name = str(args.get("name") or "")
         if name:
-            spec = daemons.by_name(name)
-            if not spec:
-                return {"error": "нет демона «%s»" % name}
+            spec = self._daemon_spec(name)
             return state.jsonable(daemons.stop(spec))
         return state.jsonable(daemons.stop_all())
 
@@ -267,9 +317,7 @@ class Bridge:
         """Перезапустить демона (или всех)."""
         name = str(args.get("name") or "")
         if name:
-            spec = daemons.by_name(name)
-            if not spec:
-                return {"error": "нет демона «%s»" % name}
+            spec = self._daemon_spec(name)
             return state.jsonable(daemons.restart(spec))
         return state.jsonable(daemons.restart_all())
 
@@ -421,7 +469,10 @@ class Bridge:
         """Открыть папку в проводнике."""
         path = str(args.get("path") or "")
         if not path or not Path(path).exists():
-            return {"error": "нет такой папки: %s" % path}
+            # «Нет такой папки» — отказ (правкой кода не чинится), а не сбой.
+            raise refusal_mod.not_found(
+                "такой папки", path or "(пусто)",
+                hint="список папок — командой «areas.list»")
         try:
             os.startfile(path)  # type: ignore[attr-defined]
         except AttributeError:
