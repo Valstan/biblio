@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 import os
-import queue
+import subprocess
 import sys
 import threading
 import time
@@ -37,18 +37,64 @@ if str(_HERE) not in sys.path:
 
 from minigen_lite_core import (  # noqa: E402
     LiteCore,
-    LITE_LOG_FILE,
+    JournalFilter,
+    append_journal,
+    read_critical_journal,
+    LITE_CRITICAL_LOG_FILE,
     STATE_DIR,
     _fmt_ms,
+    _pid_alive,
 )
 
 #: Как часто фоновый работник смотрит на профиль.
 CHECK_INTERVAL_SEC = 60
-#: Сколько строк журнала держим в окне.
-JOURNAL_LINES = 300
+#: Сколько **критических** записей держим в окне.
+#:
+#: ⚠️ Заказ владельца (07.12.2026, 17:13): «в журнале, который видит оператор,
+#: оставить только критические события». Промежуточные состояния («итог:
+#: лечить нечего…», «кулдаун: …») в окно не попадают; в файле на диске
+#: (`minigen-lite.log`) они остаются — его не урезаем.
+JOURNAL_CRITICAL_LINES = 30
+#: Как часто пересчитывать факты для индикатора (секунды).
+#:
+#: ⚠️ Факты читают состояние профиля, а это ходит к вендору ⇒ чаще нельзя.
+FACTS_REFRESH_SEC = 10
+#: Как часто сторож проверяет, не умер ли владелец маркера (секунды).
+WATCHDOG_SEC = 15
+#: Минимальная пауза между попытками поднять службу (чтобы не ловить цикл).
+#:
+#: ⚠️ Пауза короткая: пока службы нет, ротацией не владеет никто, и минута
+#: простоя — это минута без присмотра за главным десктопом.
+WATCHDOG_RETRY_SEC = 60
 #: Ширина окна.
 WIN_W = 760
 WIN_H = 560
+#: Имя файла-лока экземпляра окна (защита от второго окна).
+INSTANCE_LOCK_NAME = "gui"
+
+
+def need_service(facts: dict, window_enabled: bool, daemon_alive: bool = False) -> bool:
+    """Нужно ли окну поднять службу лайт-версии?
+
+    ⚠️ Чистое решение сторожа (вынесено отдельно, чтобы покрыть тестом):
+    поднимаем службу, когда режим выбран «лайт» и **службы нет**.
+
+    ⚠️ Почему «службы нет», а не «владелец маркера умер» (живой случай
+    08.12.2026, 01:50): службу убили, а окно обслуживало вход само ⇒ по старому
+    правилу («окно ведёт обслуживание ⇒ второй экземпляр не поднимаем») служба
+    **не вернулась** ⇒ её роль (пережить закрытие окна) потеряна. Значит
+    правило должно быть про **службу**, а не про маркер.
+
+    ⚠️ Две копии не сожгут аккаунты: маркер решает, кто трогает вход. Служба
+    поднимается с `--take` ⇒ забирает маркер себе, а окно уступает ему
+    («уступка: …» в журнале). Это и есть штатное состояние машины.
+
+    Не вмешиваемся, если: режим не «лайт» (маркера нет ⇒ режим не выбран) или
+    маркер отдан полной версии (`owner=full` ⇒ владелец выключил обслуживание).
+    """
+    if str((facts or {}).get("owner") or "") != "lite":
+        return False
+    return not daemon_alive
 
 
 # ─────────────────────────────────────────────────────────── фоновый работник
@@ -60,49 +106,47 @@ class LiteService:
     """
 
     def __init__(self, core: LiteCore, interval: int = CHECK_INTERVAL_SEC,
-                 on_line=None) -> None:
+                 on_line=None, journal_filter: JournalFilter | None = None) -> None:
         self.core = core
         self.interval = max(10, int(interval))
-        self._queue: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._enabled = False
         self._lock = threading.Lock()
-        self._last_error = ""
+        #: Текущая ошибка: `{"text": ..., "at_ms": ...}`. Пусто — ошибок нет.
+        #:
+        #: ⚠️ Ошибка **текущая**: её ставит неуспешный проход и **сбрасывает**
+        #: следующий успешный. Раньше здесь был просто `_last_error`, который
+        #: никто не сбрасывал, а «лечить нечего» (нормальное состояние) в нём
+        #: выглядело как ошибка ⇒ индикатор горел «ошибка» часами при живом
+        #: входе (живой случай 07.12.2026, скриншот владельца).
+        self._error: dict = {}
+        #: Фильтр журнала: что показывать оператору, а что — промежуточное.
+        #:
+        #: ⚠️ Один фильтр на окно и на ядро: иначе «показывать один раз»
+        #: («уступка: …») считалось бы в двух местах по-разному.
+        self._journal = journal_filter or JournalFilter()
+        #: Факты о входе/ротации — последние прочитанные (для индикатора).
+        self._facts: dict = {}
+        #: Лок на пересчёт фактов (чтение состояния ходит к вендору).
+        self._facts_lock = threading.Lock()
         self._on_line = on_line
 
     # ── журнал ──────────────────────────────────────────────────────────────
 
-    def emit(self, msg: str) -> None:
-        """Строка в журнал окна и в файл журнала."""
-        stamp = _fmt_ms(int(time.time() * 1000))
-        line = "[%s] %s" % (stamp, msg)
-        try:
-            self._queue.put(line)
-        except Exception:  # noqa: BLE001
-            pass
+    def emit(self, msg: str) -> bool:
+        """Строка в журнал: в файл — всегда, критические — ещё и для панели.
+
+        ⚠️ Файл `minigen-lite.log` **не урезаем**: в нём остаётся всё. Панель
+        читает отдельный файл критических событий (см. `read_critical_journal`).
+        """
+        critical = append_journal(msg, self.core.state_dir, self._journal)
         if self._on_line:
             try:
-                self._on_line(line)
+                self._on_line(msg)
             except Exception:  # noqa: BLE001
                 pass
-        try:
-            path = STATE_DIR / LITE_LOG_FILE
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
-        except OSError:
-            pass
-
-    def drain(self) -> list[str]:
-        """Забрать накопившиеся строки (вызывает окно)."""
-        out = []
-        while True:
-            try:
-                out.append(self._queue.get_nowait())
-            except queue.Empty:
-                break
-        return out
+        return critical
 
     # ── включение / выключение ─────────────────────────────────────────────
 
@@ -132,15 +176,40 @@ class LiteService:
         self._thread = threading.Thread(target=self._loop, name="minigen-lite", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
-        """Выключить обслуживание."""
+    def stop(self, reason: str = "off") -> None:
+        """Выключить обслуживание.
+
+        `reason="off"` — владелец нажал «Выключить обслуживание»: маркер
+        отдаётся полной версии (если она жива), иначе пишем правду — ротацией
+        не владеет никто.
+
+        `reason="closed"` — окно закрыли (это **не** решение владельца): если
+        полной версии нет, маркер остаётся лайтом без живого pid ⇒ служба
+        лайт-версии заберёт ротацию на себя (живой случай 07.12.2026,
+        17:31:52: окно отдало маркер «полной версии», которой нет, и главный
+        десктоп остался без присмотра).
+        """
         with self._lock:
-            if not self._enabled:
-                return
             self._enabled = False
         self._stop.set()
-        self.core.clear_owner()
-        self.emit("обслуживание ВЫКЛЮЧЕНО — вход больше не трогаю")
+        owner = self.core.read_owner()
+        who = str(owner.get("owner") or "")
+        owner_pid = int(owner.get("pid") or 0)
+        if reason == "closed":
+            if who == "full":
+                # Маркер отдан полной версии — не наш, не трогаем.
+                self.emit("обслуживание ВЫКЛЮЧЕНО — вход больше не трогаю")
+                return
+            if owner_pid and owner_pid != os.getpid() and _pid_alive(owner_pid):
+                # Маркер держит живая служба лайт-версии ⇒ стирать его нельзя:
+                # служба продолжит обслуживать главный десктоп.
+                self.emit("обслуживание ВЫКЛЮЧЕНО — вход больше не трогаю; маркер держит "
+                          "служба лайт-версии (pid %d) — обслуживание продолжит она"
+                          % owner_pid)
+                return
+        res = self.core.clear_owner(reason=reason)
+        self.emit("обслуживание ВЫКЛЮЧЕНО — вход больше не трогаю; %s"
+                  % res.get("note"))
 
     # ── проход ──────────────────────────────────────────────────────────────
 
@@ -149,6 +218,7 @@ class LiteService:
         may, why = self.core.may_act()
         if not may and not force:
             self.emit("уступка: %s" % why)
+            self._clear_error()
             return {"ok": True, "action": "уступка", "why": why}
         cool, cool_why = self.core.in_cooldown()
         hit = self.core.detect_exhaustion()
@@ -156,16 +226,105 @@ class LiteService:
             self.emit("отказ по очкам: %s" % hit["why"])
         if cool and not hit and not force:
             self.emit("кулдаун: %s" % cool_why)
+            self._clear_error()
             return {"ok": True, "action": "кулдаун", "why": cool_why}
         try:
             res = self.core.renew(force=force)
         except Exception as exc:  # noqa: BLE001
-            self._last_error = "%s: %s" % (type(exc).__name__, exc)
-            self.emit("ОШИБКА обслуживания: %s" % self._last_error)
-            return {"ok": False, "action": "ошибка", "why": self._last_error}
-        self._last_error = "" if res.get("ok") else str(res.get("why") or "")
+            self._set_error("%s: %s" % (type(exc).__name__, exc))
+            self.emit("ОШИБКА обслуживания: %s" % self._error["text"])
+            return {"ok": False, "action": "ошибка", "why": self._error["text"]}
+        # ⚠️ Ошибка **текущая**: успешный проход её сбрасывает (живой случай
+        # 07.12.2026 — «залипшая» ошибка в индикаторе при живом входе).
+        if res.get("ok"):
+            self._clear_error()
+        else:
+            self._set_error(str(res.get("why") or "лечение не удалось"))
         self.emit("итог: %s — %s" % (res.get("action"), res.get("why")))
         return res
+
+    # ── состояние (индикатор) ───────────────────────────────────────────────
+
+    def _set_error(self, text: str) -> None:
+        """Запомнить текущую ошибку (с временем)."""
+        self._error = {"text": str(text or ""), "at_ms": int(time.time() * 1000)}
+
+    def _clear_error(self) -> None:
+        """Ошибки нет — состояние снова нормальное."""
+        self._error = {}
+
+    def refresh_facts(self) -> None:
+        """Пересчитать факты о входе/ротации (для индикатора).
+
+        ⚠️ Зовём **из фонового потока**: чтение состояния ходит к вендору и на
+        главном потоке Tk заморозило бы окно.
+
+        ⚠️ Лок: вендор отвечает не мгновенно ⇒ два потока (окно и служба) не
+        должны стучаться к вендору одновременно.
+        """
+        if not self._facts_lock.acquire(timeout=20):
+            return
+        try:
+            self._facts = self.core.service_facts()
+        except Exception as exc:  # noqa: BLE001
+            self._facts = {"error": "%s: %s" % (type(exc).__name__, exc)}
+        finally:
+            self._facts_lock.release()
+
+    def facts(self) -> dict:
+        """Последние прочитанные факты (без обращения к вендору)."""
+        return dict(self._facts or {})
+
+    def status(self) -> tuple[str, str]:
+        """Индикатор: `(состояние, подпись)`.
+
+        ⚠️ Состояние **пересчитывается** по текущим фактам, а не запоминает
+        последнюю ошибку:
+        * `on`  — «работает»: вход жив, приложение аутентифицировано, и
+          ротацию ведёт живая лайт-версия (это окно или служба);
+        * `err` — «ошибка»: сбой **текущий** (с причиной и временем);
+        * `wait`— «ждёт»: ротацию ведёт **полная** версия (сработала защита) —
+          это не сбой;
+        * `off`— «выключен»: обслуживание не включено.
+        """
+        if self._error:
+            text = self._error.get("text") or "неизвестно"
+            at = _fmt_ms(int(self._error.get("at_ms") or 0))
+            return ("err", "ошибка: %s (%s)" % (text, at))
+        facts = self._facts or {}
+        if facts.get("error"):
+            return ("err", "ошибка: %s" % facts["error"])
+        login_state = str(facts.get("login_state") or "")
+        if login_state and login_state != "жив":
+            return ("err", "вход не жив: %s" % login_state)
+        app_status = str(facts.get("app_status") or "")
+        if app_status and app_status != "authenticated":
+            return ("err", "приложение не аутентифицировано: %s" % app_status)
+        owner = str(facts.get("owner") or "")
+        owner_pid = int(facts.get("owner_pid") or 0)
+        owner_alive = bool(facts.get("owner_alive"))
+        if owner == "lite" and owner_alive:
+            # Лайт-версия обслуживает главный десктоп. Если это не наш
+            # процесс, а служба — обслуживание всё равно идёт ⇒ зелёный.
+            if owner_pid and owner_pid != os.getpid():
+                return ("on", "работает: обслуживает служба лайт-версии (pid %d)" % owner_pid)
+            return ("on", "работает")
+        if owner == "full" and owner_alive:
+            # Ротацию ведёт полная версия ⇒ лайт уступает (защита), но это не
+            # сбой: обслуживание идёт, просто не нами.
+            return ("wait", "ждёт: ротацию ведёт полная версия (pid %d)" % owner_pid)
+        if owner == "lite" and not owner_alive:
+            # Маркер остался от умершего процесса ⇒ по общему контракту
+            # владельца нет: обслуживание должен взять тот, кто реально работает.
+            if self.enabled:
+                return ("on", "работает")
+            return ("wait", "ждёт: владелец маркера (pid %s) не жив — ротацией "
+                            "не владеет никто" % owner_pid)
+        if not self.enabled:
+            return ("off", "выключен")
+        if facts.get("may_act") is False:
+            return ("wait", "ждёт: %s" % (facts.get("why") or "ротацию ведёт другая версия"))
+        return ("on", "работает")
 
     def probe(self) -> None:
         """Безопасная проба: читаем и спрашиваем, ничего не меняя."""
@@ -188,13 +347,18 @@ class LiteService:
             try:
                 self.run_once()
             except Exception as exc:  # noqa: BLE001 — работник не должен умирать
-                self._last_error = "%s: %s" % (type(exc).__name__, exc)
-                self.emit("ОШИБКА прохода: %s" % self._last_error)
+                self._set_error("%s: %s" % (type(exc).__name__, exc))
+                self.emit("ОШИБКА прохода: %s" % self._error["text"])
+            try:
+                self.refresh_facts()
+            except Exception:  # noqa: BLE001 — факты не обязаны
+                pass
             self._stop.wait(self.interval)
 
     @property
     def last_error(self) -> str:
-        return self._last_error
+        """Текущая ошибка (пусто — ошибок нет)."""
+        return str(self._error.get("text") or "")
 
 
 # ─────────────────────────────────────────────────────────────────── окно
@@ -202,10 +366,10 @@ class LiteService:
 class LiteWindow(tk.Tk):
     """Окно: индикатор, две кнопки, журнал."""
 
-    def __init__(self, core: LiteCore) -> None:
+    def __init__(self, core: LiteCore, journal: JournalFilter | None = None) -> None:
         super().__init__()
         self.core = core
-        self.service = LiteService(core, on_line=None)
+        self.service = LiteService(core, on_line=None, journal_filter=journal)
         self.title("МиниГен — лайт-версия (обслуживание входа)")
         self.configure(bg="#1e1f24")
         self.resizable(True, True)
@@ -274,76 +438,228 @@ class LiteWindow(tk.Tk):
 
         self._state = "off"
         self._closing = False
+        #: Что сейчас нарисовано в карточке (перерисовываем только при смене).
+        self._info_text = ""
+        #: Когда сторож последний раз пробовал поднять службу.
+        self._watchdog_at = 0.0
+        #: Смещение в файле критических событий — с чего читать новые записи.
+        self._journal_offset = 0
+        self._journal_seeded = False
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        # ⚠️ Факты пересчитывает **окно**, а не нитка обслуживания: нитка может
+        # быть выключена (обслуживание ведёт служба), а индикатор обязан
+        # показывать правду. Фоновый поток ⇒ вендор не блокирует окно.
+        self._facts_thread = threading.Thread(target=self._facts_loop,
+                                              name="minigen-lite-facts", daemon=True)
+        self._facts_thread.start()
         self.after(150, self._tick)
         self._refresh_info()
+
+    # ── фоновый пересчёт фактов ──────────────────────────────────────────────
+
+    def _facts_loop(self) -> None:
+        """Пересчитывать факты, пока окно открыто (ход к вендору — здесь)."""
+        while not self._closing:
+            try:
+                self.service.refresh_facts()
+            except Exception:  # noqa: BLE001 — факты не обязаны
+                pass
+            try:
+                self._watchdog()
+            except Exception:  # noqa: BLE001 — сторож не должен мешать окну
+                pass
+            for _ in range(int(FACTS_REFRESH_SEC * 10)):
+                if self._closing:
+                    return
+                time.sleep(0.1)
+
+    def _watchdog(self) -> None:
+        """Сторож: режим выбран «лайт», а владелец маркера умер ⇒ поднять службу.
+
+        ⚠️ Живой случай 07.12.2026, 17:51 и 17:56: службу лайт-версии убивали
+        **снаружи** (в журнале — ни строчки, stderr у службы — в DEVNULL), и
+        ротацией не владел **никто**: главный десктоп остался без присмотра.
+        Окно — единственный, кто всегда на месте ⇒ оно и поднимает службу
+        заново (тем же способом, что и кнопка в панели МиниГена).
+
+        ⚠️ Не вмешиваемся, если: режим не «лайт» (маркер отсутствует или отдан
+        полной версии — это выбор владельца), владелец жив, обслуживание ведёт
+        само окно, либо служба жива (маркер заберёт она).
+        """
+        facts = self.service.facts()
+        # ⚠️ Служба — долговременный держатель ротации (переживает закрытие
+        # окна). Поэтому поднимаем её, когда её **нет**, а не когда «окно
+        # ведёт обслуживание само».
+        daemons = self.core.lite_daemon_pids()
+        if not need_service(facts, self.service.enabled, bool(daemons)):
+            return
+        now = time.time()
+        if now - self._watchdog_at < WATCHDOG_RETRY_SEC:
+            return
+        daemon = _HERE / "minigen_lite_daemon.py"
+        if not daemon.is_file():
+            return
+        self._watchdog_at = now
+        try:
+            if daemons:
+                return                      # служба жива — маркер заберёт она
+            flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                     | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                     | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            proc = subprocess.Popen(
+                [sys.executable, str(daemon), "--daemon", "--take"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, creationflags=flags)
+        except Exception as exc:  # noqa: BLE001
+            self.service.emit("ошибка обслуживания: службу не поднять: %s" % exc)
+            return
+        self.service.emit("служба лайт-версии запущена окном (pid %d) — владелец "
+                          "маркера умер, обслуживание возвращено" % proc.pid)
 
     # ── отрисовка ───────────────────────────────────────────────────────────
 
     def _set_state(self, state: str, text: str = "") -> None:
-        colors = {"on": "#3fb950", "off": "#6b7280", "err": "#f85149"}
+        colors = {"on": "#3fb950", "off": "#6b7280", "err": "#f85149",
+                  "wait": "#d29922"}
         self._state = state
         self._dot.itemconfigure(self._dot_id, fill=colors.get(state, "#6b7280"))
         if state == "on":
             self._status.config(text=text or "работает", fg="#3fb950")
         elif state == "err":
             self._status.config(text=text or "ошибка", fg="#f85149")
+        elif state == "wait":
+            self._status.config(text=text or "ждёт", fg="#d29922")
         else:
             self._status.config(text=text or "выключен", fg="#9aa0aa")
         self.btn_on.config(state="disabled" if state == "on" else "normal")
         self.btn_off.config(state="normal" if state == "on" else "disabled")
 
-    def _log_line(self, line: str) -> None:
+    # ── журнал окна: только критические события ────────────────────────────
+
+    def _refresh_journal(self) -> None:
+        """Показать новые **критические** записи журнала.
+
+        ⚠️ Панель читает отдельный файл критических событий
+        (`minigen-lite-critical.log`). Поэтому в окно попадают и события
+        службы (она пишет в тот же файл), а не только то, что сделало окно.
+
+        ⚠️ Основной журнал (`minigen-lite.log`) при этом **не урезается**:
+        промежуточные состояния («итог: лечить нечего…», «кулдаун: …») остаются
+        в файле и в общей истории — их просто не видно в панели.
+        """
+        path = self.core.state_dir / LITE_CRITICAL_LOG_FILE
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
+        if size < self._journal_offset:      # файл переписали — начинаем заново
+            self._journal_offset = 0
+            self._journal_seeded = False
+        if self._journal_offset == 0 and not self._journal_seeded:
+            # при первом открытии — последние N записей, а не вся история
+            lines = read_critical_journal(self.core.state_dir, JOURNAL_CRITICAL_LINES)
+            self._log_lines(lines)
+            try:
+                self._journal_offset = path.stat().st_size
+            except OSError:
+                self._journal_offset = 0
+            self._journal_seeded = True
+            return
+        if size == self._journal_offset:
+            return
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                fh.seek(self._journal_offset)
+                chunk = fh.read()
+                self._journal_offset = fh.tell()
+        except OSError:
+            return
+        new_lines = [ln for ln in chunk.splitlines() if ln.strip()]
+        if new_lines:
+            self._log_lines(new_lines)
+
+    def _log_lines(self, lines: list[str]) -> None:
+        """Дописать строки в журнал окна (держим последние JOURNAL_CRITICAL_LINES)."""
+        if not lines:
+            return
         self._log.config(state="normal")
-        self._log.insert("end", line + "\n")
-        lines = int(self._log.index("end-1c").split(".")[0])
-        if lines > JOURNAL_LINES:
-            self._log.delete("1.0", "%d.0" % (lines - JOURNAL_LINES))
+        for line in lines:
+            self._log.insert("end", line + "\n")
+        total = int(self._log.index("end-1c").split(".")[0])
+        if total > JOURNAL_CRITICAL_LINES:
+            self._log.delete("1.0", "%d.0" % (total - JOURNAL_CRITICAL_LINES))
         self._log.see("end")
         self._log.config(state="disabled")
 
     def _refresh_info(self) -> None:
-        """Прочитать профиль и показать сводку (только чтение)."""
-        try:
-            st = self.core.read_state()
-        except Exception as exc:  # noqa: BLE001
-            self._set_state("err", "ошибка")
-            self._log_line("не удалось прочитать профиль: %s" % exc)
+        """Сводка по профилю и ротации — из последних прочитанных фактов.
+
+        ⚠️ Только из кэша: чтение состояния ходит к вендору, а это главный
+        поток Tk ⇒ нельзя (окно замрёт). Факты пересчитывает фоновой поток
+        окна — он работает, даже когда нитка обслуживания выключена.
+        """
+        facts = self.service.facts()
+        if facts.get("error"):
+            self._set_state("err", "ошибка: %s" % facts["error"])
             return
-        self._profile_lbl.config(text=st.get("profile", ""))
-        may, why = self.core.may_act()
-        owner = self.core.read_owner()
-        who = str(owner.get("owner") or "") or "не назначен"
-        self._info.config(text=(
+        if not facts:
+            text = "профиль не прочитан"
+            if text != self._info_text:
+                self._info.config(text=text)
+                self._info_text = text
+            return
+        self._profile_lbl.config(text=facts.get("profile", ""))
+        owner = str(facts.get("owner") or "")
+        owner_pid = int(facts.get("owner_pid") or 0)
+        owner_alive = bool(facts.get("owner_alive"))
+        may = facts.get("may_act")
+        why = str(facts.get("why") or "")
+        if owner == "lite":
+            who = "лайт-версия (pid %s)" % owner_pid
+            tail = ("обслуживание идёт" if owner_alive
+                    else "владелец не жив — ротацией не владеет никто")
+        elif owner == "full":
+            who = "полная версия (pid %s)" % owner_pid if owner_alive else "полная версия"
+            tail = ("обслуживание ведёт полная версия" if owner_alive
+                    else "её демон не запущен — ротацией не владеет никто")
+        else:
+            who = "не назначен"
+            tail = "лайт действует" if may else (why or "режим не выбран")
+        text = (
             "аккаунт: %-28s состояние входа: %-22s\n"
             "приложение: %-22s поколение: %-6s очки сегодня: %s (забрано: %s)\n"
             "ротацией главного десктопа владеет: %s — %s"
-            % (st.get("email") or "—", st.get("state") or "—",
-               st.get("app_status") or "—", st.get("generation"),
-               st.get("points_today"), st.get("claimed_today"),
-               who, "лайт действует" if may else why)))
+            % (facts.get("email") or "—", facts.get("login_state") or "—",
+               facts.get("app_status") or "—", facts.get("generation"),
+               facts.get("points_today"), facts.get("claimed_today"),
+               who, tail))
+        if text != self._info_text:
+            self._info.config(text=text)
+            self._info_text = text
 
     # ── кнопки ──────────────────────────────────────────────────────────────
 
     def on_start(self) -> None:
         self.service.start()
-        self._set_state("on", "работает")
         self._refresh_info()
 
     def on_stop(self) -> None:
         self.service.stop()
-        self._set_state("off", "выключен")
         self._refresh_info()
 
     def on_probe(self) -> None:
-        self._log_line("— проба запущена —")
+        # ⚠️ Проба сама пишет в журнал («ПРОБА: …») — эти строки критические,
+        # поэтому окно покажет их из файла. Отдельной строки-заглушки не нужно.
         threading.Thread(target=self.service.probe, daemon=True).start()
 
     def on_close(self) -> None:
         self._closing = True
         try:
             if self.service.enabled:
-                self.service.stop()
+                # ⚠️ Окно закрыли — это **не** «выключить обслуживание»:
+                # обслуживание должен продолжить тот, кто ещё жив (служба
+                # лайт-версии), а не отданный «полной версии», которой нет.
+                self.service.stop(reason="closed")
         except Exception:  # noqa: BLE001
             pass
         self.destroy()
@@ -353,13 +669,10 @@ class LiteWindow(tk.Tk):
     def _tick(self) -> None:
         if self._closing:
             return
-        for line in self.service.drain():
-            self._log_line(line)
-        err = self.service.last_error
-        if self.service.enabled:
-            self._set_state("err", "ошибка") if err else self._set_state("on", "работает")
-        elif err:
-            self._set_state("err", "ошибка")
+        self._refresh_journal()
+        self._refresh_info()
+        state, text = self.service.status()
+        self._set_state(state, text)
         self.after(250, self._tick)
 
 
@@ -371,12 +684,34 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state-dir", default="")
     ap.add_argument("--interval", type=int, default=CHECK_INTERVAL_SEC)
     args = ap.parse_args(argv)
+    # ⚠️ **Журнал — общий для окна и ядра.** Ядро пишет сюда свои шаги
+    # («отказ по очкам: …», «получение свежего аккаунта: …», «применение
+    # входа: …», «проверка входа вендором: …»). Раньше эти строки **терялись**:
+    # колбэк журнала не был подключён, и оператор не видел ни отказа по
+    # очкам, ни факта смены аккаунта — только «итог: лечить нечего…».
+    state_dir = Path(args.state_dir) if args.state_dir else STATE_DIR
+    journal = JournalFilter()
     core = LiteCore(profile_dir=args.profile or None,
                     switch_path=args.switch or None,
-                    state_dir=args.state_dir or None)
-    win = LiteWindow(core)
+                    state_dir=args.state_dir or None,
+                    log=lambda msg: append_journal(msg, state_dir, journal))
+
+    # ⚠️ **Второе окно не поднимается** (заказ владельца 08.12: «второй
+    # экземпляр не поднимается, если служба уже жива»). Развод по маркеру
+    # запретил бы второму окну *трогать вход*, но окно всё равно открылось бы
+    # (два окна у владельца, и одно из них уступает другому). Лок закрывает и
+    # окно: второе честно уходит.
+    got, lock_why = core.acquire_instance_lock(INSTANCE_LOCK_NAME)
+    if not got:
+        append_journal("окно не поднято: %s" % lock_why, state_dir, journal)
+        return 0
+
+    win = LiteWindow(core, journal=journal)
     win.service.interval = max(10, args.interval)
-    win.mainloop()
+    try:
+        win.mainloop()
+    finally:
+        core.release_instance_lock(INSTANCE_LOCK_NAME)
     return 0
 
 

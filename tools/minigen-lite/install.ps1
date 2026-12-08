@@ -71,7 +71,9 @@ foreach ($p in @($running)) {
 # --- 2. Заместить файлы (настройки и журнал живут отдельно, в %LOCALAPPDATA%\mcode-web) ---
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
 foreach ($f in @('minigen_lite_core.py', 'minigen_lite_gui.py', 'minigen_lite.py',
-                 'minigen_lite_daemon.py', 'Запустить.cmd', 'Запустить.vbs',
+                 'minigen_lite_daemon.py', 'minigen_lite_autostart.py',
+                 'install-autostart.ps1',
+                 'Запустить.cmd', 'Запустить.vbs',
                  'launch.vbs', 'README.md')) {
     $p = Join-Path $src $f
     if (Test-Path $p) { Copy-Item $p $dst -Force }
@@ -100,4 +102,8 @@ $lnk2.Save()
 
 Write-Host '  installed. Shortcut: "МиниГен — лайт (обслуживание входа)"' -ForegroundColor Green
 Write-Host '  Start it and press "Включить обслуживание".' -ForegroundColor Green
+Write-Host ''
+Write-Host '  Autostart with Windows (optional):' -ForegroundColor Cyan
+Write-Host '    powershell -ExecutionPolicy Bypass -File install-autostart.ps1'
+Write-Host '    (to turn it off:  ... -File install-autostart.ps1 -Disable)'
 Write-Host ''
