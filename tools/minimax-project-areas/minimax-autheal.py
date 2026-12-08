@@ -86,6 +86,28 @@ JOURNAL = Path(os.environ.get("LOCALAPPDATA", "")) / "mcode-web" / "journal.log"
 # обнулять «уже лечили» — иначе пул Кармана выжигается повторными лечениями.
 STATE_FILE = Path(os.environ.get("LOCALAPPDATA", "")) / "mcode-web" / "autheal-state.json"
 
+# ── Развод с лайт-версией МиниГена (заказ владельца 07.12.2026) ────────────
+#
+# Лайт-версия (`tools/minigen-lite/`) обслуживает главный десктоп одной
+# функцией: бесшовная переавторизация профиля по умолчанию. Полная версия
+# делает то же самое ⇒ без развода они дрались бы за один вход и сожгли бы
+# по аккаунту из пула Кармана.
+#
+# Развод — файловый и двусторонний:
+#   * `minigen-account-owner.json` — **маркер**: кто владеет ротацией главного
+#     десктопа сейчас (`lite` — лайт-версия, `full` — полная);
+#   * `minimax-account-switch.lock` — **лок** критической секции «взяли аккаунт →
+#     поставили»: обе версии берут его, поэтому две записи в стор не накладываются.
+#
+# ⚠️ Маркера нет или он нечитаем ⇒ поведение **прежнее** (владеет полная
+# версия). Правка только добавляет — ничего прежнего не меняет.
+OWNER_FILE = Path(os.environ.get("LOCALAPPDATA", "")) / "mcode-web" / "minigen-account-owner.json"
+SWITCH_LOCK_FILE = Path(os.environ.get("LOCALAPPDATA", "")) / "mcode-web" / "minimax-account-switch.lock"
+#: Сколько секунд лок считается живым (зависший — снимается по времени).
+SWITCH_LOCK_STALE = 180
+#: Сколько ждём лок, прежде чем сдаться.
+SWITCH_LOCK_WAIT = 30
+
 FAST_INTERVAL = 10       # секунд между проверками области, которая жива
 HEAL_QUIET = 180         # секунд до следующей проверки области, которую только
                         # что вылечили (сразу после лечения ловить нечего —
@@ -135,6 +157,7 @@ _state = {"last_heal": {}, "install": {}, "probe": {}, "pulls": {}, "backoff": {
 _last_verdict = {}      # прошлый вердикт по области — чтобы не писать в журнал
                         # одно и то же «лечить нечего» каждые 15 секунд
 _next_check = {}        # slug → время следующей проверки области
+_lite_notice = {}       # slug → «уже сказали, что область обслуживает лайт»
 
 
 # ────────────────────────────────────────────────────────── журнал и утилиты
@@ -373,6 +396,96 @@ def _fmt(ms) -> str:
     return mtime.fmt_ms(ms)
 
 
+# ───────────────────────────────────────────── развод с лайт-версией
+
+def _pid_alive(pid: int) -> bool:
+    """Жив ли процесс с таким pid."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-Process -Id %d -ErrorAction SilentlyContinue) -ne $null" % pid],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return "True" in (out.stdout or "")
+    except Exception:  # noqa: BLE001 — не смогли проверить ⇒ считаем живым
+        return True
+
+
+def lite_owns_main() -> bool:
+    """Владеет ли ротацией главного десктопа лайт-версия?
+
+    Да, если маркер говорит `lite` **и** процесс-владелец жив. Мёртвый
+    маркер (окно лайт-версии закрыли) ⇒ полная версия берёт главный десктоп
+    себе обратно.
+    """
+    try:
+        data = json.loads(OWNER_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or str(data.get("owner") or "") != "lite":
+        return False
+    try:
+        pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not pid:
+        return False
+    return _pid_alive(pid)
+
+
+@contextlib.contextmanager
+def account_switch_lock(timeout: int = SWITCH_LOCK_WAIT, stale: int = SWITCH_LOCK_STALE):
+    """Лок критической секции «взяли аккаунт → поставили» (общий с лайт-версией).
+
+    Файл берётся эксклюзивно (`O_CREAT|O_EXCL`) ⇒ две версии не могут держать
+    его одновременно; зависший лок снимается по времени.
+
+    Отдаёт `True`, если лок взят, и `False` — если занят (тогда вызывающий
+    должен тихо уйти, а не ждать).
+    """
+    got = False
+    deadline = time.time() + timeout
+    try:
+        SWITCH_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    while time.time() < deadline:
+        try:
+            fd = os.open(str(SWITCH_LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, json.dumps({"pid": os.getpid(),
+                                         "at": time.time()}).encode("utf-8"))
+            finally:
+                os.close(fd)
+            got = True
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - SWITCH_LOCK_FILE.stat().st_mtime
+                if age > stale:
+                    SWITCH_LOCK_FILE.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue
+            time.sleep(1.0)
+        except OSError:
+            time.sleep(1.0)
+    try:
+        yield got
+    finally:
+        if got:
+            try:
+                SWITCH_LOCK_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 # ────────────────────────────────────────────────────────── области
 
 def all_areas() -> list:
@@ -398,7 +511,18 @@ def all_areas() -> list:
         try:
             main = core.main_area()
             if Path(main["dir"]).is_dir():
-                out.append(main)
+                # ⚠️ **Развод с лайт-версией**: если ротацию главного десктопа
+                # взяла на себя лайт-версия (маркер `lite` + живой владелец) —
+                # полная версия главный десктоп НЕ трогает. Иначе две версии
+                # дрались бы за один вход и сожгли бы по аккаунту из пула.
+                if lite_owns_main():
+                    if not _lite_notice.get("main"):
+                        _lite_notice["main"] = True
+                        log("главный десктоп обслуживает лайт-версия — полная версия "
+                            "его не трогает")
+                else:
+                    _lite_notice.pop("main", None)
+                    out.append(main)
         except Exception:  # noqa: BLE001 — ядро сломано: главный просто не виден
             pass
     return out
@@ -1358,7 +1482,16 @@ def renew(switch, area: dict, burst: list = None) -> tuple:
     # «десктоп без входа» уже ничего не видит, а десктоп при этом может
     # продолжать показывать экран «Create an account or log in to continue».
     was_logged_out = bool(login_lost(area["dir"]))
-    rc, why = pull_account(switch, area)
+    # ⚠️ **Лок смены входа** (развод с лайт-версией): критическая секция «взяли
+    # аккаунт → поставили» — общая с лайт-версией. Лок не даёт двум версиям
+    # писать в стор одновременно (две копии авторизации делят одноразовый
+    # refresh и ломают друг друга, [G623]).
+    with account_switch_lock() as got_lock:
+        if not got_lock:
+            log("%s: лок смены входа занят (другая версия МиниГена меняет вход) — "
+                "пропускаю" % area["title"])
+            return False, "лок смены входа занят другой версией МиниГена"
+        rc, why = pull_account(switch, area)
     if rc != 0:
         # ⚠️ Пул не дал ⇒ **своя ротация**: живой аккаунт из области, где
         # владелец **не работает**. Это последний довод, но он **спасает
