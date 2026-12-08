@@ -69,7 +69,6 @@ ROLE_FIELDS = ("slug", "title", "kind", "does", "launches", "hands_off",
 EXPERIENCE_PATHS = (
     "docs/SESSION_HANDOFF.md",
     "mailbox/to-brain",
-    "tools/minigen-gui/bridge/agent-templates/ideas/skills",
     "tools/minigen-gui/docs/knowledge-pack.md",
 )
 
@@ -199,7 +198,8 @@ def check_role_rules(registry: dict, failures: list[str]) -> None:
         # Программист: стек проекта и лучшие скиллы проекта, а не общие.
         ("programmer", "does", ("стек",), "знает стек проекта"),
         ("programmer", "does", ("скилл",), "берёт лучшие скиллы проекта"),
-        ("programmer", "reads", ("skills",), "читает скиллы проекта"),
+        ("programmer", "reads", ("knowledge-pack",),
+         "читает сводку программы о себе"),
         # Разведчик: только названный участок.
         ("scout", "does", ("названн",), "ходит по названному участку"),
         ("scout", "does", ("весь проект",), "не штудирует весь проект"),
@@ -482,37 +482,34 @@ def check_update_rule(failures: list[str]) -> None:
 # ──────────────────────────────────────────── связь с советом программы
 
 def check_program_council(registry: dict, failures: list[str]) -> None:
-    """Роли, переиспользующие совет программы, ссылаются на существующие брифы."""
-    print("10) связь с советом в программе")
+    """Совета внутри программы больше нет — и в реестре нет ссылок на него.
+
+    ⚠️ Переписано 08.12.2026 (рефакторинг основной версии): совет
+    специалистов жил вместе со встроенной нейросетью программы и вырезан.
+    Проектный совет (этот реестр) остался — он работает в сессии, а не в
+    программе.
+    """
+    print("10) совета внутри программы нет, и ссылок на него нет")
     program_registry = (REPO / "tools" / "minigen-gui" / "bridge" / "council"
                         / "registry.json")
-    try:
-        program = json.loads(read(program_registry))
-    except ValueError:
-        failures.append("реестр совета программы не прочитан")
-        print("   FAIL: реестр совета программы не прочитан")
+    if program_registry.exists():
+        failures.append("в программе остался совет специалистов: %s" % program_registry)
+        print("   FAIL: в программе остался совет специалистов: %s" % program_registry)
         return
-    program_slugs = {str(item.get("slug"))
-                     for item in (program.get("roles") or []) if isinstance(item, dict)}
     for item in registry.get("roles") or []:
         if not isinstance(item, dict):
             continue
-        slug = str(item.get("slug") or "")
-        linked = item.get("in_program_role")
-        if not linked:
-            continue
-        if str(linked) not in program_slugs:
-            failures.append("роль %s ссылается на несуществующую роль программы: %s"
-                            % (slug, linked))
-            print("   FAIL: роль %s ссылается на несуществующую роль программы: %s"
-                  % (slug, linked))
+        if item.get("in_program_role"):
+            failures.append("роль %s ссылается на роль программы: %s"
+                            % (item.get("slug"), item.get("in_program_role")))
+            print("   FAIL: роль %s ссылается на роль программы: %s"
+                  % (item.get("slug"), item.get("in_program_role")))
     council_text = read(DOCS["council"])
-    if "minigen_council.py" not in council_text:
-        failures.append("в реестре ролей нет ссылки на совет программы")
-        print("   FAIL: в реестре ролей нет ссылки на совет программы")
+    if "minigen_council.py" in council_text:
+        failures.append("в реестре ролей есть ссылка на совет программы")
+        print("   FAIL: в реестре ролей есть ссылка на совет программы")
     if not failures:
-        print("   ок: ссылки на совет программы существуют")
-
+        print("   ок: ссылок на совет программы не осталось")
 
 # ────────────────────────────────────────── роли в документе и в приёме
 

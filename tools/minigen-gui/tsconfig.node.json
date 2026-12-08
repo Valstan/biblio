@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022"],
+    "lib": ["ES2022", "DOM"],
     "types": ["node", "electron-vite/node"],
     "strict": true,
     "noUnusedLocals": true,
@@ -23,5 +23,6 @@
     "src/preload/**/*",
     "src/shared/**/*",
     "tests/**/*"
-  ]
+  ],
+  "//": "⚠️ `DOM` в lib — из-за папки `tests/`: она в этом проекте тоже, а тесты проверяют и модули окна (`src/renderer/src/api.ts` и др.), а тем нужен `window`. Без `DOM` типы окна не проверялись бы вовсе."
 }

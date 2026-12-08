@@ -9,7 +9,8 @@
 #   1) проверяет Node.js (нужен для сборки окна) и Python (нужен мосту);
 #   2) ставит зависимости и собирает программу;
 #   3) УСТАНАВЛИВАЕТ программу в своё место: %LOCALAPPDATA%\Programs\МиниГен
-#      — и только потом делает ярлыки (рабочий стол + автозапуск демонов).
+#      — и только потом делает ярлык на рабочем столе (автозапуск при входе в
+#      Windows **выключен**: заказ владельца 08.12.2026).
 #
 # ⚠️ Почему программа ставится отдельно от репозитория (23.11): если она
 # живёт в рабочем дереве, её версия зависит от того, какая ветка там
@@ -130,10 +131,15 @@ if not exist "%~dp0electron\dist\electron.exe" (
 )
 start "" "%~dp0electron\dist\electron.exe" "%~dp0app"
 "@
-Write-AsciiFile (Join-Path $installRoot "Автозапуск.cmd") @"
+# ⚠️ Ручной запускатель фонового режима (**не автозапуск**: заказ владельца
+# 08.12.2026 — основная версия не должна подниматься при входе в Windows).
+# Фоновый режим по-прежнему доступен, но только вручную:
+#   "%~dp0Фоновый режим.cmd"
+Write-AsciiFile (Join-Path $installRoot "Фоновый режим.cmd") @"
 @echo off
-rem MiniGen background mode: the daemons (healer, network watcher, session
-rem watcher) are kept alive without a window. ASCII only.
+rem MiniGen background mode (MANUAL start, not an autostart entry): the daemons
+rem (healer, network watcher, session watcher) stay alive without a window.
+rem ASCII only.
 setlocal
 cd /d "%~dp0"
 set "PYTHONW=%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe"
@@ -169,9 +175,26 @@ if (Test-Path $oldPanelShortcut) {
     }
 }
 
-# ── автозапуск: демоны должны жить без окна ────────────────────────────────
+# ── автозапуск: ВЫКЛЮЧЕН (заказ владельца 08.12.2026) ────────────────────────
+# ⚠️ Основная версия «МиниГена» **не должна** подниматься при входе в
+# Windows: её дорабатывают отдельно, а аккаунтами ведёт лайт-версия.
+# Поэтому установщик автозапуск **не создаёт**, а наоборот — убирает всё, что
+# осталось от прежних установок (обратимо: ярлык просто переименовывается в
+# «.lnk.disabled», как уже сделано с «portfolio-tunnel.vbs.disabled»).
 $startup = [Environment]::GetFolderPath("Startup")
-$oldStartup = Join-Path $startup "МиниГен.lnk"
+foreach ($stale in @("МиниГен (демоны).lnk", "МиниГен.lnk", "МиниГен (автозапуск).lnk")) {
+    $path = Join-Path $startup $stale
+    if (Test-Path $path) {
+        try {
+            Rename-Item -LiteralPath $path -NewName "$stale.disabled" -Force
+            Write-Host "Автозапуск демонов выключен: $path → $stale.disabled" -ForegroundColor Yellow
+        } catch {
+            Write-Host "Автозапуск не выключен ($path): $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+}
+# ⚠️ Старый ярлык супервизора прежней панели (:8098) — тоже след автозапуска.
+$oldStartup = Join-Path $startup "МиниГен.lnk.disabled"
 if (Test-Path $oldStartup) {
     try {
         $oldLink = (New-Object -ComObject WScript.Shell).CreateShortcut($oldStartup)
@@ -180,23 +203,6 @@ if (Test-Path $oldStartup) {
             Write-Host "Старый автозапуск (супервизор старой панели) убран" -ForegroundColor Yellow
         }
     } catch {}
-}
-$pyw = Find-Pythonw
-if ($pyw) {
-    try {
-        $shell = New-Object -ComObject WScript.Shell
-        $autoLink = $shell.CreateShortcut((Join-Path $startup "МиниГен (демоны).lnk"))
-        $autoLink.TargetPath = $pyw
-        $autoLink.Arguments = '"' + (Join-Path $appDir "bridge\minigen_bridge.py") + '" --daemon'
-        $autoLink.WorkingDirectory = (Join-Path $appDir "bridge")
-        $autoLink.Description = "МиниГен — фоновый режим: сторожа аккаунтов, сети и сессий"
-        $autoLink.Save()
-        Write-Host "Автозапуск демонов: $(Join-Path $startup 'МиниГен (демоны).lnk')" -ForegroundColor Green
-    } catch {
-        Write-Host "Автозапуск не настроен: $($_.Exception.Message)" -ForegroundColor Yellow
-    }
-} else {
-    Write-Host "pythonw.exe не найден — автозапуск демонов не настроен." -ForegroundColor Yellow
 }
 
 # ── где исходники: программа правит их через PR ────────────────────────────

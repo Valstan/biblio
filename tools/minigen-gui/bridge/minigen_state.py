@@ -1,10 +1,20 @@
 """Сбор состояния «МиниГена» — слой 2, единый источник правды.
 
-Зачем этот модуль. До сих пор состояние жило в трёх местах: веб-панель
-(`mcode-panel.js`) собирала его сама, три демона — каждый по-своему, и
-файлы состояния на диске. Новая программа обязана показывать ОДНО и то же
-состояние — и в окне, и в чате с встроенной нейросетью. Значит, сбор живёт
-в одном месте, а GUI и агент читают его одним кодом.
+⚠️ **Ядро после рефакторинга (заказ владельца 08.12.2026).** Модуль оставлен
+только ради пяти вещей, без которых основная версия не может выполнить свою
+роль:
+
+1. **запуск/останов демонов** — конфигурация и список демонов;
+2. **индикация состояния входа/аккаунта/очков** — `local_account()`,
+   `account_facts()` (в `minigen_accounts.py`);
+3. **журнал обслуживания и разбор ошибок** — `read_journal()`,
+   `classify_reason()`;
+4. **решения владельца по аккаунтам** — область видна и её можно переключить;
+5. **настройки** — что программа помнит о себе.
+
+Всё остальное (сеть, статистика, активность областей, режимы запуска агентов,
+реестр агентов на GitHub) **убрано**: либо это не ядро, либо это дублирует
+лайт-версию. Что и почему — в отчёте рефакторинга.
 
 Правила модуля:
 
@@ -34,115 +44,44 @@ HERE = Path(__file__).resolve().parent
 # ⚠️ 23.11: тут была ошибка, и её нашла встроенная нейросеть (PR #72).
 # Ошибка была не в «сколько parent'ов», а в том, что папка не была указана:
 # `HERE.parent.parent` — это `tools/`, а нужен `tools/minimax-project-areas`.
-# Первая правка (три parent'а) увела на корень репозитория — мимо.
-# Теперь путь проверяется тестом, а не «на глаз».
 REPO_TOOLS = HERE.parent.parent / "minimax-project-areas"
-# Корень репозитория: `tools/minigen-gui/bridge` → `tools/minigen-gui` →
-# `tools` → корень. Нужен, чтобы окно, запущенное из дерева (разработка),
-# показывало коммит рабочего дерева, а не «неизвестна».
-# ⚠️ 24.11: этой константы не было, и `program_version()` падал с NameError
-# (его ловили) ⇒ в окне разработки «Версия: неизвестна».
+# Корень репозитория: `tools/minigen-gui/bridge` → `tools/minigen-gui` → `tools`
+# → корень. Нужен, чтобы окно, запущенное из дерева (разработка), показывало
+# коммит рабочего дерева, а не «неизвестна».
 REPO = HERE.parent.parent.parent
 LIVE_BIN = Path(os.environ.get("MINIGEN_BIN", r"C:\Users\valstan\bin"))
 AREAS_ROOT = Path(os.environ.get("MINIMAX_AREAS_ROOT",
                                   str(Path.home() / ".minimax-areas")))
 GUI_HOME = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "minigen-gui"
 SETTINGS_FILE = GUI_HOME / "settings.json"
-#: Локальная база «МиниГена» — свои данные программы (промты, планы и всё,
-#: что программа складывает в базу). Рядом с настройками, но **вместо них не
-#: вместо**: настройки читаются на каждом старте, база — данные (промт #92).
-#: Схема базы не привязана к версии программы: новый вид данных — это новая
-#: запись в общем контейнере, а не новая таблица.
-DB_FILE = GUI_HOME / "minigen.db"
-#: Папка для выгрузок базы (по умолчанию) — внутри дома программы, наружу
-#: файл уходит только по явному действию оператора.
-EXPORT_DIR = GUI_HOME / "exports"
 
+#: Настройки программы.
+#:
+#: ⚠️ **Ключи, которые читает кто-то ещё, из этого списка нельзя убирать:**
+#: - `model` и `modelEffort` читает ядро (`minigen_core.model_preferences`) —
+#:   это выбор модели области, и он действует без окна;
+#: - `codeRepo` пишет раскатка (`minigen_rollout.py`) — это путь к исходникам.
 DEFAULT_SETTINGS: dict[str, Any] = {
     # как часто окно перечитывает состояние, мс
     "refreshMs": 5000,
-    # автообновление журнала во вкладке «Журнал»
+    # сколько строк журнала показывать в экране «Журнал»
     "journalTail": 200,
-    # поднимать ли демонов, если их не жилёт (старая панель архивирована —
-    # демонов держит сама программа)
+    # поднимать ли демонов, если их не жилёт (демонов держит сама программа)
     "manageDaemons": True,
-    # область, чей конфиг провайдера использует чат
-    "modelArea": "minigen",
     # модель по умолчанию (пусто = взять defaultModel из config.yaml)
     "model": "",
     # окно контекста модели (0 = взять родное значение области/модели)
     "modelContext": 0,
     # уровень эффорта модели (пусто = взять родное значение области/модели)
     "modelEffort": "",
-    # разложить выбранные настройки по рабочим областям (их родные дефолты)
-    "modelApplyToAreas": False,
-    # окно чата: подтверждать опасные действия
-    "confirmDangerous": True,
-    # сколько строк журнала хранить для статистики
-    "statsWindow": 5000,
-    # где исходники программы (для правок и PR): программа может стоять
-    # отдельно от репозитория — тогда путь задаёт установщик
-    "codeRepo": "",
-    # реестр агентов «МиниГена» (репозиторий на GitHub — источник правды:
-    # по нему агента восстанавливают на любой машине)
-    "agentsRegistry": "Valstan/minigen-agents",
-    # где живут рабочие репозитории агентов
-    "agentsWorkspace": r"D:\valstan\REPO",
     # область-шаблон авторизации: из неё новые области копируют вход.
     # ⚠️ Держим его и здесь, а не только в конфиге областей: конфиг —
     # локальная вещь машины, и при его потере (живой случай 28.11) новая
     # область вышла бы без входа. Пусто — ищем сами (см. `auth_template`).
     "authTemplate": "",
-    # где лежат промты: в базе «МиниГена» или на внешнем ресурсе (Карман)
-    "promptStore": "local",
-    # раздавать ли промты рабочим областям без живого оператора
-    "promptAutoDispatch": False,
-    # совет специалистов: обсуждать ли новое задание перед работой
-    "councilEnabled": True,
-    # ⚠️ Режим запуска агента **по умолчанию** (промт КАРМАНА #283): "desktop"
-    # (свой десктоп) / "tab" (вкладка внутри «МиниГена») / "headless" (вовсе
-    # без окна). Это **машинная настройка**: на другой машине у владельца
-    # должны быть свои локальные области и свой режим по умолчанию (канон
-    # владельца 27.11) ⇒ в публичный репозиторий она не едет.
-    "agentLaunchMode": "desktop",
-    # сколько ролей совета реально отвечают на задачу (совет дорог)
-    "councilMaxRoles": 3,
-    # сколько раундов задачи может занять совет специалистов (дефолт — из
-    # живых проб 26.11; решение — за владельцем)
-    "councilRounds": 12,
-    # гарантированный запас шагов для работы после обсуждения совета
-    "councilWorkFloor": 12,
-    # режим копии: "" (не выбран — определяется по состоянию машины),
-    # "own" (свой репозиторий на GitHub), "shared" (папка в общем
-    # репозитории), "local" (только локально, без сети)
-    "copyMode": "",
-    # репозиторий копии (в режиме «свой репозиторий»): Valstan/minigen-<id>
-    "copyRepo": "",
-    # где лежит токен копии (в сторе на машине, вне репозитория) — само
-    # значение в настройках не хранится, только путь
-    "copyTokenPath": "",
-    # отпечаток токена (идентификатор): секрета не раскрывает
-    "copyTokenId": "",
-    # папка копии в общем репозитории: copies/<идентификатор копии>/
-    "copyTokenFolder": "",
-    # раздел КАРМАНА, куда уходят заявки на токен
-    "copyRequestsSection": "MiniGen-tokens",
-    # ── ТИК-ТАК: круглосуточный планировщик работы агентов (решение D-274) ──
-    # ⚠️ Ключи обязаны быть здесь: `write_settings` пишет **только известные**
-    # ключи, а всё, чего в `DEFAULT_SETTINGS` нет, — молча отбрасывает.
-    # включён ли планировщик (по умолчанию выключен: решение владельца —
-    # сначала заработать, потом включить)
-    "tickEnabled": False,
-    # как часто планировщик делает проход (секунды)
-    "tickIntervalSec": 30,
-    # цели планировщика: список словарей (имя, область, интервал, промт, …)
-    "tickTargets": [],
-    # подстраивать ли частоту и число целей под нагрузку машины и свободные места
-    "tickAdaptive": True,
-    # пороги адаптации: % CPU, свободная память (МБ), свободные места флота
-    "tickCpuHigh": 85,
-    "tickRamLowMb": 2048,
-    "tickMinFreePlaces": 1,
+    # где исходники программы (для правок и PR): программа может стоять
+    # отдельно от репозитория — тогда путь задаёт установщик
+    "codeRepo": "",
 }
 
 
@@ -191,10 +130,6 @@ def load_daemons() -> dict[str, Any]:
         ("sessionwatch", "minimax-sessionwatch.py"),
         ("netwatch", "minimax-netwatch.py"),
         ("autheal", "minimax-autheal.py"),
-        # ⚠️ Живой случай 02.12.2026: будильник кормил не ту сессию — потому что
-        # не знал, где сессия Управляющего области. Канон — паспорт области
-        # (`manager::<область>`); он живёт в модуле паспортов ⇒ подключаем его.
-        ("thread", "minigen_thread.py"),
     ):
         path = base / file
         if path.is_file():
@@ -231,15 +166,35 @@ def read_settings() -> dict[str, Any]:
 
 
 def write_settings(patch: dict[str, Any]) -> dict[str, Any]:
-    """Записать настройки (только известные ключи) и вернуть результат."""
+    """Записать настройки и вернуть результат.
+
+    ⚠️ **Чужие ключи не трогаем.** В этом же файле раскатка (`minigen_rollout.py`)
+    держит `codeRepo`, а ядро (`minigen_core.model_preferences`) читает `model`
+    и `modelEffort`. Если бы запись умела только известные ключи, то первый же
+    чужой ключ, добавленный мимо программы, молча пропадал бы. Поэтому:
+    известные ключи обновляются, остальные **сохраняются как есть**.
+    """
     cur = read_settings()
     for key, value in (patch or {}).items():
         if key in DEFAULT_SETTINGS:
             cur[key] = value
     try:
+        raw: dict[str, Any] = {}
+        if SETTINGS_FILE.is_file():
+            try:
+                loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw = loaded
+            except (OSError, ValueError):
+                raw = {}
+    except OSError:
+        raw = {}
+    merged = dict(raw)
+    merged.update({k: v for k, v in cur.items() if k in DEFAULT_SETTINGS})
+    try:
         GUI_HOME.mkdir(parents=True, exist_ok=True)
         tmp = SETTINGS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(SETTINGS_FILE)          # атомарно: читатель не увидит половину
     except OSError:
         pass
@@ -363,10 +318,7 @@ def guard_area_slugs() -> set[str]:
     ⚠️ Ориентир — **живой файл** (`mcode-project-areas.json`), а не его
     локальная копия. Копия хранит **предыдущую** версию списка, поэтому после
     удаления области (решение владельца, промт КАРМАНА #208) она годами
-    значит «есть». Ориентир по копии запирал запись **навсегда**: любая запись
-    списка с тем же составом выглядела как «уменьшение», и переключатель
-    водителя не писался **ни в одной области** — молча, без ошибки в окне
-    (живой случай 29.11: удалённый агент «orca» держал запись запертой).
+    значит «есть».
 
     Если живой файл **не читается** — правда одна у копии, и ориентиром
     служит она.
@@ -402,50 +354,16 @@ def local_area_slugs() -> list[str]:
     return out
 
 
-def registry_areas() -> list[dict[str, Any]]:
-    """Области агентов из реестра (репозиторий на GitHub — источник правды).
-
-    У агента есть и область, и рабочее место (репозиторий). Если конфиг
-    потерян, реестр остаётся верным источником: по нему область
-    восстанавливается вместе с рабочей папкой.
-    """
-    try:
-        import minigen_agents as agents_mod
-        out: list[dict[str, Any]] = []
-        for manifest in agents_mod.list_agents():
-            slug = agents_mod.area_slug(manifest)
-            if not slug:
-                continue
-            folder = ""
-            repo = str(manifest.get("repo") or "")
-            if repo:
-                path = agents_mod.work_repo_path(repo)
-                folder = str(path) if path.is_dir() else ""
-            out.append({
-                "slug": slug,
-                "title": str(manifest.get("title") or slug),
-                "folder": folder,
-                "karman": slug,
-                "autoheal": True,
-            })
-        return out
-    except Exception:  # noqa: BLE001 — реестр не должен ломать список областей
-        return []
-
-
 def merged_projects() -> list[dict[str, Any]]:
-    """Все области, которые машина знает: конфиг, его копия и локальные
-    каталоги данных.
+    """Все области, которые машина знает: конфиг и локальные каталоги данных.
 
     ⚠️ Это **объединение**, а не замена: ни одна известная область не
     теряется. Именно этим список и восстанавливается после потери
-    конфига (живой случай 28.11: конфиг пропал, окно показало «0 областей»,
-    и создание агента область не заводило — дефект `or []` в `cmd_create`).
+    конфига (живой случай 28.11: конфиг пропал, окно показало «0 областей»).
 
-    ⚠️ **Реестр агентов сюда не входит**: агент, заведённый на другой
-    машине, не превращается в область этой машины (у него тут нет ни
-    каталога, ни входа). Агенты окно показывает из реестра — и завести
-    область такого агента можно одной кнопкой.
+    ⚠️ **Реестр агентов сюда не входит** (он жил в `minigen_agents.py`, а тот
+    вырезан): агент, заведённый на другой машине, не превращается в область
+    этой машины (у него тут нет ни каталога, ни входа).
     """
     cfg = read_projects()
     out: list[dict[str, Any]] = []
@@ -467,18 +385,9 @@ def merged_projects() -> list[dict[str, Any]]:
     for project in (cfg.get("projects") or []):
         add(project)
     # ⚠️ Резервная копия сюда **не подмешивается**: `read_projects()` уже
-    # вернул её вместо конфига, когда конфиг потерян (восстановление). Если
-    # же конфиг на месте — он истина, и подмешивание копии воскресило бы
-    # удалённого агента (промт КАРМАНА #208: удаление — решение владельца).
+    # вернул её вместо конфига, когда конфиг потерян (восстановление).
     for slug in local_area_slugs():
         add({"slug": slug})
-    # У области без рабочей папки берём папку из реестра (у агента она есть).
-    by_slug = {str(p.get("slug") or ""): p for p in registry_areas()}
-    for item in out:
-        if not item.get("folder"):
-            hint = by_slug.get(str(item.get("slug") or "")) or {}
-            if hint.get("folder"):
-                item["folder"] = hint["folder"]
     return out
 
 
@@ -486,8 +395,7 @@ def areas_selfheal(force: bool = False) -> dict[str, Any]:
     """Починить список областей, если он пуст или конфиг пропал.
 
     Вызывается один раз при старте программы. Обычный путь (конфиг на месте
-    и области есть) — дешёвый: одна проверка без записи. `force=True` —
-    пересобрать список насильно (кнопка «Починить список» в окне).
+    и области есть) — дешёвый: одна проверка без записи.
     """
     cfg = read_projects()
     projects = cfg.get("projects") or []
@@ -539,7 +447,7 @@ def write_projects(cfg: dict[str, Any],
 
     Атомарность на Windows не бесплатна: `os.replace` поверх файла, который
     сейчас открыт другим процессом (читатель в Python держит файл без
-    FILE_SHARE_DELETE), отказывает с PermissionError. Поэтому
+    FILE_SHARE_DELETE), отказывает в PermissionError. Поэтому
     переименование повторяем: окно у читателя — миллисекунды. Если и это
     не помогло — пишем на место: действие владельца важнее атомарности, а
     читатель при сбое разбора перечитывает файл.
@@ -548,29 +456,18 @@ def write_projects(cfg: dict[str, Any],
     **чисто локальная вещь компьютера** (канон владельца 27.11): рабочие
     области агентов и их состав живут на машине, и в GitHub этому файлу не
     место ⇒ копии в репозитории больше нет, и **единственная** страховка —
-    рядом на диске. Без неё побитый файл = потерянные области и потерянный
-    `authTemplate` (путь к области с авторизацией).
+    рядом на диске.
 
     Правила копии (проверены приёмкой):
 
     - текущий файл **читается** ⇒ в копию уходит **предыдущая годная версия**;
-    - текущий файл **бит** ⇒ хорошая копия **не трогается** (битое в копию не
-      годится);
-    - копии **не было** ⇒ после записи она появляется (иначе после первой
-      записи страховки нет вовсе).
+    - текущий файл **бит** ⇒ хорошая копия **не трогается**;
+    - копии **не было** ⇒ после записи она появляется.
 
     ⚠️ **Страховка от потери.** Запись, которая уменьшает список областей
     **относительно живого файла**, — это **потеря**, а не замысел, и такой
     файл не пишется (живой случай 28.11: пустой список записался поверх
-    списка, и области исчезли из окна навсегда). Отключается только явно:
-    `allow_shrink=True` — так удаляет агента **владелец** (промт КАРМАНА
-    #208).
-
-    ⚠️ Ориентир страховки — **живой файл**, а не его локальная копия:
-    копия хранит *предыдущую* версию списка, поэтому после удаления области
-    она годами значит «есть» — и страховка запирала запись **навсегда**
-    (живой случай 29.11: удалённый агент «orca» держал запись запертой, и
-    переключатель водителя не писался ни в одной области — молча).
+    списка, и области исчезли из окна навсегда).
     """
     core = load_daemons()["core"]
     try:
@@ -618,12 +515,8 @@ def write_projects(cfg: dict[str, Any],
 def enforce_autoheal() -> list[str]:
     """Привести области к автомату аккаунтов (промт КАРМАНА #182).
 
-    Ручного режима в «МиниГене» больше нет: колонка «Режим» убрана из окна
-    вместе с переключателем («Автомат / Вручную»), и **выключить автомат
-    нечем**. Значит в сохранённом состоянии области не должно остаться
-    области с выключенным автоматом — приводим их к автомату (решение
-    владельца: при обновлении автомат включается у всех областей
-    принудительно).
+    Ручного режима в «МиниГене» больше нет ⇒ в сохранённом состоянии области
+    не должно остаться области с выключенным автоматом.
 
     Возвращает список областей, которые переведены в автомат (пусто — все
     уже в автомате, и тогда файл не трогаем вовсе).
@@ -660,6 +553,8 @@ def _copy_if_valid(src: Path, dst: Path) -> bool:
         return False
     return True
 
+
+# ───────────────────────────────────────────────────── вход и аккаунт области
 
 def local_account(mods: dict[str, Any], area_dir: Path) -> dict[str, Any]:
     """Состояние входа области — по локальным файлам, БЕЗ запроса вендору.
@@ -702,237 +597,37 @@ def local_account(mods: dict[str, Any], area_dir: Path) -> dict[str, Any]:
     return out
 
 
-def driver_of_area(mods: dict[str, Any], area: dict[str, Any]) -> dict[str, Any]:
-    """Кто водит сессиями в области сейчас (промт КАРМАНА #174).
+def areas_state(mods: dict[str, Any], only_running: bool = False) -> list[dict[str, Any]]:
+    """Список областей с их живым состоянием.
 
-    Правило «один водитель на проект»: либо «Управляющий», либо автомат
-    управления сессиями, либо никто. Переключатель проекта (`driver`) важнее
-    правила; правило по умолчанию — «если в области работает Управляющий, водит
-    он, иначе автомат».
-
-    ⚠️ Ядро на машине может быть старше программы (без `driver_of`) — тогда
-    честно говорим «не знаю», а не выдумываем водителя.
+    ⚠️ **Состав полей — минимальный, по критериям ядра:**
+    - `account` — состояние входа (критерий «индикация входа/аккаунта»);
+    - `running` — жив ли десктоп области (критерий «демоны»);
+    - `driver` — кто водит сессиями (это читает ядро, без сети).
     """
-    core = mods["core"]
-    fn = getattr(core, "driver_of", None)
-    if fn is None:
-        return {"driver": "", "title": "—",
-                "why": "ядро без правила водителя (обновите демоны)",
-                "source": ""}
-    try:
-        out = fn(area) or {}
-    except Exception:  # noqa: BLE001 — водитель не должен ломать окно
-        return {"driver": "", "title": "—", "why": "водителя не определили",
-                "source": ""}
-    return {"driver": str(out.get("driver") or ""),
-            "title": str(out.get("title") or ""),
-            "why": str(out.get("why") or ""),
-            "source": str(out.get("source") or "")}
-
-
-# ────────────────────────────────────────────────────────── активность области
-#
-# Промт КАРМАНА #208: у области должен быть **счётчик активности** — сколько
-# раз она получала аккаунты и обновления аккаунтов MiniMax из Кармана.
-#
-# Считаем **по журналу автомата аккаунтов** — это единственное место, где
-# видно, кому и когда Карман отдал аккаунт. Ничего не придумывается на глаз:
-# счётчик — это посчитанные следы.
-#
-# Два события (слова владельца — «получение аккаунтов и обновления аккаунтов»):
-#
-# - **«Карман отдал: id=…»** — Карман выдал области аккаунт;
-# - **«аккаунт получен»** — автомат поставил этот аккаунт в область (обновил
-#   вход).
-#
-# ⚠️ «Карман отдал негодный токен — пробую следующий» — это **отказ**, а не
-# выдача: поэтому маркер с двоеточием («Карман отдал:»), а не без него.
-
-ACTIVITY_GRANTED_MARK = "карман отдал:"
-ACTIVITY_UPDATED_MARK = "аккаунт получен"
-
-#: Кэш счёта: пересчитываем, только когда журнал изменился (подпись — время
-#: и размер файла). Журнал на машине — мегабайты, а окно спрашивает список
-#: областей каждые несколько секунд.
-_ACTIVITY_CACHE: dict[str, Any] = {"key": None, "data": {}}
-
-
-def _journal_signature(path: Path) -> tuple[str, int, int]:
-    """Подпись журнала (путь + время изменения + размер) — для кэша счёта."""
-    try:
-        st = path.stat()
-        return (str(path), st.st_mtime_ns, st.st_size)
-    except OSError:
-        return (str(path), 0, 0)
-
-
-def activity_counters(mods: dict[str, Any],
-                       areas: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
-    """Счётчики активности областей — по журналу автомата аккаунтов.
-
-    Возвращает словарь `slug → {granted, updated, total, last}`:
-
-    - `granted` — сколько раз Карман отдал области аккаунт;
-    - `updated` — сколько раз автомат обновил вход области;
-    - `total` — сумма (её и показывает окно);
-    - `last` — когда было последнее такое событие.
-
-    Пустой счётчик у области, вовсе не получавшей аккаунтов, — это **ноль**,
-    а не «нет данных»: так владелец видит, что агент простаивал.
-    """
-    core = mods["core"]
-    path = core.JOURNAL
-    signature = _journal_signature(path)
-    if _ACTIVITY_CACHE.get("key") == signature:
-        return dict(_ACTIVITY_CACHE.get("data") or {})
-    areas = list(areas if areas is not None else core.areas())
-    counters: dict[str, dict[str, Any]] = {
-        str(area["slug"]): {"granted": 0, "updated": 0, "total": 0, "last": ""}
-        for area in areas
-    }
-    # заголовок строки журнала — название области («Память: …»)
-    by_title: dict[str, str] = {}
-    # раздел КАРМАНА → области (может быть несколько — тогда по разделу не
-    # определяем: счётчик не должен достаться не той области)
-    by_karman: dict[str, list[str]] = {}
-    for area in areas:
-        slug = str(area["slug"])
-        by_title[str(area.get("title") or slug).strip().lower()] = slug
-        by_karman.setdefault(str(area.get("karman") or slug).strip().lower(),
-                              []).append(slug)
-    try:
-        raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        raw = []
-    for line in raw:
-        ts, rest = split_journal_line(line)
-        low = rest.lower()
-        granted = ACTIVITY_GRANTED_MARK in low
-        updated = ACTIVITY_UPDATED_MARK in low
-        if not granted and not updated:
-            continue
-        slug = _journal_area_slug(rest, by_title, by_karman)
-        if not slug:
-            continue
-        rec = counters.get(slug)
-        if rec is None:
-            continue
-        if granted:
-            rec["granted"] += 1
-        if updated:
-            rec["updated"] += 1
-        rec["total"] = rec["granted"] + rec["updated"]
-        if ts and ts > str(rec.get("last") or ""):
-            rec["last"] = ts
-    _ACTIVITY_CACHE["key"] = signature
-    _ACTIVITY_CACHE["data"] = counters
-    return dict(counters)
-
-
-def _journal_area_slug(text: str, by_title: dict[str, str],
-                       by_karman: dict[str, list[str]]) -> str:
-    """К какой области относится строка журнала.
-
-    Порядок:
-
-    1. **заголовок строки** («Память: …») — название области: самое точное;
-    2. **раздел КАРМАНА** («(проект memory)») — только если он указывает на
-       одну область (у нескольких областей раздел бывает общий);
-    3. **имя каталога** («p-brain») — запасной путь.
-    """
-    head = text.split(":", 1)[0].strip().lower()
-    if head and head in by_title:
-        return by_title[head]
-    m = re.search(r"\(проект\s+([^)]+)\)", text, re.IGNORECASE)
-    if m:
-        names = by_karman.get(m.group(1).strip().lower()) or []
-        if len(names) == 1:
-            return names[0]
-    m = AREA_RE.search(text)
-    if m:
-        return m.group(1)
-    return ""
-
-
-def launch_mode_of(area: dict[str, Any], mods: dict[str, Any] | None = None) -> str:
-    """Действующий режим запуска агента области (промт КАРМАНА #283).
-
-    ⚠️ Режим области важнее общего: если область объявила свой — он и
-    действует; иначе берётся режим по умолчанию (машинная настройка).
-    """
-    import minigen_launch as launch_mod
-    own = str((area or {}).get("launch") or "").strip().lower()
-    if own and own in launch_mod.MODES:
-        return own
-    return launch_mod.default_mode()
-
-
-def launch_title_of(area: dict[str, Any], mods: dict[str, Any] | None = None) -> str:
-    """Человеческое имя режима запуска области."""
-    import minigen_launch as launch_mod
-    return launch_mod.mode_title(launch_mode_of(area, mods))
-
-
-def areas_state(mods: dict[str, Any], include_sessions: bool = True,
-                only_running: bool = False) -> list[dict[str, Any]]:
-    """Список областей с их живым состоянием."""
     core = mods["core"]
     running = core.running_areas() or set()
     all_areas = core.areas()
-    # счётчик активности — по журналу автомата аккаунтов (промт КАРМАНА #208)
-    activity = activity_counters(mods, all_areas)
     out: list[dict[str, Any]] = []
     for area in all_areas:
         dir_name = area["dir"].name
         is_running = dir_name in running
         if only_running and not is_running:
             continue
-        item: dict[str, Any] = {
+        out.append({
             "slug": area["slug"],
             "title": area["title"],
             "folder": area.get("folder") or "",
             "karman": area.get("karman") or area["slug"],
-            # ⚠️ Промт КАРМАНА #182: автомат аккаунтов всегда включён. Берём
-            # правило из ядра, но с запасным значением `True` — на машине может
-            # стоять старое ядро (без константы), а ручного режима больше нет
-            # ни в какой версии.
+            # ⚠️ Промт КАРМАНА #182: автомат аккаунтов всегда включён.
             "autoheal": bool(getattr(core, "AUTOHEAL_ALWAYS", True)),
             "dir": str(area["dir"]),
             "running": is_running,
             "exists": area["dir"].is_dir(),
             "account": local_account(mods, area["dir"]),
-            # ⚠️ Промт КАРМАНА #208: счётчик активности области — сколько раз
-            # она получала аккаунты и обновления аккаунтов из Кармана. Считает
-            # автомат аккаунтов (по журналу), а не человек на глаз.
-            "activity": dict(activity.get(str(area["slug"]))
-                             or {"granted": 0, "updated": 0, "total": 0, "last": ""}),
-            # водитель сессий проекта (промт КАРМАНА #174)
             "driver": str(area.get("driver") or ""),
-            "driverNow": driver_of_area(mods, area),
-            # ⚠️ Режим запуска агента (промт КАРМАНА #283): "" ⇒ режим по
-            # умолчанию (настройка машины). Разрешённый режим отдаём вместе
-            # с названием, чтобы окно не знало словарь режимов само.
-            "launch": str(area.get("launch") or ""),
-            "launchEffective": launch_mode_of(area, mods),
-            "launchTitle": launch_title_of(area, mods),
-        }
-        if include_sessions and is_running and area["dir"].is_dir():
-            item["sessions"] = session_verdicts(mods, area)
-        else:
-            item["sessions"] = []
-        out.append(item)
+        })
     return out
-
-
-def session_verdicts(mods: dict[str, Any], area: dict[str, Any]) -> list[dict[str, Any]]:
-    """Вердикты по сессиям области — та же классификация, что у сторожа."""
-    watcher = mods.get("sessionwatch")
-    if watcher is None:
-        return []
-    try:
-        return jsonable(watcher.survey(area, {}))
-    except Exception:  # noqa: BLE001
-        return []
 
 
 def area_by_slug(mods: dict[str, Any], slug: str) -> dict[str, Any]:
@@ -942,46 +637,7 @@ def area_by_slug(mods: dict[str, Any], slug: str) -> dict[str, Any]:
     return {}
 
 
-# ─────────────────────────────────────────────────────────────── сеть
-
-def network_state(mods: dict[str, Any], probe: bool = False) -> dict[str, Any]:
-    """Состояние сети: пути, вендор, прокси- переменные.
-
-    `probe=True` — живой опрос (идёт в сеть, занимает секунды). Без пробы
-    берём последний результат сетевого сторожа из его файла состояния.
-    """
-    core = mods["core"]
-    netwatch = mods.get("netwatch")
-    out: dict[str, Any] = {"paths": [], "vendor": {}, "proxy": {},
-                            "stable": False, "last_run": {}, "probed": False}
-    state = core.read_state(core.NET_STATE)
-    last = state.get("last_run") or {}
-    out["last_run"] = last
-    out["stable"] = bool(last.get("stable"))
-    cfg = core.net_config()
-    if probe and netwatch is not None:
-        try:
-            out["paths"] = jsonable([netwatch.probe_path(p, cfg)
-                                     for p in (cfg.get("paths") or [])])
-        except Exception:  # noqa: BLE001
-            out["paths"] = []
-        try:
-            out["vendor"] = jsonable(netwatch.probe_vendor())
-        except Exception:  # noqa: BLE001
-            out["vendor"] = {}
-        try:
-            out["proxy"] = jsonable(netwatch.proxy_state())
-        except Exception:  # noqa: BLE001
-            out["proxy"] = {}
-        out["probed"] = True
-        return out
-    # без пробы — то, что уже измерил сторож
-    for path in last.get("paths") or []:
-        out["paths"].append(path)
-    out["vendor"] = last.get("vendor") or {}
-    out["proxy"] = last.get("proxy") or {}
-    return out
-
+# ────────────────────────────────────────────────────────────── версия
 
 def program_version() -> dict[str, Any]:
     """Какая версия программы запущена.
@@ -1021,12 +677,7 @@ def program_version() -> dict[str, Any]:
 
 
 def daemons_status(mods: dict[str, Any]) -> dict[str, Any]:
-    """Кто из демонов жив.
-
-    С 23.11 (Ф6) старая панель и её супервизор архивированы — демонов держит
-    сама программа «МиниГен». Поэтому смотрим на процессы демонов, а не на
-    порт 8098.
-    """
+    """Кто из демонов жив."""
     try:
         import minigen_daemons as daemons
         return daemons.status()
@@ -1041,6 +692,9 @@ JOURNAL_RE = re.compile(r"^\[(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s*(?P
 PLAIN_TS_RE = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*(?:—|-|–)?\s*(?P<rest>.*)$")
 TS_RE = re.compile(r"^\[(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]")
 
+#: Каталог области в строке журнала (`p-brain2` → `brain2`).
+AREA_RE = re.compile(r"p-([A-Za-z0-9_-]+)")
+
 
 def journal_path(mods: dict[str, Any]) -> Path:
     return mods["core"].JOURNAL
@@ -1049,7 +703,7 @@ def journal_path(mods: dict[str, Any]) -> Path:
 def split_journal_line(line: str) -> tuple[str, str]:
     """Разобрать строку журнала на (время, текст).
 
-    Формат в боевом журнале нестрогий: есть `[время] ТЕГ: текст`, есть
+    Формат строки в боевом журнале нестрогий: есть `[время] ТЕГ: текст`, есть
     `[время] текст`, а есть `время — текст` (без скобок). Разбираем все
     три, иначе фильтр по времени работает по половине журнала.
     """
@@ -1065,13 +719,12 @@ def split_journal_line(line: str) -> tuple[str, str]:
     return "", line
 
 
-
 def read_journal(mods: dict[str, Any], limit: int = 200, contains: str = "",
                  tag: str = "", since: str = "") -> list[dict[str, Any]]:
     """Хвост журнала «МиниГена» с фильтрами.
 
-    Формат строки в боевом журнале нестрогий: есть `[время] ТЕГ: текст`,
-    есть `[время] текст`, а есть `время текст` (без скобок). Разбираем
+    Формат строки в боевом журнале нестрогий: есть `[время] ТЕГ: текст`, есть
+    `[время] текст`, а есть `время текст` (без скобок). Разбираем
     оба вида, чтобы фильтр по времени работал.
     """
     path = journal_path(mods)
@@ -1097,9 +750,8 @@ def read_journal(mods: dict[str, Any], limit: int = 200, contains: str = "",
     return out[-max(limit, 1):]
 
 
-
-# ───────────────────────────────────────────────────────────── статистика
-
+# ────────────────────────────────────────────────────── разбор причин событий
+#
 # Причины событий — по словам в журнале. Порядок важен: первая подошедшая
 # причина и есть ответ (отказ по очкам важнее «перезапуска»).
 REASON_RULES: list[tuple[str, tuple[str, ...]]] = [
@@ -1123,19 +775,9 @@ REASON_RULES: list[tuple[str, tuple[str, ...]]] = [
                             "запустил десктоп")),
 ]
 
-# Событие = причина + признак действия. Без признака действия причина не
-# считается событием: строка «сеть недоступна» в отчёте — это не отказ.
-ACTION_MARKERS = ("перезапуст", "ротац", "продолжай", "лечу", "лечение",
-                   "лечит", "вылеч", "оживил", "восстановлен", "сменил",
-                   "переоткрыл", "открыл новую", "перезаход")
-# Сетевые события считаем отдельно: это работа сетевого сторожа, а не
-# перезапуск области.
-NETWORK_MARKERS = ("сеть:", "netwatch", "каскад", "прокси", "туннел", "happ")
-
-AREA_RE = re.compile(r"p-([A-Za-z0-9_-]+)")
-
 
 def classify_reason(text: str) -> str:
+    """Причина события по его тексту («прочее» — если не угадали)."""
     low = text.lower()
     for reason, needles in REASON_RULES:
         if any(n in low for n in needles):
@@ -1143,7 +785,7 @@ def classify_reason(text: str) -> str:
     return "прочее"
 
 
-def _event_kind(text: str) -> str:
+def event_kind(text: str) -> str:
     """Что именно произошло: перезапуск, ротация, оживление, лечение.
 
     Основы слов — как в журнале: «перезапускаю», «ротирую», «лечу»,
@@ -1165,36 +807,29 @@ def _event_kind(text: str) -> str:
     return "прочее"
 
 
-def stats_summary(mods: dict[str, Any], days: int = 7) -> dict[str, Any]:
-    """Сводка работы: события по причинам, по областям и по видам.
+def journal_report(mods: dict[str, Any], days: int = 1,
+                   limit: int = 200) -> dict[str, Any]:
+    """Разбор журнала обслуживания: что за события, по каким причинам.
 
-    Перезапуски считаются **по журналу**: журнал — единственное место, где
-    записано, что сторож делал. Состояние сессий — из живой классификации.
+    ⚠️ Это **разбор**, а не «сводка работы»: счётчики событий по причинам и
+    видам + последние строки. Прежняя «статистика» (`stats_summary`) жила в
+    `minigen_state.py` и требовала обхода всех областей — она убрана вместе
+    с лишними экранами, а здесь осталось то, что нужно владельцу, когда демон
+    упал: **почему**.
     """
     since = time.time() - max(days, 1) * 86400
-    # Граница окна — **по Москве** (заказ владельца 24.11): журнал пишется в
-    # московском времени, значит и фильтр должен быть московским, а не
-    # «локальным» (на другой машине окно статистики поехало бы на часы).
-    # Формат задаёт мост (у ядра он зашит), время — общее модуль времени.
     since_ts = msk_stamp(int(since * 1000))
     lines = read_journal(mods, limit=20000, since=since_ts)
-    slugs = [a["slug"] for a in mods["core"].areas()]
-    per_area: dict[str, dict[str, Any]] = {}
     reasons: dict[str, int] = {}
     kinds: dict[str, int] = {}
     events: list[dict[str, Any]] = []
     total = 0
-    network_events = 0
     for line in lines:
         text = line["text"]
-        low = text.lower()
-        if any(m in low for m in NETWORK_MARKERS) and "сеть" in low:
-            network_events += 1
-            continue
         reason = classify_reason(text)
         if reason == "прочее":
             continue
-        kind = _event_kind(text)
+        kind = event_kind(text)
         if kind == "прочее":
             continue
         total += 1
@@ -1204,55 +839,36 @@ def stats_summary(mods: dict[str, Any], days: int = 7) -> dict[str, Any]:
         m = AREA_RE.search(text)
         if m:
             slug = m.group(1)
-        if not slug:
-            for area in slugs:
-                if area and re.search(r"\b%s\b" % re.escape(area), text):
-                    slug = area
-                    break
-        if not slug:
-            slug = "—"
-        rec = per_area.setdefault(slug, {"slug": slug, "total": 0, "reasons": {},
-                                         "last": line["ts"], "running": False})
-        rec["total"] += 1
-        rec["reasons"][reason] = rec["reasons"].get(reason, 0) + 1
-        if line["ts"] > (rec["last"] or ""):
-            rec["last"] = line["ts"]
         events.append({"ts": line["ts"], "slug": slug, "kind": kind,
                        "reason": reason, "text": text[:200]})
-    running = mods["core"].running_areas() or set()
-    for area in mods["core"].areas():
-        rec = per_area.get(area["slug"])
-        if rec is not None:
-            rec["running"] = area["dir"].name in running
     events.reverse()
     return {
         "at": int(time.time() * 1000),
-        "days": days,
-        "restarts": total,
-        "network_events": network_events,
+        "days": max(days, 1),
+        "events_total": total,
         "by_reason": reasons,
         "by_kind": kinds,
-        "by_area": sorted(per_area.values(), key=lambda r: -r["total"]),
-        "events": events[-120:],
-        "areas_total": len(mods["core"].areas()),
-        "areas_running": len([a for a in mods["core"].areas()
-                               if a["dir"].name in running]),
+        "events": events[-limit:],
+        "tail": read_journal(mods, limit=limit),
+        "path": str(journal_path(mods)),
     }
-
 
 
 # ──────────────────────────────────────────────────────────── снимок целиком
 
-def snapshot(mods: dict[str, Any], include_sessions: bool = True) -> dict[str, Any]:
-    """Снимок состояния «МиниГена» — то, что показывает окно."""
+def snapshot(mods: dict[str, Any]) -> dict[str, Any]:
+    """Снимок состояния «МиниГена» — то, что показывает окно.
+
+    ⚠️ **Состав снимка — по критериям ядра** (заказ владельца 08.12.2026):
+    области и их вход, демоны, версия программы, ошибки. Ни сетевого
+    обхода, ни статистики по областям, ни снимков флота тут больше нет.
+    """
     core = mods["core"]
     projects = read_projects()
     return {
         "at": int(time.time() * 1000),
-        "areas": areas_state(mods, include_sessions=include_sessions),
-        "network": network_state(mods, probe=False),
+        "areas": areas_state(mods),
         "daemons": daemons_status(mods),
-        "stats": stats_summary(mods, days=1),
         "config_error": projects.get("_error", ""),
         "journal_path": str(core.JOURNAL),
         "areas_root": str(AREAS_ROOT),

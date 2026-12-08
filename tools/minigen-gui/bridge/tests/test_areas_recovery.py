@@ -86,48 +86,39 @@ class AreasRecoveryTest(unittest.TestCase):
 
         return FakeBridge()
 
-    # ── 1) главный дефект: пустой список не съедает новую область ───────
+    # ── 1) главный дефект: пустой список не съедает область ─────────────
     def test_area_is_registered_when_the_config_is_empty(self) -> None:
-        """⚠️ Живой случай 28.11: список пуст ⇒ область всё равно заводится."""
-        import minigen_bridge
+        """⚠️ Живой случай 28.11: список пуст ⇒ область всё равно видна.
 
+        ⚠️ Команда создания области (`areas.create`) убрана из ядра (заказ
+        владельца 08.12.2026): создание и удаление агентов — не обслуживание
+        программы. Поэтому проверка переехала на **список, который программа
+        собирает сама**: объединение конфига, его копии и локальных каталогов.
+        """
         self.write_config([])
-        result = minigen_bridge.Bridge.cmd_create(
-            self.fake_bridge(),
-            {"slug": "probe", "title": "Проба", "folder": "", "karman": "probe"})
-        self.assertTrue(result.get("ok"), result)
-        self.assertIn("probe", self.read_slugs(),
-                      "область не попала в список — это тот самый дефект")
+        (self.areas_root / "p-ideas").mkdir(parents=True)
+        merged = [str(p.get("slug") or "") for p in state.merged_projects()]
+        self.assertIn("ideas", merged,
+                      "область пропала из списка — это тот самый дефект")
 
     def test_area_is_registered_when_the_config_is_missing(self) -> None:
-        """⚠️ Конфиг **пропал** (файл удалили) ⇒ область заводится и видна."""
-        import minigen_bridge
-
+        """⚠️ Конфиг **пропал** (файл удалили) ⇒ область всё равно видна."""
         self.assertFalse(self.config.exists())
-        result = minigen_bridge.Bridge.cmd_create(
-            self.fake_bridge(),
-            {"slug": "probe", "title": "Проба", "folder": "", "karman": "probe"})
-        self.assertTrue(result.get("ok"), result)
-        self.assertIn("probe", self.read_slugs())
+        (self.areas_root / "p-ideas").mkdir(parents=True)
+        merged = [str(p.get("slug") or "") for p in state.merged_projects()]
+        self.assertIn("ideas", merged)
 
     # ── 2) потеря конфига не стирает прежние области ─────────────────────
     def test_missing_config_does_not_lose_the_backup_areas(self) -> None:
         """Резервная копия рядом — единственная страховка: она и спасает."""
-        import minigen_bridge
-
         self.write_config([{"slug": "старая", "title": "Старая"}])
         state.write_projects(state.read_projects())     # ⇒ появилась копия
         backup = Path(str(self.config) + ".bak")
         self.assertTrue(backup.is_file(), "копии рядом нет — страховки нет")
         self.config.unlink()                             # конфиг пропал
 
-        result = minigen_bridge.Bridge.cmd_create(
-            self.fake_bridge(),
-            {"slug": "probe", "title": "Проба", "folder": "", "karman": "probe"})
-        self.assertTrue(result.get("ok"), result)
-        slugs = self.read_slugs()
-        self.assertIn("старая", slugs, "область из копии потерялась")
-        self.assertIn("probe", slugs)
+        merged = [str(p.get("slug") or "") for p in state.merged_projects()]
+        self.assertIn("старая", merged, "область из копии потерялась")
 
     def test_read_restores_from_the_backup(self) -> None:
         self.write_config([{"slug": "старая", "title": "Старая"}])
@@ -249,16 +240,10 @@ class AreasRecoveryTest(unittest.TestCase):
             state.write_settings({"authTemplate": old.get("authTemplate") or ""})
 
 
-class AgentAreaNameTest(unittest.TestCase):
-    """Имя области агента — без `p-` (живой случай 28.11)."""
-
-    def test_prefix_is_cut(self) -> None:
-        import minigen_agents as agents
-
-        self.assertEqual(agents.area_slug({"area": "p-ideas"}), "ideas")
-        self.assertEqual(agents.area_slug({"area": "ideas"}), "ideas")
-        self.assertEqual(agents.area_slug({}), "")
-        self.assertEqual(agents.area_slug({"area": ""}), "")
+# ⚠️ Проверка «имя области агента — без `p-`» (живой случай 28.11) убрана
+# вместе с модулем `minigen_agents`: реестр агентов жил ради «Агентов» и
+# «Генов», а это вырезано (заказ владельца 08.12.2026). Разбор области по
+# слягу теперь в `minigen_accounts.area_record` — см. `test_bridge.py`.
 
 
 if __name__ == "__main__":

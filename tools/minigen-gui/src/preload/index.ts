@@ -1,59 +1,24 @@
-import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import { contextBridge, ipcRenderer } from 'electron'
 import type { BridgeEvent } from '../shared/types'
 
 /**
- * Мост окна и главного процесса. Окно не имеет прямого достапа к Node —
- * только эти три функции.
+ * Мост окна и главного процесса. Окно не имеет прямого доступа к Node —
+ * только эти функции.
+ *
+ * ⚠️ После рефакторинга (заказ владельца 08.12.2026) здесь **пять** функций
+ * (было девять). Убраны те, что кормили вырезанные экраны: выбор файлов для
+ * чата (чат убран), путь перетащенного файла (то же), буфер обмена и
+ * сохранение текста (инструкция по установке и выгрузка базы убраны),
+ * флаги дымовой проверки CSV (экспорт статистики убран).
  */
 const api = {
-  /** Вызвать команду программы (тот же реестр, что у встроенной нейросети). */
+  /** Вызвать команду программы (тот же реестр, что у ядра). */
   call(cmd: string, args: Record<string, unknown> = {}): Promise<unknown> {
     return ipcRenderer.invoke('minigen:call', cmd, args)
-  },
-  /**
-   * Выбрать файлы для чата (промт #90).
-   *
-   * Диалог открывает **главный процесс** — окно получает настоящие пути и
-   * само на диск не ходит. Пустой список — оператор отменил выбор.
-   */
-  pickFiles(): Promise<{ path: string; name: string; size: number }[]> {
-    return ipcRenderer.invoke('minigen:pick-files')
-  },
-  /**
-   * Настоящий путь перетащенного файла.
-   *
-   * ⚠️ Electron 32 убрал `File.path` — путь берётся через `webUtils`.
-   * Если путь получить не удалось, возвращается пустая строка: окно честно
-   * скажет об этом и предложит кнопку «Прикрепить файл».
-   */
-  getPathForFile(file: File): string {
-    try {
-      return webUtils.getPathForFile(file)
-    } catch {
-      return ''
-    }
   },
   /** Открыть папку в проводнике. */
   openExternal(path: string): Promise<boolean> {
     return ipcRenderer.invoke('minigen:open-external', path)
-  },
-  /**
-   * Положить текст в буфер обмена.
-   *
-   * ⚠️ Буфер живёт в **главном процессе**: окно только отдаёт текст. Так
-   * инструкцию по установке можно вставить в письмо знакомому прямо из
-   * окна (заказ владельца 26.11).
-   */
-  copyText(text: string): Promise<boolean> {
-    return ipcRenderer.invoke('minigen:copy-text', text)
-  },
-  /** Сохранить текст в файл (диалог выбора пути — в главном процессе). */
-  saveText(name: string, content: string): Promise<{ ok: boolean; path: string; error?: string }> {
-    return ipcRenderer.invoke('minigen:save-text', name, content)
-  },
-  /** Флаги проверки (дымовая проверка экспорта CSV). */
-  smoke: {
-    csv: process.env.MINIGEN_SMOKE_CSV || ''
   },
   /** Перезапустить окно (после обновления программы). */
   relaunch(): Promise<boolean> {

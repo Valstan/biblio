@@ -1,3 +1,10 @@
+/* Окно «МиниГена» — стили ядра.
+ *
+ * ⚠️ После рефакторинга (заказ владельца 08.12.2026) здесь 24 КБ стилей на
+ * шестнадцать экранов. Осталось пять — и стили переписаны под них: классов
+ * ровно столько, сколько нужно окну, без «про запас».
+ */
+
 :root {
   --bg: #101418;
   --bg-soft: #161c22;
@@ -29,10 +36,13 @@ body {
   height: 100vh;
 }
 
+/* ── шапка ─────────────────────────────────────────────────────────── */
+
 .topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 16px;
   padding: 10px 16px;
   background: var(--bg-soft);
   border-bottom: 1px solid var(--line);
@@ -50,7 +60,7 @@ body {
   width: 34px;
   height: 34px;
   border-radius: var(--radius);
-  background: linear-gradient(135deg, #2f6fd0, #4c9aff);
+  background: linear-gradient(135deg, #2f6fd0, var(--accent));
   color: #fff;
   font-weight: 700;
 }
@@ -69,6 +79,7 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
 .status {
@@ -84,6 +95,8 @@ body {
   color: var(--bad);
 }
 
+/* ── вкладки ───────────────────────────────────────────────────────── */
+
 .tabs {
   display: flex;
   gap: 4px;
@@ -93,14 +106,14 @@ body {
 }
 
 .tab {
-  background: transparent;
+  padding: 7px 14px;
   border: 1px solid transparent;
   border-bottom: none;
-  color: var(--muted);
-  padding: 7px 14px;
   border-radius: var(--radius) var(--radius) 0 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
   cursor: pointer;
-  font-size: 13px;
 }
 
 .tab:hover {
@@ -111,7 +124,10 @@ body {
   background: var(--bg);
   border-color: var(--line);
   color: var(--text);
+  font-weight: 600;
 }
+
+/* ── содержимое ────────────────────────────────────────────────────── */
 
 .content {
   flex: 1;
@@ -119,390 +135,38 @@ body {
   padding: 16px;
 }
 
-h2 {
-  margin: 0;
-  font-size: 16px;
-}
-
-h3 {
-  margin: 12px 0 8px;
-  font-size: 14px;
-  color: var(--muted);
-  font-weight: 600;
-}
-
-.row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.row.head {
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-button {
-  font: inherit;
-  border-radius: 6px;
-  cursor: pointer;
-  padding: 6px 12px;
-  border: 1px solid var(--line);
-  background: var(--card);
-  color: var(--text);
-}
-
-button:hover:not(:disabled) {
-  border-color: #3c4a56;
-}
-
-button:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #06121f;
-  font-weight: 600;
-}
-
-button.ghost {
-  background: transparent;
-}
-
-input,
-select,
-textarea {
-  font: inherit;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  color: var(--text);
-  padding: 6px 8px;
-  min-width: 120px;
-}
-
-/* Промт цели планировщика (вкладка «ТИК-ТАК»): поле на несколько строк. */
-textarea.tick-prompt {
-  width: 100%;
-  min-height: 70px;
-  resize: vertical;
-  font-size: 12px;
-  line-height: 1.35;
-}
-
-label {
+.stack {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-label.check {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.grid2 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
-}
-
-.grid4 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
+  gap: 16px;
 }
 
 .card {
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  padding: 12px;
-  margin-bottom: 12px;
+  padding: 14px 16px;
 }
 
-.create {
-  border-color: #3c4a56;
+.card h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
 }
 
-.cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 12px;
-  margin-bottom: 12px;
+.card h4 {
+  margin: 0 0 6px;
+  font-size: 14px;
 }
 
-.card .num {
-  font-size: 24px;
-  font-weight: 600;
-}
-
-.split {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 12px;
-}
-
-table.grid {
-  width: 100%;
-  border-collapse: collapse;
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  overflow: hidden;
-}
-
-table.grid th,
-table.grid td {
-  text-align: left;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--line);
-  vertical-align: top;
-}
-
-table.grid th {
-  background: var(--bg-soft);
-  color: var(--muted);
-  font-weight: 600;
-  font-size: 12px;
-}
-
-/* Шапка столбца — кнопка сортировки (заказ владельца 24.11). */
-table.grid th .sort {
-  background: none;
-  border: none;
-  padding: 0;
-  margin: 0;
-  font: inherit;
-  color: inherit;
-  cursor: pointer;
-  text-align: left;
-  white-space: nowrap;
-}
-
-table.grid th .sort:hover {
-  color: var(--text);
-}
-
-table.grid th .sort.active {
-  color: var(--accent);
-}
-
-table.grid tr:last-child td {
-  border-bottom: none;
-}
-
-table.compact td,
-table.compact th {
-  padding: 5px 8px;
-}
-
-td.actions {
+.row {
   display: flex;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
-  gap: 4px;
 }
 
-/* ── Ряд действий агента (заказ владельца 29.11) ────────────────────────
- *
- * Агенты — **компактными строками**, а кнопки управления — **в одну строку**.
- * Если надписи не помещаются, кнопки сворачиваются в значки, а подпись
- * появляется **над** кнопкой при наведении (`.act-tip`).
- */
-
-/* Строка агента — плотнее обычной (у таблиц «Агенты» своя вёрстка). */
-table.grid.agents th,
-table.grid.agents td {
-  padding: 5px 8px;
-  vertical-align: middle;
-}
-
-/* Текст в ячейке — в одну строку: ширина ячейки не растёт, строка компактна.
-   Ширина подобрана так, чтобы ряд кнопок **с надписями** помещался в окно
-   (1440) — тогда значки остаются запасным случаем, а не постоянным. */
-table.grid.agents .ellipsis {
-  max-width: 130px;
-}
-
-/* Чипы состояний — в одну строку: иначе строка агента растёт вчетверо.
-   Сколько чипов влезает, решает сам список (в окне — два), а столбец
-   получает ширину по ним. */
-table.grid.agents .chips {
-  flex-wrap: nowrap;
-}
-
-table.grid.agents .chip {
-  font-size: 10px;
-  padding: 1px 6px;
-}
-
-/* ⚠️ **Ширины столбцов заданы, а не выведены из содержимого.**
- *
- * Иначе выходил порочный круг: колонка «Действия» сжимается под значки ⇒
- * надписи перестают влезать ⇒ остаются значки — и обратно уже не вернуться
- * (колонка не растёт, потому что её ширину задаёт содержимое). С
- * `table-layout: fixed` ширина колонки задана долей от таблицы и от кнопок
- * не зависит ⇒ решение окна («надписи или значки») устойчиво, а при узком
- * окне надписи честно превращаются в значки с подсказкой над кнопкой.
- */
-table.grid.agents-list {
-  table-layout: fixed;
-}
-
-table.grid.agents-list .col-agent {
-  width: 130px;
-}
-
-table.grid.agents-list .col-area {
-  width: 130px;
-}
-
-table.grid.agents-list .col-account {
-  width: 110px;
-}
-
-table.grid.agents-list .col-points {
-  width: 60px;
-}
-
-table.grid.agents-list .col-driver {
-  width: 140px;
-}
-
-table.grid.agents-list .col-sessions {
-  width: 200px;
-}
-
-table.grid.agents-list .col-requests {
-  width: 80px;
-}
-
-/* Колонка действий — остаток: она и вмещает ряд кнопок с надписями. */
-table.grid.agents-list .col-actions {
-  width: auto;
-}
-
-/* Ячейка действий: без переносов. Ширину задаёт раскладка таблицы (для
-   главной — `table-layout: fixed` выше), а не содержимое кнопок. */
-table.grid td.act-cell {
-  white-space: nowrap;
-}
-
-.act-row {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 3px;
-  /* Ряд — прокручиваемый контейнер: его вклад в ширину колонки равен нулю
-     (колонку задаёт доля выше), а если значки всё же не влезли — ряд
-     прокручивается по горизонтали, но остаётся **одной строкой**. */
-  overflow-x: auto;
-  scrollbar-width: thin;
-}
-
-.act {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  /* Ряд из семи кнопок должен помещаться в окно — поэтому кнопки мелкие. */
-  padding: 3px 6px;
-  font-size: 12px;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-
-.act .act-glyph {
-  font-size: 13px;
-  line-height: 1;
-}
-
-/* Знаковый вид: надписи нет — только значок. */
-.act-row[data-mode='icons'] .act {
-  padding: 4px 6px;
-}
-
-.act-row[data-mode='icons'] .act-label {
-  display: none;
-}
-
-/* Подсказка над кнопкой — отдельным слоем в body (у таблицы overflow: hidden,
- * свой слой обрезался бы по краю). */
-.act-tip {
-  position: fixed;
-  z-index: 60;
-  max-width: 420px;
-  padding: 5px 9px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg-soft);
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.35;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-  pointer-events: none;
-}
-
-.act-tip-name {
-  font-weight: 600;
-  margin-right: 6px;
-}
-
-.act-tip-hint {
-  color: var(--muted);
-}
-
-/* Компактные ячейки: одна строка — многоточие, полный текст — в подсказке. */
-.ellipsis {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 320px;
-}
-
-.cell-agent,
-.cell-area {
-  max-width: 360px;
-}
-
-/* ⚠️ Переключатель режима запуска агента (промт КАРМАНА #283): он в ячейке
-   агента, а не отдельной колонкой — строка и так узкая (заказ 29.11). */
-.launch-cell {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: 2px;
-  font-size: 11px;
-  color: var(--muted, #8b93a1);
-  white-space: nowrap;
-}
-
-.launch-select {
-  max-width: 190px;
-  font-size: 11px;
-  padding: 1px 2px;
-  background: var(--bg-input, #1d2128);
-  color: inherit;
-  border: 1px solid var(--border, #2c313a);
-  border-radius: 4px;
-}
-
-/* Предупреждение в строке — заметно, но не ломает компактность. */
-.warn-line {
-  color: var(--warn);
-  font-size: 12px;
-}
-
-.title {
-  font-weight: 600;
+.row.spread {
+  justify-content: space-between;
 }
 
 .muted {
@@ -513,627 +177,188 @@ table.grid td.act-cell {
   font-size: 12px;
 }
 
-.dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  margin-right: 6px;
-  background: var(--muted);
+/* ── таблицы ───────────────────────────────────────────────────────── */
+
+.grid {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
 }
 
-.dot.ok {
-  background: var(--ok);
+.grid th,
+.grid td {
+  padding: 7px 8px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
 }
 
-.dot.bad {
-  background: var(--bad);
+.grid th {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
 }
 
-.dot.off {
-  background: #4a5560;
-}
-
-.chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
+/* ── метки-чипы ────────────────────────────────────────────────────── */
 
 .chip {
   display: inline-block;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: #263039;
+  padding: 2px 9px;
   border: 1px solid var(--line);
-  font-size: 11px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .chip.ok {
-  border-color: #2c5c34;
-  color: #7ee787;
-}
-
-.chip.warn {
-  border-color: #6b5320;
-  color: #e3b341;
+  border-color: rgba(63, 185, 80, 0.5);
+  color: var(--ok);
 }
 
 .chip.bad {
-  border-color: #6e2b28;
-  color: #ff7b72;
+  border-color: rgba(248, 81, 73, 0.5);
+  color: var(--bad);
 }
 
-.chip.info {
-  border-color: #2b4b78;
-  color: #79c0ff;
+.chip.warn {
+  border-color: rgba(210, 153, 34, 0.5);
+  color: var(--warn);
 }
 
-.chip.muted {
-  color: var(--muted);
-}
+/* ── кнопки ────────────────────────────────────────────────────────── */
 
-/* Оценка гена звёздочками (промт КАРМАНА #187): десять кнопок-позиций,
-   клик — «поставить оценку N из 10». */
-.stars {
-  display: inline-flex;
-  gap: 1px;
-}
-
-.star {
-  padding: 0 1px;
-  border: none;
-  background: transparent;
-  color: #e3b341;
-  font-size: 13px;
-  line-height: 1;
+.ghost,
+.primary {
+  padding: 6px 12px;
+  border-radius: var(--radius);
+  font: inherit;
   cursor: pointer;
 }
 
-.star:disabled {
+.ghost {
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  color: var(--text);
+}
+
+.ghost:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.primary {
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #08121f;
+  font-weight: 600;
+}
+
+.ghost:disabled,
+.primary:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
-.star:hover:not(:disabled) {
-  color: #f2cc60;
-}
-
-.toggle {
-  padding: 3px 10px;
-  font-size: 12px;
-}
-
-.toggle.on {
-  border-color: #2c5c34;
-  color: #7ee787;
-}
-
-.toggle.off {
-  border-color: #6b5320;
-  color: #e3b341;
-}
-
-/* ── «Сессии» (на экране так с 27.11, промт КАРМАНА #182; раньше колонка
-   называлась «Водитель»): узкая колонка с переключателем водителя ──────────
-   Колонка не раздувается: переключатель ограничен по ширине, а строка
-   «сейчас: …» обрезается (полный текст — во всплывающей подсказке).
-   ⚠️ Заказ владельца 27.11: переключатель — **две небольшие кнопки**
-   (выпадающее меню больше не используется). */
-table.grid td.col-driver {
-  width: 1%;
-  max-width: 180px;
-  white-space: nowrap;
-}
-
-.driver-switch {
-  display: flex;
-  gap: 4px;
-  white-space: nowrap;
-}
-
-.driver-btn {
-  padding: 2px 8px;
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-.driver-btn.on {
-  border-color: #2c5c34;
-  color: #7ee787;
-  background: rgba(126, 231, 135, 0.12);
-  font-weight: 600;
-}
-
-.driver-btn.off {
-  color: var(--muted);
-}
-
-.driver-now {
-  max-width: 170px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* ── «Сутки» (промт КАРМАНА #432): переключатель окна сбора ─────────────────
-   Ряд кнопок-взаимоисключающих: выбранное окно — зелёное, остальные приглушены
-   (тот же вид, что у переключателя водителя сессий). */
-.window-switch {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-button.window-btn {
-  padding: 3px 10px;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-button.window-btn.on {
-  border-color: #2c5c34;
-  color: #7ee787;
-  background: rgba(126, 231, 135, 0.12);
-  font-weight: 600;
-}
-
-button.window-btn.off {
-  color: var(--muted);
-}
+/* ── сообщения ─────────────────────────────────────────────────────── */
 
 .banner {
-  background: var(--card);
+  margin: 12px 16px 0;
+  padding: 9px 12px;
   border: 1px solid var(--line);
-  border-left: 3px solid var(--accent);
-  border-radius: 6px;
-  padding: 8px 12px;
-  margin-bottom: 12px;
+  border-radius: var(--radius);
+  background: var(--card);
 }
 
 .banner.bad {
-  border-left-color: var(--bad);
+  border-color: rgba(248, 81, 73, 0.5);
+  color: var(--bad);
 }
 
 .banner.warn {
-  border-left-color: var(--warn);
-}
-
-.bar-row {
-  display: grid;
-  grid-template-columns: 160px 1fr 50px;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.bar-label {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.bar {
-  height: 8px;
-  background: #222c34;
-  border-radius: 999px;
-  overflow: hidden;
-}
-
-.bar-fill {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-}
-
-.bar-count {
-  font-size: 12px;
-  text-align: right;
-  color: var(--muted);
-}
-
-.events {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  max-height: 320px;
-  overflow: auto;
-}
-
-.events li {
-  padding: 6px 0;
-  border-bottom: 1px solid var(--line);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
-
-.events li div {
-  flex-basis: 100%;
-}
-
-.journal {
-  max-height: 62vh;
-  overflow: auto;
-  font-family: Consolas, 'Courier New', monospace;
-  font-size: 12px;
-}
-
-.jline {
-  padding: 2px 0;
-  border-bottom: 1px solid #222b32;
-}
-
-.jtime {
-  display: inline-block;
-  min-width: 150px;
-}
-
-.jtext {
-  white-space: pre-wrap;
-}
-
-.dump {
-  background: #131a20;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 8px;
-  font-size: 12px;
-  max-height: 260px;
-  overflow: auto;
-  margin: 0;
-}
-
-.chat {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-}
-
-.chat-log {
-  flex: 1;
-  overflow: auto;
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 12px;
-  margin-bottom: 12px;
-}
-
-.bubble {
-  margin-bottom: 10px;
-  padding: 8px 10px;
-  border-radius: var(--radius);
-  background: #202932;
-  max-width: 80%;
-}
-
-.bubble.user {
-  margin-left: auto;
-  background: #1d3b5c;
-}
-
-.bubble.system {
-  background: transparent;
-  border: 1px dashed var(--line);
-  color: var(--muted);
-  max-width: 100%;
-}
-
-.bubble .text {
-  white-space: pre-wrap;
-}
-
-.calls {
-  margin-top: 6px;
-  border-top: 1px solid var(--line);
-  padding-top: 6px;
-}
-
-.call {
-  margin-bottom: 6px;
-}
-
-.call .result {
-  word-break: break-all;
-}
-
-/* Вызовы инструментов свёрнуты: «Что сделано: N действий», детали — по клику */
-.calls > summary {
-  cursor: pointer;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-/* Аргументы и результат вызова — целиком, без обрезки */
-.call pre {
-  margin: 4px 0 0;
-  font-size: 11px;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: var(--muted);
-}
-
-/* Подтверждение опасного действия: аргументы — в свёртке (промт #129), */
-/* сырой JSON по умолчанию не виден, а открывается по клику.             */
-.pending-args > summary {
-  cursor: pointer;
-  color: var(--muted);
-  font-size: 12px;
-  margin-top: 4px;
-}
-
-.pending-args pre.args {
-  margin: 4px 0 0;
-  font-size: 11px;
-  white-space: pre-wrap;
-  word-break: break-word;
-  color: var(--muted);
-  max-height: 240px;
-  overflow: auto;
-}
-
-.chat-input input {
-  flex: 1;
-}
-
-/* ── многострочное поле ввода (промт КАРМАНА #477) ────────────────────────── */
-
-/*
- * Поле растёт под текст: Enter переносит строку, отправка — Ctrl+Enter
- * (или Cmd+Enter) либо кнопкой «Отправить». Кнопка видна всегда.
- */
-.chat-input .chat-textarea {
-  flex: 1;
-  min-height: 54px;
-  max-height: 320px;
-  resize: vertical;
-  font: inherit;
-  line-height: 1.45;
-  padding: 8px 10px;
-  border-radius: var(--radius);
-  border: 1px solid var(--line);
-  background: var(--bg);
-  color: var(--text);
-  overflow: auto;
-}
-
-.chat-input .chat-textarea:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
-/* ── объединённый экран ниток (промт КАРМАНА #477) ───────────────────────── */
-
-/* Список ниток — слева, диалог — справа. */
-.threads-layout {
-  display: grid;
-  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
-  gap: 12px;
-  align-items: start;
-  margin-bottom: 16px;
-}
-
-@media (max-width: 900px) {
-  .threads-layout {
-    grid-template-columns: 1fr;
-  }
-}
-
-.threads-list {
-  max-height: 70vh;
-  overflow: auto;
-}
-
-.thread-items {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.thread-item {
-  border-bottom: 1px solid var(--line);
-}
-
-.thread-item.active {
-  background: #202932;
-}
-
-.thread-open {
-  display: block;
-  width: 100%;
-  text-align: left;
-  background: transparent;
-  border: none;
-  color: inherit;
-  padding: 8px 4px;
-  cursor: pointer;
-  font: inherit;
-}
-
-.thread-open:hover {
-  background: #1b232b;
-}
-
-.thread-facts {
-  margin: 6px 0;
-}
-
-.thread-task {
-  margin: 4px 0 8px;
-}
-
-.thread-chat {
-  display: flex;
-  flex-direction: column;
-  min-height: 60vh;
-}
-
-.thread-chat .chat {
-  flex: 1;
-  min-height: 0;
-}
-
-.thread-chat.empty {
-  justify-content: center;
-}
-
-/* ── вложения к чату «Управляющего» (промт #90) ─────────────────────────── */
-
-/* Зона приёма файлов — весь чат: подсветка при перетаскивании. */
-.chat {
-  position: relative;
-}
-
-.chat.drag-over {
-  outline: 2px dashed var(--accent);
-  outline-offset: -6px;
-}
-
-.drop-hint {
-  position: absolute;
-  inset: 0;
-  z-index: 5;
-  display: grid;
-  place-items: center;
-  pointer-events: none;
-  background: rgba(16, 20, 24, 0.72);
-  border: 2px dashed var(--accent);
-  border-radius: var(--radius);
-  color: var(--text);
-  font-size: 15px;
-}
-
-/* Файлы в реплике переписки и чипы ожидающих отправки. */
-.attachments,
-.attach-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.attach-list {
-  margin-bottom: 8px;
-}
-
-.attachments {
-  margin-top: 6px;
-}
-
-.chip.file {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text);
-}
-
-.chip.file .x {
-  padding: 0 4px;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1;
-}
-
-.chip.file .x:hover {
-  color: var(--text);
-}
-
-/* Подпись о приватности — рядом с кнопкой и зоной приёма. */
-.attach-hint {
-  margin-top: 4px;
-}
-
-/* Честная пометка: путь файла получить не удалось. */
-.attach-note {
-  margin-top: 4px;
-  font-size: 12px;
+  border-color: rgba(210, 153, 34, 0.5);
   color: var(--warn);
 }
 
-/* ── работающий агент: цвет ВСЕЙ строки (промт КАРМАНА #208) ───────────────
-   Колонки «Работает» больше нет: признак «область запущена» виден по фону
-   строки. Фон — тёплый фиолетово-серый: он заметно отличается от обычных
-   тёмно-синих строк (#1b232b), но не спорит с зелёными кнопками и не
-   сливается с синим акцентом. Текст (#e6edf3) на нём читается: контраст
-   ~11:1. */
-table.grid tbody tr.row-running > td {
-  background: #2b2740;
-  border-bottom-color: #3b3560;
-}
+/* ── журнал ────────────────────────────────────────────────────────── */
 
-/* Полоска слева — дополнительный, не единственный признак «работает». */
-table.grid tbody tr.row-running > td:first-child {
-  box-shadow: inset 3px 0 0 #8f86d8;
-}
-
-/* Счётчик активности области — под именем агента (промт КАРМАНА #208). */
-table.grid td .activity {
-  margin-top: 2px;
-  font-size: 11px;
-}
-
-/* ── удаление агента (промт КАРМАНА #208) ───────────────────────────────
-   Кнопка удаления — в ряду действий; подтверждение — карточкой снизу, где
-   видно, что именно исчезнет. */
-button.danger {
-  background: var(--bad);
-  border-color: var(--bad);
-  color: #1b0b0b;
-  font-weight: 600;
-}
-
-button.danger:hover:not(:disabled) {
-  border-color: #ff7b72;
-}
-
-button.danger-ghost {
-  color: var(--bad);
-  border-color: #6b3230;
-}
-
-button.danger-ghost:hover:not(:disabled) {
-  border-color: var(--bad);
-  color: #ff9a94;
-}
-
-.delete-card {
-  border-color: #6b3230;
-}
-
-.delete-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: 8px 0;
+.log {
+  margin-top: 10px;
   max-height: 220px;
   overflow: auto;
-}
-
-.delete-target {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: baseline;
-  padding: 4px 8px;
+  padding: 8px 10px;
   border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg-soft);
-}
-
-.delete-what {
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-family: Consolas, 'Cascadia Mono', monospace;
   font-size: 12px;
-  font-weight: 600;
 }
 
-.delete-card ul {
-  margin: 4px 0 0;
-  padding-left: 18px;
+.log.tall {
+  max-height: 420px;
 }
 
-.banner.bad ul {
-  margin: 4px 0 0;
-  padding-left: 18px;
+.log-line {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 2px 0;
 }
 
+.log-line .small {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* ── вопросы владельца ─────────────────────────────────────────────── */
+
+.question {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.question:last-child {
+  border-bottom: none;
+}
+
+details summary {
+  cursor: pointer;
+  margin: 8px 0;
+}
+
+/* ── поля настроек ─────────────────────────────────────────────────── */
+
+label {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+label.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--text);
+}
+
+input[type='text'],
+input[type='number'] {
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  min-width: 180px;
+}
+
+input[type='checkbox'] {
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+}
