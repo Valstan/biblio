@@ -1019,7 +1019,12 @@ def start_main_desktop() -> bool:
     if MAIN_FOLDER and Path(MAIN_FOLDER).is_dir():
         args.append(MAIN_FOLDER)
     try:
-        subprocess.Popen(args, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        # ⚠️ CREATE_NO_WINDOW обязателен на **каждом** запуске: окно консоли
+        # появляется не у того, кто запускает, а у того, кого он запускает
+        # (живой случай 08.12: окна мигали от дочерних powershell/cmd).
+        # `CREATE_NEW_PROCESS_GROUP` сам по себе консоль **не** отменяет.
+        subprocess.Popen(args, creationflags=(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                                              | getattr(subprocess, "CREATE_NO_WINDOW", 0)))
     except Exception:  # noqa: BLE001
         return False
     deadline = time.time() + 60
