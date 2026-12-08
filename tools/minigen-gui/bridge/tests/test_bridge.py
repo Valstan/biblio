@@ -1,23 +1,19 @@
-"""Тесты моста «МиниГена».
+"""Тесты ядра моста «МиниГена».
 
-Запуск:  python -m unittest discover -s bridge/tests -t . -v
+⚠️ После рефакторинга (заказ владельца 08.12.2026) из тестов убрано всё,
+что относилось к встроенной нейросети и её каталогу инструментов: модулей
+`minigen_agent` и `minigen_tools` больше нет, и тесты на них были бы тестами
+несуществующего кода.
 
-Что проверяем (и почему именно это):
-
-- разбор строк журнала — формат в бою нестрогий, и от него зависит статистика;
-- классификацию событий — по ней владелец видит «кто и почему перезапускался»;
-- чтение и запись настроек — с атомарной заменой файла;
-- разбор ответа вендора — из него строится и текст, и вызовы инструментов;
-- агент-цикл — безопасный инструмент выполняется сразу, опасный ждёт
-  подтверждения владельца;
-- соответствие каталога инструментов реестру команд — инструмент, у которого
-  нет команды, — это «кнопка без обработчика».
+⚠️ **Реестр ядра остаётся полным.** Раньше здесь стояла страховка «реестр
+агентов — всегда временный»: она ловила тест, писавший в настоящий реестр
+программы. Реестра в программе больше нет (он жил ради «Агентов» и «Генов»),
+поэтому страховка убрана вместе с ним.
 """
 
 from __future__ import annotations
 
 import json
-import re
 import sys
 import tempfile
 import time
@@ -31,9 +27,36 @@ sys.path.insert(0, str(BRIDGE_DIR))
 # Журнал пишется по Москве (заказ владельца 24.11) — и подставной тоже.
 MSK = timezone(timedelta(hours=3), "MSK")
 
-import minigen_agent as agent          # noqa: E402
-import minigen_state as state          # noqa: E402
-import minigen_tools as tools          # noqa: E402
+import minigen_accounts as accounts   # noqa: E402
+import minigen_bridge as bridge_mod   # noqa: E402
+import minigen_state as state         # noqa: E402
+
+#: Команды ядра — ровно этот набор и никаких больше.
+#:
+#: ⚠️ Это **страховка от разрастания**: реестр команд моста однажды дорос до
+#: 135 пунктов, и понять, что в нём нужно, стало невозможно. Тест падает, если
+#: команда добавлена без записи в отчёт о рефакторинге.
+CORE_COMMANDS = {
+    "state.snapshot",
+    "program.version",
+    "daemons.status",
+    "daemons.start",
+    "daemons.stop",
+    "daemons.restart",
+    "areas.list",
+    "areas.points",
+    "areas.relogin",
+    "questions.list",
+    "questions.answer",
+    "owner.status",
+    "owner.switch",
+    "journal.read",
+    "journal.report",
+    "errors.list",
+    "settings.get",
+    "settings.set",
+    "app.open_folder",
+}
 
 
 class FakeCore:
@@ -104,27 +127,26 @@ class ReasonTest(unittest.TestCase):
         self.assertEqual(state.classify_reason("привет"), "прочее")
 
     def test_event_kind(self) -> None:
-        self.assertEqual(state._event_kind("сессия сжата рантаймом, ротирую"), "ротация")
-        self.assertEqual(state._event_kind("«Продолжай» без перезагрузки"), "оживление")
-        self.assertEqual(state._event_kind("лечу область, беру аккаунт"), "лечение")
-        self.assertEqual(state._event_kind("просто строка"), "прочее")
+        self.assertEqual(state.event_kind("сессия сжата рантаймом, ротирую"), "ротация")
+        self.assertEqual(state.event_kind("«Продолжай» без перезагрузки"), "оживление")
+        self.assertEqual(state.event_kind("лечу область, беру аккаунт"), "лечение")
+        self.assertEqual(state.event_kind("просто строка"), "прочее")
 
 
-class StatsTest(unittest.TestCase):
+class JournalReportTest(unittest.TestCase):
+    """Разбор журнала: что за события и по каким причинам.
+
+    ⚠️ Метки времени считаются от «сейчас»: в бою граница окна — «последние
+    сутки» по Москве, и от «вчера 10:00» тест падал сам собой — в
+    зависимости от часов, а не от правки.
+    """
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.journal = Path(self.tmp.name) / "journal.log"
-        # ⚠️ Живой случай 24.11: метки времени в журнале считались от «вчера
-        # 10:00», а окно статистики — «последние сутки» (сейчас минус день).
-        # Ровно в 10:00 вчерашние записи выпадали из окна, и тест падал сам
-        # собой — в зависимости от часов, а не от правки. Поэтому метки
-        # времени считаются от «сейчас».
         now = time.time()
 
         def stamp(offset: float) -> str:
-            # Журнал живёт в московском времени (заказ владельца 24.11), и
-            # окно статистики фильтрует по той же зоне — иначе на машине с
-            # другой зоной записи выпадали бы из окна.
             return datetime.fromtimestamp(now - offset, MSK).strftime("%Y-%m-%d %H:%M:%S")
 
         self.journal.write_text(
@@ -145,22 +167,26 @@ class StatsTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_stats_counts_events(self) -> None:
-        stats = state.stats_summary(self.mods, days=1)
-        self.assertEqual(stats["restarts"], 2)
-        self.assertEqual(stats["by_reason"].get("компактизация контекста"), 1)
-        self.assertEqual(stats["by_reason"].get("отказ по очкам"), 1)
-        self.assertEqual(stats["by_area"][0]["slug"], "brain2")
-        self.assertTrue(stats["events"])
+    def test_report_counts_events(self) -> None:
+        report = state.journal_report(self.mods, days=1)
+        self.assertEqual(report["events_total"], 2)
+        self.assertEqual(report["by_reason"].get("компактизация контекста"), 1)
+        self.assertEqual(report["by_reason"].get("отказ по очкам"), 1)
+        self.assertTrue(report["events"])
 
     def test_network_lines_not_counted_as_restart(self) -> None:
-        stats = state.stats_summary(self.mods, days=1)
-        self.assertNotIn("ручной перезапуск", stats["by_reason"])
+        report = state.journal_report(self.mods, days=1)
+        self.assertNotIn("ручной перезапуск", report["by_reason"])
 
     def test_journal_filter(self) -> None:
         lines = state.read_journal(self.mods, limit=50, contains="ротирую")
         self.assertEqual(len(lines), 1)
         self.assertIn("ротирую", lines[0]["text"])
+
+    def test_report_carries_the_tail(self) -> None:
+        report = state.journal_report(self.mods, days=1, limit=10)
+        self.assertTrue(report["tail"])
+        self.assertTrue(report["path"])
 
 
 class SnapshotTest(unittest.TestCase):
@@ -189,22 +215,28 @@ class SnapshotTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_snapshot_has_areas_and_daemons(self) -> None:
-        snap = state.snapshot(self.mods, include_sessions=False)
+        snap = state.snapshot(self.mods)
         self.assertEqual(len(snap["areas"]), 2)
         self.assertIsInstance(snap["daemons"], dict)
         self.assertIn("daemons", snap["daemons"])
-        self.assertIn("stats", snap)
+        self.assertIn("journal_path", snap)
 
     def test_snapshot_survives_core_signature(self) -> None:
         """Подпись ядра — как в бою: `fmt_ms(ms)`, без второго аргумента."""
         with self.assertRaises(TypeError):
             self.mods["core"].fmt_ms(int(time.time() * 1000), "%Y-%m-%d %H:%M:%S")
         # …и снимок при этом собирается.
-        state.snapshot(self.mods, include_sessions=False)
+        state.snapshot(self.mods)
+
+    def test_area_carries_the_login_state(self) -> None:
+        """У области видно состояние входа — критерий «индикация входа»."""
+        snap = state.snapshot(self.mods)
+        self.assertIn("account", snap["areas"][0])
+        self.assertIn("state", snap["areas"][0]["account"])
 
 
 class MskStampTest(unittest.TestCase):
-    """Граница окна статистики — по Москве, в формате журнала."""
+    """Граница окна разбора — по Москве, в формате журнала."""
 
     def test_stamp_matches_moscow(self) -> None:
         ms = int(time.time() * 1000)
@@ -213,42 +245,6 @@ class MskStampTest(unittest.TestCase):
         # Москва — фиксированное смещение +3, независимо от зоны машины.
         self.assertEqual(stamp, datetime.fromtimestamp(ms / 1000, MSK).strftime(
             "%Y-%m-%d %H:%M:%S"))
-
-
-class SnapshotPointsTest(unittest.TestCase):
-    """В снимке должны быть очки — иначе столбец «Очки» пуст.
-
-    ⚠️ Живой случай 24.11: очки лежали в кэше моста, но в снимок не
-    попадали ⇒ в окне столбец «Очки» всегда был «—», и сортировать по
-    нему было нечего.
-    """
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        root = Path(self.tmp.name)
-        journal = root / "journal.log"
-        journal.write_text("", encoding="utf-8")
-        core = FakeCore(journal, areas=[
-            {"slug": "p-brain", "title": "Мозг", "dir": Path("p-brain")},
-        ])
-        core.CONFIG.write_text(json.dumps({"projects": []}), encoding="utf-8")
-        import minigen_bridge as bridge_mod
-        self.bridge = bridge_mod.Bridge.__new__(bridge_mod.Bridge)
-        self.bridge.mods = {"core": core}
-        self.bridge._points = {"p-brain": {"points_today": 7}}
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def test_snapshot_carries_the_points(self) -> None:
-        snap = self.bridge.cmd_snapshot({})
-        self.assertEqual(len(snap["areas"]), 1)
-        self.assertEqual(snap["areas"][0]["points"]["points_today"], 7)
-
-    def test_area_without_points_has_none(self) -> None:
-        self.bridge._points = {}
-        snap = self.bridge.cmd_snapshot({})
-        self.assertIsNone(snap["areas"][0]["points"])
 
 
 class DaemonDirTest(unittest.TestCase):
@@ -267,7 +263,6 @@ class DaemonDirTest(unittest.TestCase):
                         "в эталонах нет сторожа сессий: %s" % state.REPO_TOOLS)
 
     def test_fallback_uses_repo_copy(self) -> None:
-        import tempfile
         old = state.LIVE_BIN
         # подменяем именно константу модуля: она читается при импорте
         state.LIVE_BIN = Path(tempfile.gettempdir()) / "no-such-bin"
@@ -283,10 +278,6 @@ class ProgramVersionTest(unittest.TestCase):
     """Программа должна знать свою версию (урок 23.11: «программа без версии»)."""
 
     def test_version_from_installed_copy(self) -> None:
-        import tempfile
-        from pathlib import Path
-        import json
-
         old = state.HERE
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -340,120 +331,85 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(again["refreshMs"], 9000)
         self.assertNotIn("чужак", again)
 
+    def test_foreign_keys_survive_the_write(self) -> None:
+        """⚠️ Чужой ключ в этом же файле **не теряется**.
 
-class ParseMessageTest(unittest.TestCase):
-    def test_text_and_tool_use(self) -> None:
-        data = {
-            "content": [
-                {"type": "thinking", "thinking": "…"},
-                {"type": "text", "text": "Смотрю."},
-                {"type": "tool_use", "id": "t1", "name": "areas.list", "input": {}},
-            ]
-        }
-        blocks, text, calls = agent.parse_message(data)
-        self.assertEqual(len(blocks), 3)
-        self.assertEqual(text, "Смотрю.")
-        self.assertEqual(calls[0]["name"], "areas.list")
-        self.assertEqual(calls[0]["id"], "t1")
+        В `settings.json` раскатка (`minigen_rollout.py`) держит `codeRepo`, а
+        ядро (`minigen_core.model_preferences`) читает `model` и `modelEffort`.
+        Если бы запись умела только известные ключи, то первый же ключ,
+        добавленный мимо программы, молча пропадал бы.
+        """
+        state.SETTINGS_FILE.write_text(
+            json.dumps({"codeRepo": "D:/repo", "refreshMs": 1000}),
+            encoding="utf-8")
+        state.write_settings({"refreshMs": 9000})
+        raw = json.loads(state.SETTINGS_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(raw["codeRepo"], "D:/repo")
+        self.assertEqual(raw["refreshMs"], 9000)
 
 
-class AgentTest(unittest.TestCase):
-    """Агент-цикл: безопасное — сразу, опасное — через подтверждение."""
+class CoreRegistryTest(unittest.TestCase):
+    """Реестр команд моста — **ровно** ядро, и никакого разрастания.
+
+    ⚠️ Реестр однажды дорос до 135 пунктов, и понять, что в нём нужно, стало
+    невозможно (заказ владельца 08.12.2026). Этот тест — та привязка, которая
+    не даёт ядру снова распухнуть молча.
+    """
 
     def setUp(self) -> None:
-        self.calls: list[tuple[str, dict]] = []
-        self.responses: list[dict] = []
+        self.bridge = bridge_mod.Bridge.__new__(bridge_mod.Bridge)
+        self.handlers = self.bridge._build_handlers()
+        self.bridge.handlers = self.handlers
 
-        def fake_chat(messages, system, tool_payload, cfg, timeout=120):
-            return self.responses.pop(0)
+    def test_registry_is_exactly_the_core(self) -> None:
+        self.assertEqual(set(self.handlers), CORE_COMMANDS)
 
-        self._orig_chat = agent.chat_completion
-        self._orig_prompt = agent.system_prompt
-        agent.chat_completion = fake_chat
-        agent.system_prompt = lambda: "системный промпт"
+    def test_no_removed_feature_came_back(self) -> None:
+        removed = ("chat.", "agents.", "genes.", "code.", "clone.", "copy.",
+                   "db.", "tick.", "prompts.", "baskets.", "review.", "fleet.",
+                   "day.", "karman.", "council.", "repos.", "files.", "treat.",
+                   "sessions.", "network.", "stats.", "machine.", "map.",
+                   "lineage.", "model.", "update.", "ingest.", "present.",
+                   "reports.", "install.")
+        for cmd in self.handlers:
+            for prefix in removed:
+                self.assertFalse(cmd.startswith(prefix),
+                                 "вернулась вырезанная команда: %s" % cmd)
 
-        def fake_config(area_slug: str) -> dict:
-            return {"base_url": "http://local", "model": "test", "token": "t",
-                    "api_key": "", "headers": {}}
+    def test_dispatch_of_unknown_command_is_a_failure(self) -> None:
+        res = self.bridge.dispatch("такой.команды.нет", {})
+        self.assertTrue(res.get("__failed__"))
 
-        self._orig_config = agent.provider_config
-        agent.provider_config = fake_config
+
+class AccountsTest(unittest.TestCase):
+    """Аккаунты: область по слягу и честный отказ на несуществующей."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.journal = Path(self.tmp.name) / "journal.log"
+        self.journal.write_text("", encoding="utf-8")
+        core = FakeCore(self.journal, areas=[
+            {"slug": "brain2", "title": "Мозг", "dir": Path("p-brain2"),
+             "folder": "D:/brain2"},
+        ])
+        self.mods = {"core": core}
 
     def tearDown(self) -> None:
-        agent.chat_completion = self._orig_chat
-        agent.system_prompt = self._orig_prompt
-        agent.provider_config = self._orig_config
+        self.tmp.cleanup()
 
-    def _agent(self) -> agent.Agent:
-        tools_list = [
-            {"name": "safe.one", "description": "", "parameters": {},
-             "command": "areas.list", "dangerous": False},
-            {"name": "risky.one", "description": "", "parameters": {},
-             "command": "areas.restart", "dangerous": True},
-        ]
+    def test_area_is_found_by_slug(self) -> None:
+        record = accounts.area_record(self.mods, "brain2")
+        self.assertEqual(record["slug"], "brain2")
+        self.assertEqual(record["key"], "p-brain2")
 
-        def dispatch(cmd, args):
-            self.calls.append((cmd, args))
-            return {"ok": True}
+    def test_unknown_area_is_refused_with_a_reason(self) -> None:
+        with self.assertRaises(ValueError):
+            accounts.area_record(self.mods, "нет-такой")
 
-        return agent.Agent(dispatch, tools_list)
-
-    def test_safe_tool_runs_immediately(self) -> None:
-        self.responses = [
-            {"content": [{"type": "tool_use", "id": "t1", "name": "safe.one", "input": {"a": 1}}]},
-            {"content": [{"type": "text", "text": "Готово."}]},
-        ]
-        result = self._agent().ask([], "сделай")
-        self.assertEqual(result["status"], "done")
-        self.assertEqual(result["text"], "Готово.")
-        self.assertEqual(self.calls, [("areas.list", {"a": 1})])
-
-    def test_dangerous_tool_waits_confirmation(self) -> None:
-        self.responses = [
-            {"content": [{"type": "tool_use", "id": "t2", "name": "risky.one", "input": {"slug": "brain"}}]},
-        ]
-        cli = self._agent()
-        result = cli.ask([], "перезапусти")
-        self.assertEqual(result["status"], "confirm")
-        self.assertEqual(result["pending"]["tool"], "risky.one")
-        self.assertEqual(self.calls, [])
-
-        self.responses = [{"content": [{"type": "text", "text": "Перезапустил."}]}]
-        result = cli.confirm(True, result["history"] or [])
-        self.assertEqual(result["status"], "done")
-        self.assertEqual(self.calls, [("areas.restart", {"slug": "brain"})])
-
-    def test_dangerous_tool_can_be_declined(self) -> None:
-        self.responses = [
-            {"content": [{"type": "tool_use", "id": "t3", "name": "risky.one", "input": {"slug": "brain"}}]},
-        ]
-        cli = self._agent()
-        result = cli.ask([], "перезапусти")
-        result = cli.confirm(False, result["history"] or [])
-        self.assertEqual(result["status"], "done")
-        self.assertEqual(self.calls, [])
-
-
-class ToolCatalogTest(unittest.TestCase):
-    def test_every_tool_has_command(self) -> None:
-        source = (BRIDGE_DIR / "minigen_bridge.py").read_text(encoding="utf-8")
-        known = set(re.findall(r'"([a-z_]+\.[a-z_]+)":\s*self\.cmd_', source))
-        for tool in tools.TOOLS:
-            self.assertIn(tool["command"], known,
-                          "инструмент %s ссылается на неизвестную команду %s"
-                          % (tool["name"], tool["command"]))
-
-    def test_dangerous_tools_have_hint(self) -> None:
-        for tool in tools.TOOLS:
-            if tool["dangerous"]:
-                self.assertTrue(tool["confirm_hint"],
-                                "у опасного инструмента %s нет пояснения" % tool["name"])
-
-    def test_tool_schema_is_valid(self) -> None:
-        for tool in tools.TOOLS:
-            params = tool["parameters"]
-            self.assertEqual(params.get("type"), "object")
-            json.dumps(params)          # схема должна быть сериализуемой
+    def test_switch_without_switcher_is_refused(self) -> None:
+        res = accounts.switch_account(self.mods, "brain2")
+        self.assertFalse(res.get("ok"))
+        self.assertIn("why", res)
 
 
 if __name__ == "__main__":
