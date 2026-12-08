@@ -32,6 +32,15 @@ if str(HERE) not in sys.path:
 _TMP_MAIN = tempfile.mkdtemp(prefix="minigen-main-test-")
 os.environ["MINIMAX_MAIN_DIR"] = _TMP_MAIN
 
+#: Маркер «кто владеет ротацией главного десктопа» — тоже **временный**.
+#:
+#: ⚠️ Живой случай 08.12.2026: маркер берётся из `%LOCALAPPDATA%\mcode-web`
+#: ⇒ на боевой машине, где ротацией владеет лайт-версия, проверка
+#: «лечащий берёт главный десктоп» падала — **не из-за кода**, а из-за
+#: состояния машины. Проверка обязана быть про то, что описано в её
+#: названии, ⇒ маркер подменяем своим (пустым ⇒ владеет полная версия).
+_TMP_OWNER = Path(tempfile.mkdtemp(prefix="minigen-owner-test-")) / "owner.json"
+
 
 def _load(name, file):
     spec = importlib.util.spec_from_file_location(name, str(HERE / file))
@@ -44,6 +53,9 @@ core = _load("minigen_core", "minigen_core.py")
 switch = _load("minimax_switch", "minimax-switch.py")
 autheal = _load("minimax_autheal", "minimax-autheal.py")
 watcher = _load("minimax_sessionwatch", "minimax-sessionwatch.py")
+
+# Маркер владельца ротации — наш временный (см. `_TMP_OWNER`).
+autheal.OWNER_FILE = _TMP_OWNER
 
 
 def test_main_area_shape():
@@ -88,6 +100,39 @@ def test_healer_watches_main():
     # Аккаунт главного десктопа — «наш» ⇒ при отказе МиниГен возьмёт новый
     # у Кармана и переавторизует десктоп (а не будет ждать входа владельца).
     assert autheal.our_account(core.MAIN_DIR) is True
+
+
+def test_healer_leaves_main_to_lite_when_lite_owns_it():
+    """Ротацией главного десктопа владеет лайт ⇒ полная версия его не трогает.
+
+    ⚠️ Живой случай 08.12.2026: полная версия и лайт-версия брали аккаунты у
+    Кармана **независимо** ⇒ пул выжигался дважды. Развод — маркер владельца
+    (`minigen-account-owner.json`): маркер говорит `lite` **и** процесс-владелец
+    жив ⇒ главный десктоп полной версии не достаётся.
+
+    Мёртвый маркер (окно лайт-версии закрыли) ⇒ полная версия берёт десктоп
+    себе обратно — иначе главный десктоп остался бы без обслуживания.
+    """
+    import json
+
+    _TMP_OWNER.write_text(json.dumps({"owner": "lite", "pid": os.getpid()}),
+                           encoding="utf-8")
+    try:
+        assert autheal.lite_owns_main() is True, "живой владелец ⇒ развод"
+        slugs = [a["slug"] for a in autheal.all_areas()]
+        assert "main" not in slugs, "полная версия не трогает главный десктоп: %s" % slugs
+    finally:
+        _TMP_OWNER.unlink(missing_ok=True)
+
+    # Мёртвый владелец ⇒ главный десктоп снова наш.
+    _TMP_OWNER.write_text(json.dumps({"owner": "lite", "pid": 999999}),
+                           encoding="utf-8")
+    try:
+        assert autheal.lite_owns_main() is False, "мёртвый владелец ⇒ развод снят"
+        slugs = [a["slug"] for a in autheal.all_areas()]
+        assert "main" in slugs, "главный десктоп снова обслуживается: %s" % slugs
+    finally:
+        _TMP_OWNER.unlink(missing_ok=True)
 
 
 def test_watcher_does_not_touch_owner_sessions():
