@@ -4940,7 +4940,10 @@ class Bridge:
         try:
             os.startfile(path)  # type: ignore[attr-defined]
         except AttributeError:
-            subprocess.Popen(["explorer", path])
+            # ⚠️ CREATE_NO_WINDOW обязателен на каждом запуске (живой случай
+            # 08.12: окна мигали от дочерних консольных процессов).
+            subprocess.Popen(["explorer", path],
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as exc:
             return {"error": str(exc)}
         return {"ok": True, "path": path}
