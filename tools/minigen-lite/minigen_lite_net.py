@@ -140,6 +140,10 @@ SERVER_CONNECT_WAIT_S = 20
 STEP_COOLDOWN_S = 5
 #: Кулдаун между циклами восстановления.
 RECOVER_COOLDOWN_S = 600
+#: Кулдаун между перезапусками тоннеля, если он «жив, но не работает».
+#: (Живой пример 09.12.2026: процесс тоннеля жив, порт 11081 слушает, а пакеты
+#:  не идут — умер выходной узел. Перезапуск каждые 3 минуты бесполезен.)
+RESERVE_RESTART_COOLDOWN_S = 15 * 60
 
 try:
     import winreg
@@ -591,6 +595,81 @@ def ensure_reserve() -> dict:
 
 # ────────────────────────────────────────────────── переключение сервера (B)
 
+def reserve_process_ids() -> list[int]:
+    """PID'ы **нашего** тоннеля (командная строка содержит наш конфиг).
+
+    Важно: ядро VPN-приложения (Happ) не трогаем — у него другой конфиг и
+    другой порт. Ищем строго по нашему пути.
+    """
+    needle = str(RESERVE_CONFIG).replace("'", "''")
+    ps = ("$ErrorActionPreference='SilentlyContinue'; "
+          "Get-CimInstance Win32_Process | "
+          "Where-Object { $_.CommandLine -like '*%s*' } | "
+          "ForEach-Object { $_.ProcessId }" % needle)
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, timeout=25)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids: list[int] = []
+    for line in (out.stdout or "").splitlines():
+        line = line.strip()
+        if line.isdigit():
+            pids.append(int(line))
+    return pids
+
+
+def restart_reserve() -> dict:
+    """Перезапустить наш тоннель: убить старый процесс и поднять новый.
+
+    Нужен для случая «порт слушает, а трафик не идёт» (умер выходной узел).
+    Процессы ищем **только по нашему конфигу** — VPN-приложение не трогаем.
+    """
+    if not RESERVE_XRAY.is_file() or not RESERVE_CONFIG.is_file():
+        return {"ok": False, "why": "нет своего тоннеля (%s)" % RESERVE_XRAY}
+    pids = reserve_process_ids()
+    for pid in pids:
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                           capture_output=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # ждём, пока старый процесс освободит порт
+    deadline = time.time() + 15
+    while time.time() < deadline and port_listening(RESERVE_HTTP_PORT):
+        time.sleep(0.5)
+    try:
+        subprocess.Popen([str(RESERVE_XRAY), "run", "-c", str(RESERVE_CONFIG)],
+                         cwd=str(RESERVE_XRAY.parent), stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as exc:
+        return {"ok": False, "why": "тоннель не запустился: %s" % exc}
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if port_listening(RESERVE_HTTP_PORT):
+            return {"ok": True, "why": "тоннель перезапущен (убито процессов: %d)"
+                    % len(pids)}
+        time.sleep(2)
+    return {"ok": False, "why": "тоннель не поднялся за 30 с после перезапуска"}
+
+
+def reserve_healthy(core: Any = None) -> tuple[bool, str]:
+    """Функциональная проверка постоянного пути.
+
+    ⚠️ «порт слушает» ≠ «путь работает»: у нас тоннель может быть жив, а
+    трафик через него не идёт (умер выходной узел). Поэтому проверяем
+    не порт, а ответ вендора/модели через сам прокси.
+    """
+    proxy = "http://127.0.0.1:%d" % RESERVE_HTTP_PORT
+    if not port_listening(RESERVE_HTTP_PORT):
+        return False, "порт %d не слушает" % RESERVE_HTTP_PORT
+    ok, why = vendor_ok(proxy)
+    if not ok and core is not None:
+        ok, why = model_ok(core, proxy)
+    return ok, why
+
+
 def pick_candidate(current_host: str, state: dict) -> dict:
     """Следующий сервер Happ: не текущий и не из «плохих»."""
     bad = bad_servers(state)
@@ -818,6 +897,32 @@ def cycle(core: Any = None, dry_run: bool = False) -> dict:
             report["reserve"] = rep
             if not rep.get("ok"):
                 _log("СЕТЬ: тоннель не поднялся (%s)" % rep.get("why"))
+    else:
+        # Порт слушает — а трафик идёт ли? (09.12.2026: тоннель «моргает» —
+        # процесс жив, порт слушает, пакеты не идут.)
+        alive, why = reserve_healthy(core)
+        if alive:
+            report["reserve"] = {"ok": True, "why": why}
+        else:
+            last_rs = int(state.get("reserve_restart_at") or 0)
+            if int(time.time()) - last_rs < RESERVE_RESTART_COOLDOWN_S:
+                report["reserve"] = {"ok": False, "why": why,
+                                     "restart": "кулдаун %d с"
+                                     % RESERVE_RESTART_COOLDOWN_S}
+                _log("СЕТЬ: постоянный путь не отвечает (%s) — перезапуск на "
+                     "кулдауне" % why)
+            elif dry_run:
+                report["reserve"] = {"ok": False, "why": why,
+                                     "restart": "сухой прогон — не перезапускаю"}
+            else:
+                state["reserve_restart_at"] = int(time.time())
+                rep = restart_reserve()
+                report["reserve"] = rep
+                _log("СЕТЬ: постоянный путь не отвечает (%s) — перезапустил "
+                     "тоннель: %s" % (why, rep.get("why")))
+                if rep.get("ok"):
+                    alive2, why2 = reserve_healthy(core)
+                    report["reserve"]["after"] = why2
 
     if report["vendor"].get("ok"):
         # Связь есть. Но если прокси-переменные указывают на мёртвый порт —

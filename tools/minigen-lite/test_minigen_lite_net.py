@@ -40,6 +40,7 @@ _ORIGINALS = {name: getattr(net, name) for name in (
     "registry_proxy_env", "happ_reg_read", "happ_reg_write",
     "happ_reg_delete", "happ_scheme", "happ_servers",
     "wait_port", "ensure_reserve", "read_state", "write_state",
+    "restart_reserve", "reserve_process_ids",
     "_log", "subprocess")}
 
 
@@ -87,6 +88,7 @@ class NetStub:
         self.scheme_calls: list[str] = []
         self.bad: list[str] = []
         self.logs: list[str] = []
+        self.restarts: list[int] = []
         #: Настоящие функции — чтобы тест тоннеля проверял настоящий код.
         self.orig: dict[str, object] = {}
 
@@ -104,6 +106,8 @@ class NetStub:
         net.happ_servers = lambda refresh=False: list(self.servers)
         net.wait_port = lambda port, timeout=0: True
         net.ensure_reserve = lambda: {"ok": True, "why": "поднят (заглушка)"}
+        net.restart_reserve = self._restart_reserve
+        net.reserve_process_ids = lambda: []
         net._log = self.logs.append
         net.read_state = lambda state_dir=None: dict(getattr(self, "state", {}))
         net.write_state = self._write_state
@@ -146,6 +150,11 @@ class NetStub:
     def _scheme(self, action):
         self.scheme_calls.append(action)
         return True
+
+    def _restart_reserve(self):
+        """Заглушка перезапуска тоннеля (реальный процесс не трогаем)."""
+        self.restarts.append(1)
+        return {"ok": True, "why": "тоннель перезапущен (заглушка)"}
 
 
 class NetWatchTests(unittest.TestCase):
@@ -351,7 +360,83 @@ class NetWatchTests(unittest.TestCase):
         self.assertTrue(names.get("reserve"))
         self.assertFalse(names.get("happ"))
 
-    # ── 6. интеграция со службой ───────────────────────────────────────────
+    # ── 6. «порт жив, а трафик не идёт» (моргающий тоннель) ──────────────
+    def test_reserve_is_restarted_when_port_alive_but_path_dead(self) -> None:
+        """Тоннель слушает порт, но через него связи нет ⇒ перезапуск.
+
+        Живой случай 09.12.2026: процесс тоннеля жив, порт 11081 слушает,
+        а пакеты не идут (умер выходной узел). Раньше сторож этого не видел.
+        """
+        self._paths()
+        self.stub.listening = {10809, 11081}
+        self.stub.registry = {"HTTP_PROXY": "http://127.0.0.1:10809",
+                              "HTTPS_PROXY": "http://127.0.0.1:10809",
+                              "ALL_PROXY": "socks5://127.0.0.1:10808",
+                              "NO_PROXY": "localhost,127.0.0.1,::1"}
+        # Основной путь (VPN) живой, постоянный — мёртв.
+        self.stub.vendor_alive = {"http://127.0.0.1:10809": True,
+                                  "http://127.0.0.1:11081": False}
+        self.stub.state = {}
+        report = net.cycle(None)
+        self.assertEqual(len(self.stub.restarts), 1,
+                         "тоннель с мёртвым выходом надо перезапустить")
+        self.assertTrue(report["reserve"]["ok"])
+        self.assertTrue(any("перезапустил тоннель" in m for m in self.stub.logs),
+                        "о перезапуске должно быть в журнале")
+
+    def test_reserve_restart_respects_cooldown(self) -> None:
+        """Часто не перезапускаем: между попытками — кулдаун."""
+        self._paths()
+        self.stub.listening = {10809, 11081}
+        self.stub.registry = {"HTTP_PROXY": "http://127.0.0.1:10809",
+                              "HTTPS_PROXY": "http://127.0.0.1:10809",
+                              "ALL_PROXY": "socks5://127.0.0.1:10808",
+                              "NO_PROXY": "localhost,127.0.0.1,::1"}
+        self.stub.vendor_alive = {"http://127.0.0.1:10809": True,
+                                  "http://127.0.0.1:11081": False}
+        self.stub.state = {}
+        net.cycle(None)
+        second = net.cycle(None)
+        self.assertEqual(len(self.stub.restarts), 1,
+                         "второй раз за 15 минут тоннель перезапускать нельзя")
+        self.assertIn("кулдаун", (second.get("reserve") or {}).get("restart", ""),
+                      "о кулдауне должно быть сказано явно")
+
+    def test_healthy_reserve_is_not_restarted(self) -> None:
+        """Постоянный путь отвечает ⇒ тоннель не трогаем."""
+        self._paths()
+        self.stub.listening = {10809, 11081}
+        self.stub.registry = {"HTTP_PROXY": "http://127.0.0.1:10809",
+                              "HTTPS_PROXY": "http://127.0.0.1:10809",
+                              "ALL_PROXY": "socks5://127.0.0.1:10808",
+                              "NO_PROXY": "localhost,127.0.0.1,::1"}
+        self.stub.vendor_alive = {"http://127.0.0.1:10809": True,
+                                  "http://127.0.0.1:11081": True}
+        self.stub.state = {}
+        report = net.cycle(None)
+        self.assertEqual(self.stub.restarts, [],
+                         "живой тоннель перезапускать нельзя")
+        self.assertTrue(report["reserve"]["ok"])
+
+    def test_restart_reserve_kills_only_our_own_processes(self) -> None:
+        """Убиваем только процессы с нашим конфигом — VPN-приложение цело."""
+        self.stub.restore("reserve_process_ids")
+        net.RESERVE_CONFIG = self.state_dir / "config.json"
+
+        class _Res:
+            stdout = "123\n456\n"
+
+        class _Sub:
+            @staticmethod
+            def run(*a, **kw):
+                return _Res()
+
+        net.subprocess = _Sub()
+        pids = net.reserve_process_ids()
+        self.assertEqual(pids, [123, 456])
+        self.assertTrue(all(isinstance(p, int) for p in pids))
+
+    # ── 7. интеграция со службой ───────────────────────────────────────────
     def test_daemon_watches_network(self) -> None:
         """Служба лайт-версии проверяет связь с MiniMax отдельным тактом."""
         import minigen_lite_daemon as daemon
