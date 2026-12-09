@@ -87,18 +87,12 @@ jobs:
         run: python3 tools/minimax-project-areas/test_fleet_circle.py
       - name: Приёмка «место в реестре — один ключ на полосу» (живой случай 04.12)
         run: python3 tools/minimax-project-areas/test_fleet_slot_key.py
-      - name: Приёмка переключателей в списке областей (промт #177)
       - name: Приёмка «всегда автомат» — колонка «Режим» убрана, колонки переименованы (промт #182)
         run: python3 tools/minimax-project-areas/test_always_auto_182.py
-      - name: Приёмка экосистемы агентов (заявка из зачитки и раздел КАРМАНА)
-      - name: Приёмка «закрытая сессия — команда не отправляется» (промт #184)
       - name: Приёмка «свои критические ошибки — задача Управляющему» (промт #185)
         run: python3 tools/minimax-project-areas/test_program_errors_185.py
-      - name: Приёмка «сбои программы — в корзину промтов КАРМАНА» (заказ 02.12)
-      - name: Приёмка видимости корзин разделов (заказ 02.12 — «я ничего не вижу»)
       - name: Приёмка «карусель не командует закрытую сессию» (промт #186)
         run: python3 tools/minimax-project-areas/test_carousel_no_double_close_186.py
-      - name: Приёмка «копия берёт код из своего репозитория» (живой случай 28.11)
       - name: Приёмка «доработка не берётся заново» (живой случай 28.11)
         run: python3 tools/minimax-project-areas/test_carousel_rework_done.py
       - name: Приёмка системы мозга проекта (промт #199)
@@ -119,9 +113,6 @@ jobs:
         run: python3 tools/minimax-project-areas/test_passport_delivery_robust.py
       - name: Приёмка сверки боевого места (живой случай 30.11 — правка слита, а машина не раскатана)
         run: python3 tools/minimax-project-areas/test_rollout_check.py
-      - name: Приёмка «переключатель режима запуска агента» (промт #283)
-      - name: Приёмка «нитка вкладкой в «МиниГене»» (промт #471)
-      - name: Приёмка «внешний вход через файл-очередь» (промт #472)
       - name: Приёмка «таймер не трогает живую нитку вкладкой» (промт #508)
         run: python3 tools/minimax-project-areas/test_carousel_tab_timer.py
       - name: Приёмка «паспорт перепривязан на новую сессию» (живой случай 02.12)
@@ -130,7 +121,6 @@ jobs:
         run: python3 tools/minimax-project-areas/test_fleet_prompt_not_manager.py
       - name: Приёмка «полоса берёт задания из раздела области» (промт #1191)
         run: python3 tools/minimax-project-areas/test_lane_section_single_source.py
-      - name: Приёмка «задание без нитки не висит вечно» (промт #1189)
       - name: Приёмка «полоса не умирает вместе с родителем» (промт #1190)
         run: python3 tools/minimax-project-areas/test_night_watchdog.py
       - name: Приёмка гигиены круга флота (промт #1369 — пять дефектов 05.12)
