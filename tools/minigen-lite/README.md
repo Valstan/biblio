@@ -292,6 +292,91 @@ minigen_lite_core.py CLI    status / probe / renew / owner
 сама. **Правка вступает в силу после раскатки** (`minigen_rollout.py`) — по
 слову владельца.
 
+## Аварийный восстановительный контур (заказ владельца 09.12.2026, 23:35)
+
+Владелец: *«Надо тебе какой-то запасной вариант иметь, который мог бы… если
+полчаста этот спасательный сторож не получает сообщения о том, что всё
+хорошо, тогда он запускается и начинает восстановить… чтобы кто-то мог всё
+восстановить и запустить тебя по новой»*.
+
+Это **запасной** контур: он нужен ровно тогда, когда штатный сторож лайт-версии
+не справляется (завис, убит, перестал менять аккаунты).
+
+### Механизм смены аккаунтов и сторож — как есть
+
+| что | где | как |
+|---|---|---|
+| **смена аккаунта** | `minigen_lite_core.LiteCore.renew()` | получить аккаунт у КАРМАНА → поставить вход (с бэкапом, бесшовно) → подтвердить вендором → продлить очки (`claim`) |
+| **будильник-сторож (служба)** | `minigen_lite_daemon.py` | раз в 60 с: `detect_exhaustion()` → `renew()`; раз в 120 с — десктоп; раз в 180 с — связь |
+| **будильник-сторож (окно)** | `minigen_lite_gui.py` (`need_service()`) | раз в 15 с: служба умерла ⇒ поднять её |
+| **автозапуск** | `install-autostart.ps1` | задача планировщика `MiniGen-Lite-Autostart` (вход в систему + 45 с) |
+
+### Пульс связи (heartbeat)
+
+* **уходит** каждые **5 минут** в лайт-версию: строка «пульс: всё нормально,
+  аккаунты работают, не дёргайся» в журнале лайт-версии
+  (`minigen_lite_pulse.py`);
+* **подтверждается** лайт-версией: она пишет отметку
+  (`minigen-lite-pulse.json`) ⇒ видно, что пульс **дошёл**, а не просто ушёл;
+* **нет подтверждения 30 минут подряд ⇒ связь потеряна** ⇒ восстановитель
+  поднимает лайт-версию сам.
+
+⚠️ «Потеря связи» — это когда подтверждение **было** и пропало. Свежий канал
+(подтверждений ещё нет) потерей связи не считается.
+
+### Признак заминки
+
+Отказы `50110` («insufficient balance (1008)»), идущие **больше 3–4 минут
+подряд**, ⇒ аккаунт не переключается. Источник — **тот же**, что у остальных
+сторожей: база рантайма главного десктопа
+(`~/.minimax/v2/sqlite/runtime-state.sqlite`, только чтение):
+
+* `local_runtime_sessions.error_code` / `error_message` — как в
+  `minigen_lite_core.detect_exhaustion()` и `minimax-sessionwatch.classify()`;
+* `local_runtime_turn_ingress` (`status='failed'`) — отказы **хода**: живая
+  сессия держит `error_code` пустым (живой случай 07.12.2026, 16:44–17:08).
+
+⚠️ Отказ `50112` («Authentication session changed») — **не** заминка: смена
+входа как раз означает, что переключение произошло.
+
+### Восстановление (порядок — как в заказе)
+
+1. **проверить связь с MiniMax** — живой ответ модели через прокси
+   (`minigen_lite_net.model_ok()`, тот же код, что у сторожа сети);
+2. **проверить/перезапустить лайт-МиниГен** — служба (`minigen_lite_daemon.py`)
+   перезапускается; **окно оператора живое не трогаем**;
+3. **подтолкнуть главного агента (Bunny)** — сообщение в его корневую сессию
+   через **существующий** механизм `minimax-sessionwatch.send_to_session()`
+   (свой способ доставки не заводим).
+
+### Границы (железные)
+
+* десктоп по умолчанию **не закрываем и не перезапускаем** (в т.ч. PID 3316);
+* `minimax-autheal.py` **не зовём никогда**;
+* модель заданий **не меняем**;
+* пинок уходит **только** главному агенту, в его корневую сессию.
+
+### Установка
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\minigen-lite\install-rescue.ps1
+```
+
+Задача планировщика **`MiniGen-Lite-Rescue`**: вход в систему + 90 с и
+**повтор каждые 5 минут** (`pythonw.exe minigen_lite_rescue.py --once`, без
+окна консоли). Права администратора не нужны.
+
+Отключить: `Disable-ScheduledTask -TaskName 'MiniGen-Lite-Rescue'`.
+
+### Проверка
+
+```powershell
+python tools\minigen-lite\test_minigen_lite_rescue.py   # стенд: 20 тестов
+python tools\minigen-lite\test_rescue_live.py            # живая проверка
+python tools\minigen-lite\minigen_lite_rescue.py --status  # картина
+python tools\minigen-lite\minigen_lite_rescue.py --simulate # сценарий сбоя
+```
+
 ## Чего лайт-версия НЕ делает
 
 * не трогает нити, сессии и промты (это Bunny в MiniMax Code);
@@ -308,9 +393,18 @@ minigen_lite_core.py CLI    status / probe / renew / owner
 |---|---|
 | `tools\minigen-lite\minigen_lite_core.py` | ядро (переиспользуемое) |
 | `tools\minigen-lite\minigen_lite_gui.py` | окно |
+| `tools\minigen-lite\minigen_lite_daemon.py` | служба (сторож обслуживания) |
+| `tools\minigen-lite\minigen_lite_net.py` | сторож сети |
+| `tools\minigen-lite\minigen_lite_pulse.py` | канал пульса (heartbeat) |
+| `tools\minigen-lite\minigen_lite_rescue.py` | спасательный восстановитель |
 | `tools\minigen-lite\minigen_lite_core.py` (CLI) | `status` / `probe` / `renew` / `owner` |
 | `tools\minigen-lite\install.ps1` | установка и ярлыки |
-| `tools\minigen-lite\tests\` | проверки ядра (без сети) |
+| `tools\minigen-lite\install-autostart.ps1` | автозапуск лайт-версии |
+| `tools\minigen-lite\install-rescue.ps1` | установка восстановителя |
+| `tools\minigen-lite\test_minigen_lite_rescue.py` | приёмка восстановителя (стенд) |
+| `tools\minigen-lite\test_rescue_live.py` | живая проверка восстановления |
 | `%LOCALAPPDATA%\mcode-web\minigen-lite.log` | журнал |
+| `%LOCALAPPDATA%\mcode-web\minigen-lite-rescue.log` | журнал восстановителя |
+| `%LOCALAPPDATA%\mcode-web\minigen-lite-pulse.json` | подтверждение пульса |
 | `%LOCALAPPDATA%\mcode-web\minigen-account-owner.json` | маркер владельца ротации |
 | `%LOCALAPPDATA%\mcode-web\minimax-account-switch.lock` | лок смены входа |
