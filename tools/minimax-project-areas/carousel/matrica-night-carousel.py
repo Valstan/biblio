@@ -78,6 +78,15 @@ PROJECT = "MatricaRMZ"
 REPO = "Valstan/MatricaRMZ"
 
 POLL_SEC = 45
+
+#: Файл-флаг «ночные полосы отключены» (решение владельца 08.12.2026). Пока он
+#: лежит, ни одна ночная полоса не стартует — ни демон, ни сторож, ни `--once`.
+#:
+#: ⚠️ Замок один на все три полосы: `minigen-night-carousel.py` и
+#: `sarafan-night-carousel.py` — обёртки над этим каркасом (они зовут
+#: `core.main()`), поэтому проверка в `main()` закрывает любой путь старта
+#: любой из полос.
+DISABLE_FLAG = Path(__file__).resolve().parent / "NIGHT_CAROUSELS_DISABLED"
 CLOSE_GRACE_FOREIGN = 480      # пауза перед закрытием чужой сессии, сек
 CLOSE_WAIT_SEC = 900           # сколько ждать завершения «закрывающего» хода, сек
 DEAD_TURN_WAIT_SEC = 900       # сколько ждать, пока сторож поднимет оборванный ход, сек
@@ -2005,6 +2014,30 @@ def status(st: dict) -> None:
 
 
 def main() -> int:
+    # ⚠️ ЗАМОК (решение владельца 08.12.2026).
+    #
+    # Решение владельца: ВСЕ старые ночные карусели (`minigen-night-carousel.py`,
+    # `sarafan-night-carousel.py`, `matrica-night-carousel.py`) и сторож
+    # `night_watchdog.py` отключены. Круглосуточной работой сессий теперь
+    # руководит Bunny (помощник владельца). Новая единственная обычная рабочая
+    # область — десктоп MiniMax Code по умолчанию (`C:\Users\valstan\.minimax`).
+    #
+    # Почему замок здесь, а не только в стороже: полоса — единственное, что
+    # создаёт посторонние рабочие области `p-<slug>` (`area_dir()` ⇒
+    # `AREAS_ROOT / ("p-" + slug)`, а `mcode exec` с `MINIMAX_DATA_DIR` сам
+    # создаёт каталог области). Сторож мог бы не поднять полосу, а полосу
+    # могли бы поднять руками или оставшийся `--watch` ⇒ замок на самой полосе
+    # закрывает любой путь.
+    #
+    # Файл-флаг: `NIGHT_CAROUSELS_DISABLED` рядом с полосами (на машине —
+    # `C:\Users\valstan\bin\carousel\NIGHT_CAROUSELS_DISABLED`). Пока он лежит —
+    # полоса не работает (ни демон, ни сторож, ни разовый проход). Снять файл
+    # = вернуть полосу (согласовать с владельцем).
+    if DISABLE_FLAG.exists():
+        log("ЗАМОК: полосы отключены владельцем (файл %s) — выхожу"
+            % DISABLE_FLAG)
+        return 0
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="один проход и выход")
     ap.add_argument("--status", action="store_true", help="только отчёт")
