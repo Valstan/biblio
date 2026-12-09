@@ -109,11 +109,42 @@ class NightWatchdogTest(unittest.TestCase):
         """Командная строка «живого» рабочего процесса полосы."""
         return [(4242, "python C:\\Users\\valstan\\bin\\carousel\\%s" % match)]
 
+    def _lane(self) -> dict:
+        """Первая ночная полоса — или пропуск, если полосы отключены.
+
+        Решение владельца 08.12.2026 (PR #399): все старые ночные полосы
+        отключены (`LANES = ()`), круглосуточной работой сессий руководит
+        Bunny. Проверки конкретной полосы тогда неприменимы — но «пустые
+        полосы ⇒ ничего не поднимается» проверяются отдельно
+        (`test_no_lanes_means_nothing_is_raised`).
+        """
+        if not self.mod.LANES:
+            self.skipTest("ночные полосы отключены решением владельца 08.12.2026")
+        return self.mod.LANES[0]
+
+    def test_no_lanes_means_nothing_is_raised(self) -> None:
+        """⚠️ Полосы отключены ⇒ смотритель ничего не поднимает (PR #399).
+
+        Решение владельца 08.12.2026: старые ночные полосы выключены
+        (`LANES = ()`), потому что они плодили посторонние рабочие области
+        `p-<slug>`. Смотритель при этом остаётся демоном программы: лечащий
+        демон он поднимает и дальше.
+        """
+        if self.mod.LANES:
+            self.skipTest("полосы включены — проверка про отключение неприменима")
+        self.procs = []
+        res = self.mod.check_once()
+        # В ответе не должно быть НИ ОДНОЙ полосы (демоны — другое дело).
+        lanes = {k: v for k, v in res.items() if k not in ("minimax-autheal",)}
+        self.assertEqual(lanes, {}, "при пустых полосах поднимать нечего: %s" % lanes)
+        scripts = list(self.lane_dir.glob("*.marker"))
+        self.assertEqual(scripts, [], "смотритель не должен поднимать полосы: %s" % scripts)
+
     # ─────────────────────────────────────────────── (а) полосу подняли сами
 
     def test_a_dead_lane_is_raised_by_the_watchdog(self) -> None:
         """⚠️ Убитая полоса поднимается сама (приёмка промта)."""
-        lane = self.mod.LANES[0]
+        lane = self._lane()
         self.procs = []                       # полосы нет
         res = self.mod.check_once()
         entry = res[str(lane["slug"])]
@@ -141,7 +172,7 @@ class NightWatchdogTest(unittest.TestCase):
     def test_one_pass_mode_does_one_pass(self) -> None:
         """⚠️ `--once` — один проход и выход (а не вечный цикл)."""
         self.procs = []
-        lane = self.mod.LANES[0]
+        lane = self._lane()
         argv = sys.argv
         try:
             sys.argv = ["night_watchdog.py", "--once"]
@@ -158,7 +189,7 @@ class NightWatchdogTest(unittest.TestCase):
         тогда **не** поднята: значит проверка выше (про мёртвую полосу) зависит
         от настоящего подъёма, а не от «зелёного» ответа.
         """
-        lane = self.mod.LANES[0]
+        lane = self._lane()
         self.procs = []
 
         class _BrokenLock:
@@ -175,7 +206,7 @@ class NightWatchdogTest(unittest.TestCase):
 
     def test_a_live_lane_is_not_duplicated(self) -> None:
         """⚠️ Живая полоса — вторую копию не поднимаем (ADR-0011)."""
-        lane = self.mod.LANES[0]
+        lane = self._lane()
         self.procs = self._lane_alive(str(lane["match"]))
         res = self.mod.check_once()
         entry = res[str(lane["slug"])]
@@ -186,7 +217,7 @@ class NightWatchdogTest(unittest.TestCase):
 
     def test_the_watchdog_process_is_not_a_lane(self) -> None:
         """⚠️ Процесс с `--watch` — надзиратель, а не полоса."""
-        lane = self.mod.LANES[0]
+        lane = self._lane()
         self.procs = [(5151, "python C:\\Users\\valstan\\bin\\carousel\\%s --watch"
                        % lane["match"])]
         res = self.mod.check_once()
@@ -201,7 +232,7 @@ class NightWatchdogTest(unittest.TestCase):
         """⚠️ Замок полосы общий: второй надзиратель не поднимет вторую копию."""
         lock = load_module("lane_lock_under_test", CAROUSEL / "lane_lock.py")
         lock.LOCAL = self.root / "local" / "mcode-web"
-        lane = self.mod.LANES[0]
+        lane = self._lane()
         key = str(lane["slug"])
         script = self.lane_dir / str(lane["script"])
 
