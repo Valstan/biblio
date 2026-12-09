@@ -47,6 +47,7 @@ from minigen_lite_core import (  # noqa: E402
     _fmt_ms,
     _pid_alive,
 )
+import minigen_lite_pulse as pulse  # noqa: E402
 
 #: Как часто служба смотрит на профиль.
 CHECK_INTERVAL_SEC = 60
@@ -121,6 +122,46 @@ def serve_once(core: LiteCore) -> None:
         emit("ОШИБКА обслуживания: %s" % exc, core.state_dir)
         return
     emit("итог: %s — %s" % (res.get("action"), res.get("why")), core.state_dir)
+
+
+def confirm_pulse(core: LiteCore) -> None:
+    """Подтвердить пульс спасательного восстановителя.
+
+    ⚠️ **Кто пишет подтверждение — только лайт-версия.** Иначе «связь жива»
+    была бы «жива» всегда: восстановитель подтверждал бы сам себя.
+
+    Логика: в журнале ищется свежая строка «пульс: …» — если она есть и её
+    ещё не подтверждали, пишем отметку подтверждения. Спасатель читает её и
+    знает: связь с лайт-версией жива.
+    """
+    try:
+        st = pulse.read_ack(core.state_dir)
+        last_ack = int(st.get("at_ms") or 0)
+        found = pulse.last_pulse_in_log(core.state_dir)
+        if not found.get("found"):
+            return
+        # Метка времени строки пульса — из префикса журнала «[09.12 23:40:01]».
+        stamp = str(found.get("line") or "")[1:].split("]", 1)[0].strip()
+        try:
+            hh, mm, ss = (int(x) for x in stamp.split()[1].split(":"))
+            day, mon = (int(x) for x in stamp.split()[0].split("."))
+        except (ValueError, IndexError):
+            hh = mm = ss = day = mon = 0
+        import datetime
+        year = time.localtime().tm_year
+        try:
+            pulse_ms = int(time.mktime((year, mon, day, hh, mm, ss, 0, 1, -1)) * 1000)
+        except (ValueError, OverflowError):
+            pulse_ms = 0
+        if pulse_ms and pulse_ms <= last_ack:
+            return          # этот пульс уже подтверждён
+        data = pulse.write_ack(note="%s (%s)" % (pulse.PULSE_ACK_MARK,
+                                                 found.get("text") or ""),
+                               state_dir=core.state_dir)
+        emit("%s: %s" % (pulse.PULSE_ACK_MARK, data.get("at")), core.state_dir)
+    except Exception as exc:  # noqa: BLE001 — пульс не должен ронять службу
+        emit("ошибка прохода: пульс не подтверждён: %s: %s"
+             % (type(exc).__name__, exc), core.state_dir)
 
 
 def watch_desktop(core: LiteCore) -> None:
@@ -338,6 +379,11 @@ def main(argv: list[str] | None = None) -> int:
                 # ⚠️ Живой случай 07.12.2026, 17:51: необработанное исключение
                 # убивало службу без единой строки в журнале (stderr — в DEVNULL).
                 emit("ОШИБКА прохода: %s: %s" % (type(exc).__name__, exc), state_dir)
+            # ⚠️ **Пульс спасательного восстановителя** (заказ владельца
+            # 09.12.2026): подтверждаем, что связь с восстановителем жива.
+            # Без подтверждения 30 минут подряд восстановитель считает, что
+            # связь с лайт-версией потеряна, и поднимает её сам.
+            confirm_pulse(core)
             # ⚠️ Десктоп проверяем отдельным, более редким тактом (перечисление
             # процессов — вызов PowerShell).
             if time.time() >= next_desktop_check:
