@@ -55,6 +55,12 @@ CHECK_INTERVAL_SEC = 60
 #: ⚠️ Проверка десктопа — это вызов PowerShell (перечисление процессов), а он
 #: не самый дешёвый ⇒ отдельный, более редкий такт.
 DESKTOP_CHECK_SEC = 120
+#: Как часто служба проверяет связь с MiniMax (секунды).
+#:
+#: Связь — отдельный такт: она нужна не часто, а проверка ходит к вендору
+#: (трафик и время). Проверка идёт **только когда лайт владеет обслуживанием**
+#: главного десктопа — иначе это работа полной версии.
+NET_CHECK_SEC = 180
 #: Имя файла-лока экземпляра службы (защита от второго экземпляра).
 INSTANCE_LOCK_NAME = "daemon"
 
@@ -155,6 +161,48 @@ def watch_desktop(core: LiteCore) -> None:
         emit("десктоп: %s" % why, core.state_dir)
 
 
+def watch_network(core: LiteCore) -> None:
+    """Проверить связь с MiniMax и, если она пропала, вернуть её.
+
+    Заказ владельца (08.12.2026, 16:58): *«Иногда связь пропадает с
+    MiniMax… всё останавливается… Вот может, это в Lite Minigen тоже добавить
+    проверку интернета? То есть, если связи с MiniMax нету, то чтобы он
+    заходил в этот Happ и менял сервер на другой…»*.
+
+    Логика (в `minigen_lite_net.py`):
+    * сначала — **постоянный путь** (наш тоннель 11081: он не зависит от ноды
+      VPN и работает при любом состоянии VPN);
+    * если он не отвечает — **смена сервера VPN**: с ожиданием подключения и
+      проверкой связи после каждого переключения; негодные серверы в «плохие»;
+    * если не помогло — **откат** на прежний сервер.
+
+    ⚠️ Служба трогает сеть **только когда владеет обслуживанием** главного
+    десктопа: иначе это работа полной версии, и две сразу не должны.
+    """
+    may, _why = core.may_act()
+    if not may:
+        return
+    try:
+        import minigen_lite_net as net
+    except Exception as exc:  # noqa: BLE001 — модуль не должен ронять службу
+        emit("ошибка прохода: сторож сети не загрузился: %s: %s"
+             % (type(exc).__name__, exc), core.state_dir)
+        return
+    try:
+        rep = net.cycle(core)
+    except Exception as exc:  # noqa: BLE001 — проверка не должна ронять службу
+        emit("ошибка прохода: проверка сети не ответила: %s: %s"
+             % (type(exc).__name__, exc), core.state_dir)
+        return
+    action = str(rep.get("action") or "")
+    if action and action != "всё живо":
+        emit("СЕТЬ: %s" % action, core.state_dir)
+        try:
+            core.journal_main("связь с MiniMax: %s" % action)
+        except Exception:  # noqa: BLE001 — журнал не критичен
+            pass
+
+
 def sleep_watching(core: LiteCore, seconds: float) -> bool:
     """Спать, но просыпаться раньше, если маркер вернули полной версии.
 
@@ -251,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
                  % (type(exc).__name__, exc), state_dir)
 
     next_desktop_check = time.time() + DESKTOP_CHECK_SEC
+    next_net_check = time.time() + NET_CHECK_SEC
     try:
         while True:
             action = marker_action(core, args.take)
@@ -297,6 +346,14 @@ def main(argv: list[str] | None = None) -> int:
                     watch_desktop(core)
                 except Exception as exc:  # noqa: BLE001 — проверка не должна ронять службу
                     emit("ошибка прохода: проверка десктопа не ответила: %s: %s"
+                         % (type(exc).__name__, exc), state_dir)
+            # ⚠️ Связь с MiniMax — тоже отдельный такт (ход к вендору).
+            if time.time() >= next_net_check:
+                next_net_check = time.time() + NET_CHECK_SEC
+                try:
+                    watch_network(core)
+                except Exception as exc:  # noqa: BLE001 — проверка не должна ронять службу
+                    emit("ошибка прохода: проверка сети не ответила: %s: %s"
                          % (type(exc).__name__, exc), state_dir)
             if args.once:
                 return 0
