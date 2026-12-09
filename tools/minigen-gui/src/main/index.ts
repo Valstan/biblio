@@ -1,6 +1,6 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron'
-import { statSync, writeFileSync } from 'fs'
-import { basename, join } from 'path'
+import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { writeFileSync } from 'fs'
+import { join } from 'path'
 import { Bridge } from './bridge'
 import { sendToWindow } from './window-events'
 import { clickTabScript, mapGeometryScript, parseSmokeTabs, shotName } from './smoke'
@@ -12,29 +12,25 @@ import { clickTabScript, mapGeometryScript, parseSmokeTabs, shotName } from './s
  * Мост, в свою очередь, зовёт боевые демоны — поэтому логика сторожей
  * остаётся в одном месте.
  *
+ * ⚠️ После рефакторинга (заказ владельца 08.12.2026) у окна **пять** каналов
+ * IPC (было восемь): `minigen:call`, `minigen:bridge-status`,
+ * `minigen:open-external`, `minigen:relaunch`, `minigen:build-info`.
+ * Убраны каналы, которыми пользовались вырезанные экраны: выбор файлов для
+ * чата (чат убран), буфер обмена и сохранение текста (инструкция по
+ * установке и выгрузка базы убраны), диалоги выгрузки/импорта базы.
+ *
  * Два режима одной программы:
- * - **окно** — владелец смотрит состояние и общается с нейросетью;
- * - **без окна** (`--daemon-mode`) — автозапуск при входе в Windows: окна
- *   нет, но демоны «МиниГена» подняты и следятся. Старая панель с её
- *   супервизором архивирована, и теперь эту роль держит программа.
+ * - **окно** — владелец смотрит состояние и принимает решения;
+ * - **без окна** (`--daemon`) — фоновый режим: демоны «МиниГена» подняты и
+ *   следятся.
+ *
+ * ⚠️ **Автозапуск основной версии выключен** (заказ владельца 08.12.2026):
+ * ярлык «МиниГен (демоны).lnk» в папке автозагрузки переименован в
+ * `.lnk.disabled`. Режим `--daemon` остаётся рабочим — его поднимают вручную,
+ * когда основная версия доработана.
  */
 
 const daemonMode = process.argv.includes('--daemon-mode')
-
-/**
- * Имя файла выгрузки базы по умолчанию — с меткой времени.
- *
- * Выгрузка — это файл с данными: он уходит с машины только по решению
- * оператора, поэтому имя должно быть понятным и не перетирать прошлые.
- */
-function defaultExportName(): string {
-  const now = new Date()
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  const stamp =
-    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
-    `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
-  return `minigen-${stamp}.minigen.json`
-}
 
 if (daemonMode) {
   // Отдельный профиль: иначе включится блокировка одного экземпляра и
@@ -69,7 +65,7 @@ function createWindow(): void {
   })
 
   mainWindow.on('ready-to-show', () => {
-    // В режиме без окна (автозапуск при входе в Windows) окно невидимо.
+    // В режиме без окна (фоновый режим) окно невидимо.
     if (!daemonMode && mainWindow && !mainWindow.isDestroyed()) mainWindow.show()
   })
   // Окно закрыто — ссылка на него больше не годится: события моста нельзя
@@ -100,32 +96,6 @@ app.whenReady().then(() => {
 
   ipcMain.handle('minigen:call', async (_event, cmd: string, args: Record<string, unknown>) => {
     if (!bridge) throw new Error('мост не запущен')
-    // ── локальная база «МиниГена» (промт #92): файлы выбирает оператор ──
-    // Выгрузка и импорт — это файлы с данными: их путь выбирает человек
-    // (диалог главного процесса), а сама база — моста. Окно на диск не ходит.
-    if (cmd === 'db.pick') {
-      const result = await dialog.showOpenDialog({
-        properties: ['openFile'],
-        filters: [
-          { name: 'Выгрузка базы «МиниГена»', extensions: ['json'] },
-          { name: 'Все файлы', extensions: ['*'] }
-        ]
-      })
-      if (result.canceled || result.filePaths.length === 0) {
-        return { ok: false, canceled: true }
-      }
-      return { ok: true, path: result.filePaths[0] }
-    }
-    if (cmd === 'db.export' && !args?.path) {
-      const result = await dialog.showSaveDialog({
-        defaultPath: defaultExportName(),
-        filters: [{ name: 'Выгрузка базы «МиниГена»', extensions: ['json'] }]
-      })
-      if (result.canceled || !result.filePath) {
-        return { ok: false, canceled: true }
-      }
-      return bridge.exportDatabase(result.filePath)
-    }
     return bridge.call(cmd, args ?? {})
   })
 
@@ -137,27 +107,9 @@ app.whenReady().then(() => {
     return true
   })
 
-  // Выбор файлов для чата (промт #90): диалог открывает главный процесс,
-  // окно получает настоящие пути и на диск само не ходит.
-  ipcMain.handle('minigen:pick-files', async () => {
-    const result = await dialog.showOpenDialog({
-      properties: ['openFile', 'multiSelections']
-    })
-    if (result.canceled) return []
-    return result.filePaths.map((path) => {
-      let size = 0
-      try {
-        size = statSync(path).size
-      } catch {
-        size = 0
-      }
-      return { path, name: basename(path), size }
-    })
-  })
-
   // Перезапуск окна: раскатка меняет файлы на диске, а запущенное окно
   // продолжает работать на старом коде. Поэтому перезапуск — отдельное
-  // действие, его видно владельцу (вкладка «Обновление»).
+  // действие, его видно владельцу.
   ipcMain.handle('minigen:relaunch', async () => {
     app.relaunch()
     app.quit()
@@ -170,31 +122,6 @@ app.whenReady().then(() => {
     commit: process.env.MINIGEN_COMMIT || ''
   }))
 
-  // Текст в буфер обмена: инструкцию по установке можно вставить в письмо
-  // знакомому прямо из окна (заказ владельца 26.11).
-  ipcMain.handle('minigen:copy-text', async (_event, text: string) => {
-    try {
-      clipboard.writeText(String(text ?? ''))
-      return true
-    } catch {
-      return false
-    }
-  })
-
-  ipcMain.handle('minigen:save-text', async (_event, name: string, content: string) => {
-    const result = await dialog.showSaveDialog({
-      defaultPath: name,
-      filters: [{ name: 'CSV', extensions: ['csv'] }]
-    })
-    if (result.canceled || !result.filePath) return { ok: false, path: '' }
-    try {
-      writeFileSync(result.filePath, content, 'utf8')
-      return { ok: true, path: result.filePath }
-    } catch (err) {
-      return { ok: false, path: result.filePath, error: String((err as Error).message) }
-    }
-  })
-
   createWindow()
 
   // Дымовая проверка: окно поднялось → мост ответил → состояние пришло.
@@ -206,21 +133,6 @@ app.whenReady().then(() => {
           const data = (await bridge?.call('state.snapshot')) as Record<string, unknown>
           const areas = (data?.areas as unknown[]) ?? []
           console.log('SMOKE OK: областей в снимке =', areas.length)
-          // Экспорт CSV: окно собирает CSV из ЖИВЫХ данных (тот же код, что
-          // и кнопка «Экспорт CSV»), главный процесс пишет файл тем же
-          // обработчиком, что и диалог сохранения. Проверяется всё, кроме
-          // самого окна выбора пути (это делает Windows).
-          const csvPath = process.env.MINIGEN_SMOKE_CSV
-          if (csvPath) {
-            const csv = (await mainWindow!.webContents.executeJavaScript(
-              'window.__minigenSmokeCsv || ""')) as string
-            if (csv) {
-              writeFileSync(csvPath, csv, 'utf8')
-              console.log('SMOKE CSV: записан', csvPath, csv.length, 'символов')
-            } else {
-              console.log('SMOKE CSV: окно не собрало CSV')
-            }
-          }
           // ── снимки вкладок: видимый текст и скриншот ───────────────────
           // «Приёмка окна глазами» (24.11): окно само показывает, что на
           // вкладке есть — приёмка читает это и проверяет маркеры.
