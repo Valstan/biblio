@@ -239,14 +239,19 @@ def scan_refusals(profile_dir: Path,
 
 def classify_stall(refusals: list[dict],
                     stall_min_sec: int = STALL_MIN_SEC,
-                    min_hits: int = STALL_MIN_HITS) -> dict:
+                    min_hits: int = STALL_MIN_HITS,
+                    gap_sec: int = 120) -> dict:
     """Есть ли заминка? — «отказы по очкам идут больше 3–4 минут подряд».
 
     Логика:
 
-    * отказы группируются по **минуте**; минута с отказом — «минута отказов»;
-    * если **последние** минуты отказов идут подряд и их span ≥ `stall_min_sec`
-      (3 мин 30 с) ⇒ заминка.
+    * отказы по очкам (`50110` / «insufficient balance») сортируются по
+      времени;
+    * **непрерывная серия** — отказы, между которыми не больше `gap_sec`
+      (2 минуты: не каждая нитка падает каждую минуту, но отказы идут
+      **подряд**, а не «иногда раз в пять минут»);
+    * заминка — серия длиной **не меньше `stall_min_sec`** (3 мин 30 с) и
+      отказов в ней **не меньше `min_hits`**.
 
     ⚠️ Отказы по «смене входа» (`50112`) — **признак другого**, они не
     запускают правило «аккаунт не переключается»: смена входа как раз
@@ -261,26 +266,28 @@ def classify_stall(refusals: list[dict],
     if not balance:
         return {"stalled": False, "why": "свежих отказов по очкам нет",
                 "balance_hits": 0, "epoch_hits": len(epoch),
-                "span_sec": 0, "first_ms": 0, "last_ms": 0}
-    minutes = sorted({int(r["at_ms"] // 60000) for r in balance})
-    # Непрерывный хвост минут: идём от последней минуты назад, пока хвост
-    # непрерывен.
-    run = [minutes[-1]]
-    for m in reversed(minutes[:-1]):
-        if run[-1] - m <= 1:
-            run.append(m)
-        else:
-            break
-    span_sec = (run[-1] - run[0]) * 60
+                "span_sec": 0, "first_ms": 0, "last_ms": 0, "sessions": []}
+    balance.sort(key=lambda r: r["at_ms"])
+    # Длиннейшая непрерывная серия отказов.
+    best: list[int] = []
+    run: list[int] = []
+    for r in balance:
+        at = int(r["at_ms"])
+        if run and at - run[-1] > int(gap_sec) * 1000:
+            run = []
+        run.append(at)
+        if len(run) > len(best):
+            best = list(run)
+    span_sec = (best[-1] - best[0]) // 1000 if len(best) > 1 else 0
+    hits = len(balance)
+    stalled = len(best) >= int(min_hits) and span_sec >= int(stall_min_sec)
     first_ms = min(r["at_ms"] for r in balance)
     last_ms = max(r["at_ms"] for r in balance)
-    hits = len(balance)
-    stalled = hits >= int(min_hits) and span_sec >= int(stall_min_sec)
     return {
         "stalled": bool(stalled),
         "why": ("отказы по очкам %d шт за %.0f с подряд (порог %d с)"
-                % (hits, span_sec, stall_min_sec)) if stalled else
-               ("отказов по очкам %d шт, span %.0f с — порог не взят"
+                % (len(best), span_sec, stall_min_sec)) if stalled else
+               ("отказов по очкам %d шт, самая длинная серия %.0f с — порог не взят"
                 % (hits, span_sec)),
         "balance_hits": hits,
         "epoch_hits": len(epoch),
@@ -385,29 +392,47 @@ def raise_lite(core: LiteCore, state_dir: Path | None = None) -> dict:
 
 
 def restart_lite(core: LiteCore, state_dir: Path | None = None) -> dict:
-    """Перезапустить лайт-МиниГен **целиком** (служба + окно).
+    """Перезапустить лайт-МиниГен — **движок** смены аккаунтов.
 
-    ⚠️ Убиваем **только** процессы лайт-версии (`minigen_lite_daemon.py` /
-    `minigen_lite_gui.py`). Процессы **главного десктопа MiniMax Code** и
-    демоны полной версии — **не трогаем**.
+    Что делаем:
+
+    * **убиваем службу** (`minigen_lite_daemon.py`) и поднимаем новую —
+      это и есть «движок», который меняет аккаунты; зависшая служба
+      аккаунты не меняет ⇒ её надо перезапустить (заказ владельца:
+      «восстановитель обязан именно перезапускать лайт-МиниГен, а не только
+      ждать»);
+    * **окно** (`minigen_lite_gui.py`) **живое не трогаем** — это панель
+      оператора и сторож; закрывать её без нужды незачем. Если окна нет —
+      поднимаем (оно само поднимет службу, если та умрёт).
+
+    ⚠️ Убиваем **только** процессы лайт-версии. Процессы **главного
+    десктопа MiniMax Code** и демоны полной версии — **не трогаем**.
     """
     killed: list[int] = []
-    for pids, what in ((core.lite_daemon_pids(), "служба"),
-                       (core.lite_gui_pids(), "окно")):
-        for pid in pids:
-            try:
-                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
-                               capture_output=True, timeout=20,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                killed.append(pid)
-            except Exception:  # noqa: BLE001 — не смогли ⇒ разберёмся ниже
-                pass
+    for pid in core.lite_daemon_pids():
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                           capture_output=True, timeout=20,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            killed.append(pid)
+        except Exception:  # noqa: BLE001 — не смогли ⇒ разберёмся ниже
+            pass
     if state_dir:
-        emit("восстановление: перезапускаю лайт-версию (убито процессов: %d)"
-             % len(killed), state_dir)
+        emit("восстановление: перезапускаю службу лайт-версии "
+             "(убито процессов: %d)" % len(killed), state_dir)
     time.sleep(2)
-    res = raise_lite(core, state_dir)
-    res["killed"] = killed
+    pid = spawn_pythonw("minigen_lite_daemon.py", ["--daemon", "--take"])
+    res = {"daemon": "служба поднята (pid %d)" % pid, "killed": killed}
+    alive_gui = core.lite_gui_pids()
+    if alive_gui:
+        res["window"] = "окно живое, не трогаем (pid %s)" % ", ".join(
+            str(p) for p in alive_gui)
+    else:
+        gpid = spawn_pythonw("minigen_lite_gui.py", [])
+        res["window"] = "окно поднято (pid %d)" % gpid
+    if state_dir:
+        emit("восстановление: %s; %s" % (res["daemon"], res["window"]),
+             state_dir)
     return res
 
 
@@ -535,7 +560,8 @@ def nudge_bunny(state_dir: Path | None = None) -> dict:
 # ──────────────────────────────────────────────────────────── основной проход
 
 def one_pass(core: LiteCore, state_dir: Path | None = None,
-             force: bool = False) -> dict:
+             force: bool = False, dry_run: bool = False,
+             allow_nudge: bool = True) -> dict:
     """Один проход восстановителя.
 
     Логика (по заказу владельца):
@@ -549,14 +575,23 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
        проверить связь с MiniMax, поднять/перезапустить лайт-версию и
        подтолкнуть Bunny.
 
-    `force=True` — восстановление безусловно (для проверки и ручной команды).
+    `force=True` — восстановление безусловно (ручная команда).
+
+    ⚠️ `dry_run=True` — **ничего не трогаем**: только считаем, что было бы
+    сделано. Этот режим обязателен для стенда: без него проверка убила бы
+    **живую** лайт-версию машины (её `taskkill` смотрит на реальные
+    процессы, а не на подставные).
+
+    ⚠️ `allow_nudge=False` — восстановление идёт, но **пинка не уходит**
+    (для живой проверки: не будем писать в чат главного агента, пока в нём
+    идёт работа).
     """
     folder = Path(state_dir) if state_dir else STATE_DIR
     st = load_state(folder)
     now = int(time.time() * 1000)
     report: dict[str, Any] = {
         "at_ms": now, "pulse": None, "stall": None, "lite": None,
-        "vendor": None, "actions": [], "trigger": None,
+        "vendor": None, "actions": [], "trigger": None, "dry_run": bool(dry_run),
     }
 
     # ── 1. пульс ────────────────────────────────────────────────────────────
@@ -581,7 +616,16 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
     report["lite"] = lite
 
     # ── когда восстанавливать ──────────────────────────────────────────────
-    link_lost = bool(pstat.get("stale"))
+    # ⚠️ **Свежий канал — не потеря связи.** Подтверждений ещё нет, потому
+    # что лайт-версия ещё не успела ответить (или канал только что
+    # заведён). «Потеря связи» — это когда подтверждение **было** и
+    # пропало. Иначе первый же проход после установки рубил бы живую
+    # лайт-версию (живой случай 10.12.2026, 00:28: «пульс не подтверждён
+    # 0 мин» ⇒ перезапуск живого лайта).
+    ack = pstat.get("ack") or {}
+    ack_at = int(ack.get("at_ms") or 0)
+    link_lost = bool(ack_at) and \
+        ((pstat.get("age_sec") or 0) > PULSE_STALE_SEC)
     lite_dead = not lite.get("daemon_pids")
     lite_silent = bool(lite.get("owner") == "lite" and not lite.get("owner_alive"))
     trigger = None
@@ -601,7 +645,8 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
         return report
 
     # ── 4. восстановление ──────────────────────────────────────────────────
-    emit("ВОССТАНОВЛЕНИЕ: %s" % trigger, folder)
+    emit("ВОССТАНОВЛЕНИЕ: %s%s" % (trigger, " (сухой прогон)" if dry_run else ""),
+         folder)
 
     # 4a. связь с MiniMax (API/модель через прокси)
     vendor = check_vendor(core)
@@ -612,7 +657,11 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
     last_restart = int(st.get("last_restart_ms") or 0)
     cooldown_ok = force or (not last_restart) or \
         (now - last_restart) >= RESTART_COOLDOWN_SEC * 1000
-    if cooldown_ok:
+    if dry_run:
+        report["actions"].append("поднять/перезапустить лайт-МиниГен "
+                                 "(сухой прогон — процессы не трогаем)")
+        report["lite_restart"] = {"dry_run": True}
+    elif cooldown_ok:
         if lite.get("daemon_pids") or lite.get("gui_pids"):
             # Процессы живы, но связи нет ⇒ это зависший лайт: перезапускаем.
             res = restart_lite(core, folder)
@@ -630,7 +679,13 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
     last_nudge = int(st.get("last_nudge_ms") or 0)
     nudge_ok = force or (not last_nudge) or \
         (now - last_nudge) >= NUDGE_COOLDOWN_SEC * 1000
-    if nudge_ok:
+    if dry_run:
+        report["actions"].append("подтолкнуть Bunny (сухой прогон — не отправляем)")
+        report["nudge"] = {"ok": False, "why": "сухой прогон"}
+    elif not allow_nudge:
+        report["actions"].append("пинок Bunny не отправляем (--no-nudge)")
+        report["nudge"] = {"ok": False, "why": "пинок отключён флагом"}
+    elif nudge_ok:
         res = nudge_bunny(folder)
         report["nudge"] = res
         report["actions"].append("пинок Bunny: %s"
@@ -647,7 +702,7 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
     save_state(st, folder)
     try:
         append_main_journal("восстановление лайт-версии: %s (%s)"
-                            % (trigger, "; ".join(report["actions"])))
+                            % (trigger, "; ".join(report["actions"])), folder)
     except Exception:  # noqa: BLE001 — журнал не критичен
         pass
     return report
@@ -668,24 +723,31 @@ def status(core: LiteCore, state_dir: Path | None = None) -> dict:
     }
 
 
-def simulate(core: LiteCore, state_dir: Path | None = None) -> dict:
+def simulate(core: LiteCore, state_dir: Path | None = None,
+             dry_run: bool = True) -> dict:
     """Прогон сценария сбоя **на стенде** (боевой десктоп не трогаем).
 
-    Сценарий: пульс уходит, лайт-версия **не подтверждает** (заминка
-    «мёртвого» канала), отказы `50110` идут дольше порога ⇒ восстановитель
-    должен сработать: увидеть потерю связи, проверить связь с MiniMax и
-    поднять лайт-версию.
+    Сценарий: пульс уходит, лайт-версия **не подтверждает** (канал «мёртв»),
+    отказы `50110` идут дольше порога ⇒ восстановитель должен сработать:
+    увидеть потерю связи, проверить связь с MiniMax и поднять лайт-версию.
 
     ⚠️ **Стенд**: состояние, база и «живой» отказ — поддельные, в отдельной
     папке. Настоящий десктоп, настоящая база и настоящий лайт **не
     затрагиваются**.
+
+    ⚠️ `dry_run=True` (по умолчанию) — восстановитель **ничего не делает
+    живого**: не убивает и не поднимает процессы, не пинает Bunny. Он
+    считает и пишет, что было бы сделано. Только с `dry_run=False` (явный
+    вызов из кода) сценарий трогает настоящие процессы.
     """
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="minigen-rescue-sim-") as tmp:
         stand = Path(tmp)
-        # Поддельная база рантайма: две сессии с отказом по очкам.
-        db_dir = stand / "v2" / "sqlite"
+        # Поддельный профиль: база рантайма лежит **внутри** него — так же,
+        # как в настоящем профиле (`<профиль>/v2/sqlite/runtime-state.sqlite`).
+        prof = stand / "profile"
+        db_dir = prof / "v2" / "sqlite"
         db_dir.mkdir(parents=True, exist_ok=True)
         db = db_dir / "runtime-state.sqlite"
         con = sqlite3.connect(str(db))
@@ -696,7 +758,7 @@ def simulate(core: LiteCore, state_dir: Path | None = None) -> dict:
                     "session_id text, status text, accepted_at_ms int, "
                     "completed_at_ms int)")
         now = int(time.time() * 1000)
-        for i, mins in enumerate((6, 4, 2)):
+        for i, mins in enumerate((6, 4, 2, 0)):
             sid = "mvs_sim%02d" % i
             at = now - mins * 60 * 1000
             con.execute("insert into local_runtime_sessions values (?,?,?,?)",
@@ -709,31 +771,30 @@ def simulate(core: LiteCore, state_dir: Path | None = None) -> dict:
         # Поддельный профиль + состояние.
         prof = stand / "profile"
         prof.mkdir(parents=True, exist_ok=True)
-        state_dir = stand / "state"
-        state_dir.mkdir(parents=True, exist_ok=True)
+        stand_state = stand / "state"
+        stand_state.mkdir(parents=True, exist_ok=True)
 
         # Пульс уходит, но **никто не подтверждает** ⇒ связь потеряна.
-        pulse.send_pulse(state_dir=state_dir)
+        pulse.send_pulse(state_dir=stand_state)
         # Подделываем «молчание» лайт-версии: отметку подтверждения пишем
         # так, чтобы она была старше порога.
         old = pulse.now_ms() - (PULSE_STALE_SEC + 60) * 1000
         pulse.write_ack(note="(стенд: подтверждение давнее порога)",
-                        state_dir=state_dir)
-        p = pulse.pulse_path(state_dir)
+                        state_dir=stand_state)
+        p = pulse.pulse_path(stand_state)
         data = json.loads(p.read_text(encoding="utf-8"))
         data["at_ms"] = old
         p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
-        core2 = LiteCore(profile_dir=prof, state_dir=state_dir,
+        core2 = LiteCore(profile_dir=prof, state_dir=stand_state,
                          log=lambda m: None)
-        # Кэш профиля — чтобы детектор отказов не ходил в настоящий профиль.
-        core2.detect_exhaustion = lambda: None  # noqa: SLF001 — стенд
 
         before = classify_stall(scan_refusals(prof))
-        rep = one_pass(core2, state_dir=state_dir, force=False)
-        after = pulse.pulse_status(state_dir)
+        rep = one_pass(core2, state_dir=stand_state, force=False,
+                       dry_run=dry_run)
+        after = pulse.pulse_status(stand_state)
         return {"stall_before": before, "report": rep, "pulse_after": after,
-                "stand": str(stand)}
+                "stand": str(stand), "dry_run": bool(dry_run)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -746,7 +807,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--once", action="store_true", help="один проход восстановления")
     ap.add_argument("--watch", action="store_true", help="демон (как служба)")
     ap.add_argument("--simulate", action="store_true",
-                    help="прогон сценария сбоя на стенде")
+                    help="прогон сценария сбоя на стенде (сухой прогон)")
+    ap.add_argument("--live", action="store_true",
+                    help="в стенде: разрешить трогать живые процессы "
+                         "(по умолчанию — только считаем)")
+    ap.add_argument("--no-nudge", action="store_true",
+                    help="восстанавливать, но НЕ пинать главного агента "
+                         "(живая проверка: не мешаем текущей работе в его чате)")
     ap.add_argument("--interval", type=int, default=CHECK_INTERVAL_SEC)
     args = ap.parse_args(argv)
 
@@ -757,8 +824,8 @@ def main(argv: list[str] | None = None) -> int:
                     log=lambda msg: append_journal(msg, state_dir, _JOURNAL))
 
     if args.simulate:
-        print(json.dumps(simulate(core, state_dir), ensure_ascii=False,
-                         indent=2))
+        print(json.dumps(simulate(core, state_dir, dry_run=not args.live),
+                         ensure_ascii=False, indent=2))
         return 0
 
     if args.status:
@@ -771,7 +838,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         if args.once:
-            rep = one_pass(core, state_dir)
+            rep = one_pass(core, state_dir, allow_nudge=not args.no_nudge)
             print(json.dumps(rep, ensure_ascii=False, indent=2))
             return 0
         # --watch: демон
@@ -780,7 +847,7 @@ def main(argv: list[str] | None = None) -> int:
         interval = max(30, int(args.interval))
         while True:
             try:
-                one_pass(core, state_dir)
+                one_pass(core, state_dir, allow_nudge=not args.no_nudge)
             except Exception as exc:  # noqa: BLE001 — демон не должен падать
                 emit("ошибка прохода: %s: %s" % (type(exc).__name__, exc),
                      state_dir)
