@@ -57,6 +57,12 @@ Minigen уметь переключаться между серверами VPN:
     python minigen_lite_net.py --status
     python minigen_lite_net.py --once --dry-run
     python minigen_lite_net.py --once
+
+⚠️ **Рабочие области (`p-<slug>`) сторож не заводит** (решение владельца
+08.12.2026, 20:12: работаем только в десктопе по умолчанию, лишние области
+закрываем; исключения — SARAFAN и «Матрица РМЗ»). Сторож **читает** стор
+профиля по умолчанию и **ничего не пишет** в профили: ни вход, ни область.
+Единственное, что он меняет, — прокси-переменные и выбранный сервер VPN.
 """
 from __future__ import annotations
 
@@ -143,11 +149,25 @@ except ImportError:  # pragma: no cover — на Windows всегда есть
 
 # ──────────────────────────────────────────────────────────────────── утилиты
 
-def _log(msg: str) -> None:
-    """Строка в журнал лайт-версии (тот же файл, что у окна и службы)."""
+def _log(msg: str, state_dir: Path | None = None) -> None:
+    """Строка о сети — в **общий** журнал «МиниГена» (`journal.log`).
+
+    ⚠️ Заказ владельца (09.12.2026): лайт-версия пишет о своих делах в общий
+    журнал `%LOCALAPPDATA%\\mcode-web\\journal.log` (его читает панель), а не
+    в отдельный `minigen-lite.log`. Значит и сетевые события видны там же —
+    иначе оператор не увидит, что связь чинилась.
+
+    Пишем и в общий журнал, и в журнал лайт-версии: первый — для панели,
+    второй — для истории лайт-версии.
+
+    `state_dir` — папка журналов (в проверках — временная, чтобы боевой
+    журнал не трогать).
+    """
+    folder = Path(state_dir) if state_dir else STATE_DIR
     try:
-        from minigen_lite_core import append_journal, JournalFilter, STATE_DIR as _SD
-        append_journal(msg, _SD, JournalFilter())
+        from minigen_lite_core import append_main_journal, append_journal, JournalFilter
+        append_main_journal(msg, folder)
+        append_journal(msg, folder, JournalFilter())
     except Exception:  # noqa: BLE001 — журнал не должен ронять сторожа
         pass
     try:
@@ -499,6 +519,9 @@ def model_ok(core: Any = None, proxy: str = "") -> tuple[bool, str]:
     token = str(rec.get("accessToken") or "")
     if not token:
         return False, "в профиле нет access-токена — модель не проверяем"
+    # ⚠️ Токен берём **только** из стора профиля по умолчанию: никаких
+    # `p-<slug>`-областей сторож не читает и тем более не заводит (решение
+    # владельца 08.12.2026: работаем в десктопе по умолчанию).
     base, model = core.provider_of()
     if not base or not model:
         return False, "у профиля нет конфига провайдера — модель не проверяем"
@@ -674,6 +697,75 @@ def switch_and_verify(state: dict, core: Any = None, tries: int = 8) -> dict:
             % len(tried), "tried": tried, "rolled_back": True}
 
 
+#: Общий журнал «МиниГена» — туда пишут **все**, в том числе сторож сети
+#: полной версии (`minimax-netwatch.py` ⇒ строки «СЕТЬ: …»).
+def main_journal(state_dir: Path | None = None) -> Path:
+    """Путь общего журнала (вычисляемый на лету — папка может меняться)."""
+    return (Path(state_dir) if state_dir else STATE_DIR) / "journal.log"
+
+
+def journal_net_events(limit: int = 20) -> list[dict]:
+    """Последние сетевые события из **общего** журнала (`journal.log`).
+
+    Зачем читать чужой журнал: на машине работает сторож сети полной версии
+    (`minimax-netwatch.py`), и он тоже переключает сервер Happ и пишет об этом
+    строкой «СЕТЬ: …» в общий журнал. Лайт-версия, не видя этих строк,
+    стала бы делать то же самое параллельно — две смены сервера подряд.
+
+    ⇒ Общий журнал — источник правды о том, что с сетью **уже сделано**.
+    """
+    out: list[dict] = []
+    try:
+        with main_journal().open("r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return out
+    # ⚠️ Идём по хвосту **с конца**: журнал растёт, и «последние события» —
+    # это свежие, а не те, что попали в первое окно хвоста (живой дефект
+    # 09.12.2026: брались старые записи ⇒ «недавно починили» не срабатывало).
+    for line in reversed(lines[-4000:]):
+        if "СЕТЬ:" not in line:
+            continue
+        stamp = ""
+        text = line.strip()
+        if text.startswith("["):
+            end = text.find("]")
+            if end > 0:
+                stamp = text[1:end]
+                text = text[end + 1:].strip()
+        out.append({"stamp": stamp, "text": text})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _stamp_to_epoch(stamp: str) -> int:
+    """«2026-12-09 17:46:04» → epoch (0 — разобрать не удалось)."""
+    import datetime
+    try:
+        return int(datetime.datetime.strptime(stamp.strip(),
+                                              "%Y-%m-%d %H:%M:%S").timestamp())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def recently_repaired(cooldown_s: int = RECOVER_COOLDOWN_S) -> dict:
+    """Чинили ли сеть **недавно** — по общему журналу.
+
+    Возвращает `{"yes": bool, "what": строка, "at": epoch}`.
+    """
+    for item in journal_net_events(30):
+        text = item.get("text") or ""
+        if not any(word in text for word in
+                   ("переключён", "переключился", "вернули", "починен",
+                    "связь возвращена", "перешли на постоянный", "восстановлена")):
+            continue
+        at = _stamp_to_epoch(item.get("stamp") or "")
+        if at and (int(time.time()) - at) < cooldown_s:
+            return {"yes": True, "what": text, "at": at}
+    return {"yes": False, "what": "", "at": 0}
+
+
 # ─────────────────────────────────────────────────────────────── основной цикл
 
 def diagnose(core: Any = None) -> dict:
@@ -740,6 +832,16 @@ def cycle(core: Any = None, dry_run: bool = False) -> dict:
         return report
 
     # ── связи нет ──────────────────────────────────────────────────────────
+    # ⚠️ Сначала смотрим **общий журнал**: если сеть недавно чинили (сторож
+    # сети полной версии это делает строкой «СЕТЬ: …»), второй раз лезть
+    # нельзя — две смены сервера подряд только мешают.
+    fresh = recently_repaired()
+    if fresh.get("yes"):
+        report["action"] = "сеть недавно починена (общий журнал) — не лезем второй раз"
+        report["recent_repair"] = fresh.get("what")
+        write_state(state)
+        return report
+
     last = int(state.get("last_recover") or 0)
     if int(time.time()) - last < RECOVER_COOLDOWN_S:
         report["action"] = "ждём кулдаун восстановления"

@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -382,6 +383,107 @@ class NetWatchTests(unittest.TestCase):
             self.assertEqual(emitted, [], "при живой связи писать в журнал нечего")
         finally:
             daemon.emit = orig_emit
+
+
+    # ── 7. границы: журнал и рабочие области ───────────────────────────────
+    def test_net_events_go_to_main_journal(self) -> None:
+        """Сетевые события пишем в **общий** журнал (`journal.log`).
+
+        Заказ владельца (09.12.2026): лайт пишет о своих делах в общий журнал,
+        а не в отдельный `minigen-lite.log` ⇒ сетевые события видны там же.
+        """
+        # Возвращаем настоящий `_log` — заглушка его перекрывает.
+        self.stub.restore("_log")
+        written: list[str] = []
+
+        class _Core:
+            @staticmethod
+            def append_main_journal(msg, folder=None):
+                written.append(msg)
+                return True
+
+        import minigen_lite_core as lite
+        orig = lite.append_main_journal
+        lite.append_main_journal = _Core.append_main_journal
+        try:
+            net._log("СЕТЬ: проверка")
+        finally:
+            lite.append_main_journal = orig
+        self.assertTrue(written, "событие сети должно попасть в общий журнал")
+        self.assertIn("СЕТЬ", written[0])
+        # Боевой журнал при проверке не трогаем: папка состояния — временная.
+        self.assertTrue(str(self.state_dir) in str(net.STATE_DIR),
+                        "в проверке журнал пишется во временную папку")
+
+    def test_recently_repaired_reads_main_journal(self) -> None:
+        """«Сеть недавно чинилась» читаем из общего журнала, а не из своего."""
+        journal = self.state_dir / "journal.log"
+        journal.write_text(
+            "[2026-12-09 17:46:04] СЕТЬ: сервер Happ переключён на deo.example\n"
+            "[2026-12-09 17:50:00] МОЗГ: продление аккаунта (claim) — ok\n",
+            encoding="utf-8")
+        events = net.journal_net_events(20)
+        self.assertTrue(events, "строки «СЕТЬ: …» из общего журнала должны читаться")
+        self.assertIn("deo.example", events[0]["text"])
+
+    def test_journal_events_are_the_newest_ones(self) -> None:
+        """Читаются **последние** события, а не первые из окна хвоста.
+
+        Живой дефект 09.12.2026: журнал берётся с конца, но перебор шёл вперёд
+        ⇒ «недавно починили» смотрело на старые записи и не срабатывало.
+        """
+        journal = self.state_dir / "journal.log"
+        journal.write_text(
+            "[2026-12-09 17:00:00] СЕТЬ: прокси-переменные у процессов освежены\n"
+            "[2026-12-09 17:30:00] СЕТЬ: прокси-переменные у процессов освежены\n"
+            "[2026-12-09 17:59:00] СЕТЬ: сервер Happ переключён на свежий.example\n",
+            encoding="utf-8")
+        events = net.journal_net_events(3)
+        self.assertTrue(events)
+        self.assertIn("свежий.example", events[0]["text"],
+                      "первым должно идти самое свежее событие")
+
+    def test_cycle_yields_when_network_just_repaired(self) -> None:
+        """Сеть только что чинили (общий журнал) ⇒ второй раз не лезем."""
+        self._paths()
+        self.stub.listening = {10809, 11081}
+        # Реестр смотрит на ядро VPN, и по нему вендор **не** отвечает.
+        self.stub.registry = {"HTTP_PROXY": "http://127.0.0.1:10809",
+                              "HTTPS_PROXY": "http://127.0.0.1:10809",
+                              "ALL_PROXY": "socks5://127.0.0.1:10808",
+                              "NO_PROXY": "localhost,127.0.0.1,::1"}
+        self.stub.vendor_alive = {"http://127.0.0.1:10809": False,
+                                  "http://127.0.0.1:11081": False,
+                                  "DIRECT": False}
+        self.stub.state = {"last_recover": 0}
+        journal = self.state_dir / "journal.log"
+        journal.write_text(
+            "[%s] СЕТЬ: сервер Happ переключён на только-что.example\n"
+            % time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+        rep = net.cycle(None)
+        self.assertIn("не лезем второй раз", str(rep.get("action")))
+        self.assertEqual(self.stub.scheme_calls, [],
+                         "сеть только что чинили — переключать сервер нельзя")
+
+    def test_net_watcher_never_creates_work_areas(self) -> None:
+        """Сторож не заводит `p-<slug>`-областей (решение владельца 08.12)."""
+        self._paths()
+        self.stub.listening = {10809, 11081}
+        self.stub.vendor_alive = {"http://127.0.0.1:10809": True}
+        areas_root = self.state_dir / "areas"
+        areas_root.mkdir(parents=True, exist_ok=True)
+        before = sorted(p.name for p in areas_root.iterdir())
+        net.cycle(None)
+        after = sorted(p.name for p in areas_root.iterdir())
+        self.assertEqual(before, after,
+                         "проверка сети не должна заводить рабочие области")
+
+    def test_net_module_mentions_no_area_creation(self) -> None:
+        """В модуле нет вызовов, заводящих области."""
+        text = (HERE / "minigen_lite_net.py").read_text(encoding="utf-8")
+        for bad in ("areas(", "create_area", "acquire(", "minimax-areas"):
+            self.assertNotIn(bad, text,
+                             "сторож сети не должен заводить рабочие области: %s" % bad)
 
 
 if __name__ == "__main__":
