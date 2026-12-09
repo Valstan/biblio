@@ -1,21 +1,13 @@
 """Тесты моста «МиниГена».
 
-⚠️ **Живой реестр агентов неприкосновенен.** Реестр — рабочая копия
-программы (`%LOCALAPPDATA%\\minigen-gui\\agents\\minigen-agents`) и он
-**источник правды**: по нему агента восстанавливают на любой другой
-машине. Тест, который пишет в него, ломает программу владельца.
+⚠️ **Ничего на машине владельца не трогаем.** Все пути, куда пишут тесты,
+подменяются на временные (см. `TEST_*` ниже и `setUp` в самих тестах).
 
-Живой случай 24.11: в `RequestTest.setUp` манифест писался **до** подмены
-`registry_dir` — то есть уходил в настоящий реестр и обрезал манифест
-агента «Идеи» до двух строк (`slug` и `repo`). После этого окно
-показывало агента без названия и области, а «Восстановить» на другой
-машине поехало бы не по тому манифесту. На GitHub манифест был цел —
-сломала его локальная копия.
-
-Поэтому здесь реестр — **всегда временный**: путь подменяется на весь
-сеанс тестов (см. `TEST_REGISTRY`), и отдельные тесты, которым нужен
-свой реестр, подменяют его поверх. Проверка `test_agents.py::
-LiveRegistryGuardTest` следит, чтобы эта страховка не исчезла.
+⚠️ После рефакторинга (заказ владельца 08.12.2026) в мосте не осталось
+реестра агентов (`minigen_agents`) — он жил ради «Агентов», «Генов» и
+встроенной нейросети, а это всё вырезано. Поэтому страховка «реестр — всегда
+временный» теперь не нужна: реестра в программе просто нет, и тест, который
+писал бы в него, был бы тестом несуществующего модуля.
 """
 
 from __future__ import annotations
@@ -28,18 +20,10 @@ BRIDGE_DIR = Path(__file__).resolve().parent.parent
 if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
-import minigen_agents as agents  # noqa: E402
-
-#: Настоящий реестр программы — тесты его не трогают.
-LIVE_REGISTRY = agents.REGISTRY_HOME / agents.DEFAULT_REGISTRY.split("/")[-1]
-
-#: Реестр на время тестов (общий для всего сеанса).
-TEST_REGISTRY = Path(tempfile.mkdtemp(prefix="minigen-agents-tests-")) / "minigen-agents"
-TEST_REGISTRY.mkdir(parents=True, exist_ok=True)
+#: Папка демонов на время тестов (иначе тест пошёл бы в боевую
+#: `C:\\Users\\valstan\\bin`).
+TEST_DAEMON_DIR = Path(tempfile.mkdtemp(prefix="minigen-daemons-tests-"))
 
 #: Рабочее место агентов на время тестов (иначе тест мог бы писать в
 #: `D:\\valstan\\REPO` — настоящую папку владельца).
 TEST_WORKSPACE = Path(tempfile.mkdtemp(prefix="minigen-workspace-tests-"))
-
-agents.registry_dir = lambda: TEST_REGISTRY      # type: ignore[assignment]
-agents.workspace_home = lambda: TEST_WORKSPACE   # type: ignore[assignment]

@@ -126,7 +126,14 @@ FILES = ("minigen_core.py", "minimax-netwatch.py", "minimax-sessionwatch.py",
         # не умирает вместе с родителем; замок — чтобы два надзирателя не
         # подняли две полосы (два писателя в одном дереве, ADR-0011).
         "carousel/night_watchdog.py",
-        "carousel/lane_lock.py")
+        "carousel/lane_lock.py",
+        # 08.12 (решение владельца): ночные полосы отключены — на машине лежит
+        # файл-замок `NIGHT_CAROUSELS_DISABLED`. Он **в списке раскатки**
+        # намеренно: раскатка восстанавливает замок из master, иначе полосы
+        # вернулись бы к работе после любой раскатки (файл-флаг проверяет
+        # каркас `matrica-night-carousel.py` ⇒ одна проверка закрывает все три
+        # полосы). Чтобы вернуть полосы — снять файл и вернуть записи `LANES`.
+        "carousel/NIGHT_CAROUSELS_DISABLED")
 # ⚠️ **Конфиг областей (`mcode-project-areas.json`) в списке раскатки НЕТ — и
 # это решение, а не забывчивость** (канон владельца 27.11):
 #
@@ -248,15 +255,25 @@ if not exist "%~dp0electron\\dist\\electron.exe" (
 start "" "%~dp0electron\\dist\\electron.exe" "%~dp0app"
 """
 
-AUTOSTART_CMD = """@echo off
-rem MiniGen background mode: the daemons (healer, network watcher, session
-rem watcher) stay alive without a window. ASCII only.
+#: Ручной запускатель фонового режима.
+#:
+#: ⚠️ **Не автозапуск** (заказ владельца 08.12.2026): основная версия не
+#: должна подниматься при входе в Windows. Этот файл — ручной запуск
+#: фонового режима, и раскатка пользуется им, чтобы новая сборка вступила в
+#: силу. Нигде не зарегистрирован.
+BACKGROUND_CMD = """@echo off
+rem MiniGen background mode (MANUAL start, not an autostart entry): the daemons
+rem (healer, network watcher, session watcher) stay alive without a window.
+rem ASCII only.
 setlocal
 cd /d "%~dp0"
 set "PYTHONW=%LOCALAPPDATA%\\Programs\\Python\\Python312\\pythonw.exe"
 if not exist "%PYTHONW%" set "PYTHONW=pythonw.exe"
 start "" "%PYTHONW%" "%~dp0app\\bridge\\minigen_bridge.py" --daemon
 """
+
+#: Имя файла ручного запускателя фонового режима.
+BACKGROUND_CMD_NAME = "Фоновый режим.cmd"
 
 
 def _copy_tree(src: Path, dst: Path, skip=()) -> int:
@@ -553,7 +570,7 @@ def install_program() -> bool:
         shutil.copy2(src, app / "docs" / "knowledge-pack.md")
     shutil.copy2(PROGRAM_SRC / "package.json", app / "package.json")
     (PROGRAM_ROOT / "Запустить.cmd").write_bytes(LAUNCHER_CMD.encode("ascii"))
-    (PROGRAM_ROOT / "Автозапуск.cmd").write_bytes(AUTOSTART_CMD.encode("ascii"))
+    (PROGRAM_ROOT / BACKGROUND_CMD_NAME).write_bytes(BACKGROUND_CMD.encode("ascii"))
 
     # Версия установленной копии: **коммит, из которого собран бандл**, + время
     # установки. Урок 23.11: программа без версии меняется вместе с веткой
@@ -604,7 +621,8 @@ def install_program() -> bool:
                                  encoding="utf-8")
     print("   программа поставлена: %s (electron: %d файлов)" % (PROGRAM_ROOT, count))
 
-    # ярлыки: рабочий стол + автозапуск (старый ярлык панели — в архив)
+    # ярлыки: рабочий стол. Автозапуск — ВЫКЛЮЧЕН (заказ владельца
+    # 08.12.2026): основная версия не должна подниматься при входе в Windows.
     ps = r'''
 $ErrorActionPreference = "SilentlyContinue"
 $root = "%s"
@@ -619,22 +637,9 @@ $link.Save()
 $old = Join-Path $desktop "МиниГен — панель (управление).lnk"
 if (Test-Path $old) { Move-Item $old (Join-Path $root "МиниГен — панель (управление).lnk") -Force }
 $startup = [Environment]::GetFolderPath("Startup")
-$pyw = @(
-  (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\pythonw.exe"),
-  (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\pythonw.exe")) |
-  Where-Object { Test-Path $_ } | Select-Object -First 1
-if ($pyw) {
-  $auto = $shell.CreateShortcut((Join-Path $startup "МиниГен (демоны).lnk"))
-  $auto.TargetPath = $pyw
-  $auto.Arguments = '"' + (Join-Path $root "app\bridge\minigen_bridge.py") + '" --daemon'
-  $auto.WorkingDirectory = (Join-Path $root "app\bridge")
-  $auto.Description = "МиниГен — фоновый режим: сторожа аккаунтов, сети и сессий"
-  $auto.Save()
-}
-$oldStartup = Join-Path $startup "МиниГен.lnk"
-if (Test-Path $oldStartup) {
-  $oldLink = $shell.CreateShortcut($oldStartup)
-  if ($oldLink.Arguments -like "*mcode-panel-supervisor*") { Remove-Item $oldStartup -Force }
+foreach ($stale in @("МиниГен (демоны).lnk", "МиниГен.lnk")) {
+  $path = Join-Path $startup $stale
+  if (Test-Path $path) { Rename-Item -LiteralPath $path -NewName "$stale.disabled" -Force }
 }
 ''' % str(PROGRAM_ROOT)
     proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
@@ -642,7 +647,7 @@ if (Test-Path $oldStartup) {
     if proc.returncode != 0:
         print("   ⚠️ ярлыки: %s" % ((proc.stderr or "").strip()[:200]))
     else:
-        print("   ярлыки: рабочий стол + автозапуск → %s" % PROGRAM_ROOT)
+        print("   ярлыки: рабочий стол (автозапуск выключен) → %s" % PROGRAM_ROOT)
     return True
 
 
@@ -1041,20 +1046,24 @@ def wait_api(timeout: int = 60, port: int = API_PORT) -> dict:
 
 
 def start_installed_manager() -> bool:
-    """Поднять фоновый режим из установленного места (как при входе в Windows).
+    """Поднять фоновый режим из установленного места (**вручную**, не автозапуск).
 
-    ⚠️ Вывод перенаправляем в DEVNULL, а **не перехватываем**: `Автозапуск.cmd`
-    запускает менеджера через `start`, и тот наследует дескрипторы. При
-    `capture_output=True` труба остаётся открытой, пока жив менеджер (а он живёт
-    всегда), ⇒ `subprocess.run` ждёт EOF **вечно** и раскатка зависает на
-    последнем шаге. С DEVNULL дескриптор не наследуется по трубе — команда
-    возвращается сразу.
+    ⚠️ Вывод перенаправляем в DEVNULL, а **не перехватываем**: запускатель
+    фонового режима запускает менеджера через `start`, и тот наследует
+    дескрипторы. При `capture_output=True` труба остаётся открытой, пока жив
+    менеджер (а он живёт всегда), ⇒ `subprocess.run` ждёт EOF **вечно** и
+    раскатка зависает на последнем шаге. С DEVNULL дескриптор не наследуется по
+    трубе — команда возвращается сразу.
 
     ⚠️ И проверка: «запустили» ≠ «надзиратель жив» (живой случай 24.11 —
     новый мост вышел, не сумев поднять API, а раскатка сказала «готово»).
     Поэтому ждём ответа API и только потом считаем, что надзиратель есть.
+
+    ⚠️ **Это ручной запуск, а не автозапуск**: основная версия не должна
+    подниматься при входе в Windows (заказ владельца 08.12.2026). Здесь её
+    поднимает раскатка — потому что раскатка и есть действие владельца.
     """
-    autostart = PROGRAM_ROOT / "Автозапуск.cmd"
+    autostart = PROGRAM_ROOT / BACKGROUND_CMD_NAME
     if not autostart.is_file():
         print("   ⚠️ нет %s — фоновый режим не поднят" % autostart)
         return False

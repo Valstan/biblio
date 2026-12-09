@@ -76,7 +76,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp) / "МиниГен"
         root.mkdir(parents=True)
-        (root / "Автозапуск.cmd").write_text("@echo off\n", encoding="utf-8")
+        # ⚠️ Ручной запускатель фонового режима (не автозапуск: заказ
+        # владельца 08.12.2026). Имя — честное, «Автозапуск.cmd» больше нет.
+        (root / "Фоновый режим.cmd").write_text("@echo off\n", encoding="utf-8")
         rollout.PROGRAM_ROOT = root
 
         print("1) раскатка ждёт освобождения порта API")
