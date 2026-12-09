@@ -570,6 +570,49 @@ class NetWatchTests(unittest.TestCase):
             self.assertNotIn(bad, text,
                              "сторож сети не должен заводить рабочие области: %s" % bad)
 
+    # ── 8. таймаут проверки порта ──────────────────────────────────────────
+    def test_port_check_timeout_is_not_too_short(self) -> None:
+        """Проверка «слушает ли порт» не должна быть слишком быстрой.
+
+        Пункт 9.4 отчёта 15 нитки `mvs_7ebf4e99`: при таймауте 0.3 с
+        соединение с **живым** локальным портом на загруженной машине
+        иногда не успевало ⇒ сторож получал ложное «порт не слушает» и
+        зря перезапускал тоннель (а перезапуск рвёт живые соединения
+        десктопа).
+        """
+        #: Настоящая функция — заглушка подменяет её своим значением по
+        #: умолчанию, а проверять надо именно код модуля.
+        self.stub.restore("port_listening")
+        import inspect
+        default = inspect.signature(net.port_listening).parameters["timeout"].default
+        self.assertGreaterEqual(net.PORT_CHECK_TIMEOUT, 1.0,
+                                "таймаут проверки порта должен быть не меньше секунды")
+        self.assertEqual(default, net.PORT_CHECK_TIMEOUT,
+                         "таймаут по умолчанию должен браться из PORT_CHECK_TIMEOUT")
+
+    def test_slow_but_alive_port_is_still_alive(self) -> None:
+        """Порт, который отвечает не мгновенно, не объявляется мёртвым.
+
+        Живой дефект: на загруженной машине соединение устанавливалось
+        дольше 0.3 с ⇒ «порт не слушает» ⇒ лишний перезапуск тоннеля.
+        Здесь — настоящий сокет на loopback: проверка идёт через
+        `port_listening` с её настоящим таймаутом.
+        """
+        self.stub.restore("port_listening")
+        import socket
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        try:
+            self.assertTrue(net.port_listening(port),
+                            "живой локальный порт должен считаться живым")
+        finally:
+            srv.close()
+        #: Закрытый порт — наоборот, мёртвый.
+        self.assertFalse(net.port_listening(port),
+                         "закрытый порт не должен считаться живым")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
