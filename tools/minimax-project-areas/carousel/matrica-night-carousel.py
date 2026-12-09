@@ -670,6 +670,22 @@ def git_dirty(folder: str) -> list:
     return [l for l in (proc.stdout or "").splitlines() if l.strip()][:12]
 
 
+def fill_prompt_id(text: str, prompt_id: int) -> str:
+    """Подставить id промта в текст-подсказку (ARCHIVE_HINT и подобные).
+
+    ⚠️ **Живой дефект 08.12.2026** (`minigen-carousel.log`, 21:11–21:17):
+    `TypeError('not enough arguments for format string')`. Подсказка полосы
+    «МиниГен» содержит **два** `%d` (раздел `biblio` и раздел `MiniGen` на
+    переходе), а подстановка шла одним аргументом (`ARCHIVE_HINT % prompt_id`)
+    ⇒ промт не собирался, полоса падала на каждом проходе.
+
+    Поэтому — **явная замена**, а не `%`-форматирование: подсказка работает
+    при любом числе плейсхолдеров (0, 1, 2 и больше). Бонус: после подстановки
+    в тексте не остаётся символов `%` ⇒ внешний `%`-формат не ломается.
+    """
+    return (text or "").replace("%d", str(int(prompt_id)))
+
+
 def build_prompt(lane: dict, prompt_id: int, body: str, retry: bool = False,
                  rework_note: str = "") -> str:
     hot = HOT_FILES.get(prompt_id) or []
@@ -753,7 +769,7 @@ def build_prompt(lane: dict, prompt_id: int, body: str, retry: bool = False,
     «All final messages, summaries, explanations, and recommendations to the user must be
     in Russian»). Идентификаторы, имена файлов и команды — как есть.
 """ % (lane["folder"], hot_text, dirty_text, BASE_BRANCH, BASE_BRANCH_SHORT, prompt_id,
-       BASE_BRANCH, BASE_BRANCH, ARCHIVE_HINT % prompt_id)
+       BASE_BRANCH, BASE_BRANCH, fill_prompt_id(ARCHIVE_HINT, prompt_id))
     return head_text + "\n" + rules
 
 
