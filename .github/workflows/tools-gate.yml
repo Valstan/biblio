@@ -16,10 +16,16 @@ on:
       # Без этого правка записи о смене уходила в master без гейта (01.12).
       - 'docs/SESSION_HANDOFF.md'
       - 'docs/brain/**'
+      # ⚠️ Лайт-версия МиниГена — тоже продукт, а её установщики ставились
+      # на боевую машину (живой случай 10.12.2026: `install-rescue.ps1` был
+      # нечитаем для PowerShell — задача планировщика не создалась, а CI
+      # молчал, потому что эта папка не запускала гейт).
+      - 'tools/minigen-lite/**'
   push:
     branches: [master]
     paths:
       - 'tools/minimax-project-areas/**'
+      - 'tools/minigen-lite/**'
       - '.github/workflows/tools-gate.yml'
       - 'docs/SESSION_HANDOFF.md'
       - 'docs/brain/**'
@@ -137,3 +143,10 @@ jobs:
       # слушает ⇒ демон всегда поднимал себя сам, вдвое с надзирателем.
       - name: Приёмка «надзиратель — там, где он живёт» (промт #1391)
         run: python3 tools/minimax-project-areas/test_supervisor_address.py
+      # ⚠️ Живой случай 10.12.2026: `install-rescue.ps1` начинался Python-овским
+      # докстрингом ⇒ PowerShell его не разбирал ⇒ задача планировщика
+      # `MiniGen-Lite-Rescue` не создалась, а гейт молчал (папка лайт-версии
+      # гейт не запускала). Приёмка: установщики лайт-версии обязаны быть
+      # разбираемыми PowerShell (и с BOM — иначе кириллица ломается).
+      - name: Приёмка установщиков лайт-версии (живой случай 10.12.2026)
+        run: python3 tools/minigen-lite/test_minigen_lite_installers.py
