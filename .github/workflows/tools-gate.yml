@@ -49,6 +49,8 @@ jobs:
         run: python3 tools/minimax-project-areas/test_daemon_planned_stop.py
       - name: Приёмка «без мигающих окон»
         run: python3 tools/minimax-project-areas/test_no_console_windows.py
+      - name: Приёмка подсказки архива карусели (TypeError при числе %d)
+        run: python3 tools/minimax-project-areas/test_archive_hint_formatting.py
       - name: Приёмка списка раскатки (все файлы, что грузят демоны)
         run: python3 tools/minimax-project-areas/test_rollout_covers_runtime_files.py
       - name: Приёмка сброса сессии на месте
