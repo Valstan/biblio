@@ -259,6 +259,78 @@ def log(msg: str) -> None:
 _switch_cache = {}
 
 
+_signal_cache = {}
+
+
+def load_account_signal():
+    """Модуль сигнала смены аккаунта (`minigen_account_signal.py`).
+
+    ⚠️ **Мягкая зависимость**: лечащий должен работать и без него (на машине
+    до раскатки модуля ещё нет) ⇒ нет модуля — нет сигнала, но смена аккаунта
+    идёт как обычно.
+    """
+    if "mod" in _signal_cache:
+        return _signal_cache["mod"]
+    candidates = [_HERE / "minigen_account_signal.py"]
+    env = os.environ.get("MINIGEN_ACCOUNT_SIGNAL_PATH")
+    if env:
+        candidates.insert(0, Path(env))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "minigen_account_signal", str(path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _signal_cache["mod"] = mod
+            return mod
+        except Exception as exc:  # noqa: BLE001
+            log("сигнал смены аккаунта не подключился (%s: %s) — работаю без него"
+                % (type(exc).__name__, exc))
+    _signal_cache["mod"] = False
+    return _signal_cache["mod"]
+
+
+def notify_account_switch(area: dict, generation: int = 0,
+                          switched_at_ms: int = 0, account: str = "") -> dict:
+    """Сигнал в сессию Bunny: аккаунт поменян, очки есть — оживляй нитки.
+
+    ⚠️ **Заказ владельца (10.12.2026, 14:18)**: после успешной смены профиля
+    сообщение должно уйти **сразу** — иначе упавшие нитки узнают об этом
+    только на ближайшем проходе автопилота (раз в 30 минут) и работа простаивает.
+
+    Нитка после смены профиля может упасть по **двум** причинам: 50110
+    «insufficient balance (1008)» (кончились очки) и «LocalModelResolver:
+    managed OAuth bearer is not synced for provider "minimax"» (несинхронизи-
+    рованный OAuth-токен, баланс тут ни при чём). Подъём по маркеру
+    `[account-switch]` поднимает нитки, упавшие по обеим.
+
+    ⚠️ **Смена уже состоялась** ⇒ сбой отправки не должен её ломать: всё
+    исключение гасится внутри, в журнал пишется причина.
+
+    ⚠️ **Ровно одно сообщение на одну смену**: отметку «уже уведомил» ведёт
+    общий модуль в общем файле состояния ⇒ повтор той же смены второго
+    сообщения не создаёт (и для лайт-версии тоже — файл один на двоих).
+    """
+    try:
+        mod = load_account_signal()
+        if not mod:
+            return {"ok": False, "sent": False, "why": "модуль сигнала не найден"}
+        account = account or current_account(area["dir"])
+        res = mod.notify_switch(scope=area.get("slug") or area.get("title") or "",
+                                email=str(account or ""),
+                                generation=int(generation or 0),
+                                switched_at_ms=int(switched_at_ms or 0))
+        log("%s: сигнал смены аккаунта — %s" % (area.get("title") or "?",
+                                                res.get("why") or ""))
+        return res
+    except Exception as exc:  # noqa: BLE001 — смена аккаунта важнее сигнала
+        log("%s: сигнал смены аккаунта не отправлен (%s: %s) — смена выполнена"
+            % (area.get("title") or "?", type(exc).__name__, exc))
+        return {"ok": False, "sent": False, "why": str(exc)}
+
+
 def load_switch():
     """Подключаем minimax-switch.py как модуль (он — единственная реализация механики).
 
@@ -1819,6 +1891,19 @@ def renew(switch, area: dict, burst: list = None, respect_owner: bool = True) ->
                                 "at": int(time.time() * 1000),
                                 "account": current_account(area["dir"])}
     save_cooldowns()
+
+    # ⚠️ **Сигнал смены аккаунта** (заказ владельца 10.12.2026, 14:18): очки
+    # есть — нитки, упавшие по 50110 или по «managed OAuth bearer is not
+    # synced», надо поднимать **сразу**, а не на ближайшем проходе автопилота
+    # (раз в 30 минут) ⇒ иначе работа простаивает, а пул очков расходуется
+    # неравномерно.
+    #
+    # ⚠️ Смена аккаунта **уже состоялась** ⇒ сбой отправки не должен её
+    # ломать: ошибка гасится внутри, в журнал пишется причина.
+    notify_account_switch(area,
+                          generation=int(_state["install"][slug]["generation"] or 0),
+                          switched_at_ms=int(_state["install"][slug]["at"] or 0),
+                          account=str(_state["install"][slug]["account"] or ""))
 
     # Бонусные очки нового аккаунта — до «Продолжай», чтобы агент начал
     # работать уже с очками (claim идемпотентен по суткам).

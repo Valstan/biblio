@@ -239,6 +239,54 @@ def find_switch_path() -> Path | None:
     return None
 
 
+def _account_signal_candidates() -> list[Path]:
+    """Где лежит `minigen_account_signal.py` — общий модуль сигнала смены.
+
+    Порядок: боевая папка (`~/bin` — туда раскатывается) → эталон в
+    репозитории → рядом с этим модулем (если установлен вместе с лайт-версией).
+    """
+    here = Path(__file__).resolve().parent
+    bin_dir = Path(os.environ.get("MINIGEN_BIN", str(Path.home() / "bin")))
+    return [
+        bin_dir / "minigen_account_signal.py",
+        here.parent / "minimax-project-areas" / "minigen_account_signal.py",
+        here.parent.parent / "minimax-project-areas" / "minigen_account_signal.py",
+        here / "minigen_account_signal.py",
+    ]
+
+
+def load_account_signal(path: Path | str | None = None) -> Any:
+    """Подключить общий модуль сигнала смены аккаунта.
+
+    ⚠️ **Мягкая зависимость**: модуль лежит рядом с полной версией (и в её
+    боевой папке). Если его нет (например, на машине до раскатки) — смена
+    аккаунта всё равно идёт, а сигнал просто не уходит. Ничего не ломаем.
+    """
+    if path is None:
+        env = os.environ.get("MINIGEN_ACCOUNT_SIGNAL_PATH")
+        if env:
+            cand = Path(env)
+            if cand.is_file():
+                path = cand
+    if path is None:
+        for cand in _account_signal_candidates():
+            if cand.is_file():
+                path = cand
+                break
+    if path is None:
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "minigen_account_signal", str(path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001 — сигнал не должен ломать смену
+        return None
+
+
 def load_switch(path: Path | str | None = None) -> Any:
     """Подключить `minimax-switch.py` как модуль.
 
@@ -1198,6 +1246,21 @@ class LiteCore:
                             except Exception:  # noqa: BLE001
                                 pass
                             self._save_state(switched=True)
+                            # ⚠️ **Сигнал смены аккаунта** (заказ владельца
+                            # 10.12.2026, 14:18): очки есть — нитки, упавшие по
+                            # 50110 или по «managed OAuth bearer is not synced»,
+                            # надо поднимать **сразу**, а не на ближайшем
+                            # проходе автопилота (раз в 30 минут).
+                            #
+                            # ⚠️ Смена аккаунта **уже состоялась** ⇒ сбой
+                            # отправки не должен её ломать: ошибка гасится
+                            # внутри, в журнал пишется причина.
+                            try:
+                                self.notify_account_switch(account)
+                            except Exception as exc:  # noqa: BLE001
+                                self.log("сигнал смены аккаунта не отправлен "
+                                         "(%s: %s) — смена выполнена" % (
+                                             type(exc).__name__, exc))
                             result.update({
                                 "ok": True, "action": "аккаунт заменён",
                                 "why": ("новый аккаунт %s (%s); вход подтверждён вендором"
@@ -1236,6 +1299,56 @@ class LiteCore:
                         % (fresh_why or "не получили", why, why_probe)),
             })
             return result
+
+    # ── сигнал смены аккаунта ───────────────────────────────────────────────
+
+    def notify_account_switch(self, account: dict) -> dict:
+        """Сообщить Bunny: аккаунт поменян, очки есть — оживляй упавшие нитки.
+
+        ⚠️ **Заказ владельца (10.12.2026, 14:18)**: после успешной смены
+        аккаунта сигнал должен уходить **сразу**, а не на ближайшем проходе
+        автопилота (раз в 30 минут) — иначе работа простаивает, а пул очков
+        расходуется неравномерно.
+
+        Нитка может упасть после смены профиля по **двум** разным причинам:
+        50110 «insufficient balance (1008)» (кончились очки) и
+        «LocalModelResolver: managed OAuth bearer is not synced for provider
+        "minimax"» (несинхронизированный OAuth-токен после смены профиля —
+        баланс тут ни при чём). Подъём по маркеру `[account-switch]` должен
+        поднимать нитки, упавшие по **обеим** причинам.
+
+        ⚠️ **Смена аккаунта уже состоялась** ⇒ сбой отправки не должен её
+        ломать: всё исключение гасится здесь, в журнал пишется причина.
+
+        ⚠️ **Ровно одно сообщение на одну смену**: отметка «уже уведомил»
+        ведётся общим модулем (`minigen_account_signal.py`) в общем файле
+        состояния ⇒ повтор той же смены второго сообщения не создаёт.
+        """
+        mod = load_account_signal()
+        if mod is None:
+            self.log("сигнал смены аккаунта: общий модуль не найден — молчу")
+            return {"ok": False, "sent": False, "why": "модуль сигнала не найден"}
+        email = str((account or {}).get("email") or "")
+        generation = 0
+        switched_at_ms = 0
+        try:
+            facts = self.read_state()
+            generation = int(facts.get("generation") or 0)
+            switched_at_ms = int(facts.get("installed_at_ms") or 0)
+        except Exception:  # noqa: BLE001 — факты не обязательны для сигнала
+            pass
+        if not switched_at_ms:
+            try:
+                switched_at_ms = int(self.account_installed_at_ms() or 0)
+            except Exception:  # noqa: BLE001
+                pass
+        res = mod.notify_switch(scope="main", email=email,
+                                generation=generation,
+                                switched_at_ms=switched_at_ms)
+        self.log("сигнал смены аккаунта: %s" % (res.get("why") or ""))
+        self.journal_main("смена аккаунта — сигнал в сессию Bunny: %s"
+                          % (res.get("why") or ""))
+        return res
 
     # ── состояние лайт-версии ───────────────────────────────────────────────
 
