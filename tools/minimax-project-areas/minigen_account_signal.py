@@ -328,8 +328,8 @@ def notify_switch(scope: str, email: str = "", generation: int = 0,
                   switched_at_ms: int = 0, sessionwatch: Any = None,
                   folder: Path | None = None, tag: str = NOTIFY_TAG,
                   why: str = "смена аккаунта: очки есть — оживляй упавшие нитки",
-                  attempts: int = 3, wait_sec: float = 6.0,
-                  verify_sec: float = 20.0) -> dict:
+                  attempts: int = 4, wait_sec: float = 12.0,
+                  verify_sec: float = 18.0) -> dict:
     """Отправить сигнал смены аккаунта в сессию Bunny. **Ровно один раз.**
 
     Возвращает `{"ok": bool, "sent": bool, "why": str, "key": str}`.
@@ -420,6 +420,10 @@ def notify_switch(scope: str, email: str = "", generation: int = 0,
                       status="failed", folder=folder)
         out["why"] = ("сообщение не доставлено: %s" % (last_why or "сессия занята")
                       if last_why else "сообщение не доставлено")
+        if "active Turn" in (last_why or "") or "закрыта" in (last_why or ""):
+            out["why"] += (" (сессия Bunny была занята — рантайм просит "
+                           "доставить после текущего хода; повтор будет "
+                           "после освобождения сессии)")
         return out
     except Exception as exc:  # noqa: BLE001 — смена аккаунта важнее сигнала
         try:

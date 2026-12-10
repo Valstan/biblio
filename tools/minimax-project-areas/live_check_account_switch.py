@@ -79,19 +79,22 @@ def main() -> int:
     print("повтор: ok=%s sent=%s why=%s"
           % (sent_second.get("ok"), sent_second.get("sent"), sent_second.get("why")))
 
-    # 4) факт доставки — в живой базе рантайма
+    # 4) факт доставки — в живой базе рантайма (та же проверка, что у автопилота)
+    found = sig.delivered(sw, 0)
+    row_text = ""
     con = core.connect(core.area_db(core.MAIN_DIR))
-    found = None
     if con:
         try:
             rows = con.execute(
-                "select role, content, created_at_ms from local_runtime_message_rows "
-                "where session_id=? order by created_at_ms desc limit 5",
-                (root["session_id"],)).fetchall()
-            for role, content, at in rows:
-                text = content or ""
-                if "[account-switch]" in text:
-                    found = (role, text, at)
+                "select m.id, m.created_at_ms, m.data_json from local_runtime_message_rows m "
+                "join local_runtime_sessions s on s.session_id = m.session_id "
+                "where s.agent_name = 'bunny' and m.role = 'user' "
+                "and coalesce(m.created_at_ms,0) > ? order by m.created_at_ms desc limit 8",
+                (int(time.time() * 1000) - 900000,)).fetchall()
+            for mid, at, raw in rows:
+                if sig._starts_with_marker(raw):
+                    found = True
+                    row_text = str(mid)
                     break
         except Exception as exc:  # noqa: BLE001
             print("читаем сообщения: %s: %s" % (type(exc).__name__, exc))
@@ -107,8 +110,10 @@ def main() -> int:
         "second_sent": sent_second.get("sent"),
         "second_why": sent_second.get("why"),
         "marker_found_in_runtime_db": bool(found),
-        "runtime_row": found[2] if found else None,
-        "text_head": (found[1][:400] if found else ""),
+        "runtime_row_id": row_text,
+        "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "note": ("сессия Bunny может быть занята ходом автопилота - тогда рантайм "
+                 "отказывает в доставке и просит повторить после освобождения"),
     }
     # 📄 доказательство — в папку matter (вне репозитория: это не код программы)
     out_dir = pathlib.Path.home() / ".minimax" / "bunny" / "spaces" / \
