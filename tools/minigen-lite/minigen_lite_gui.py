@@ -42,6 +42,8 @@ from minigen_lite_core import (  # noqa: E402
     read_critical_journal,
     LITE_CRITICAL_LOG_FILE,
     STATE_DIR,
+    STATE_ALIVE,
+    STATE_NO_NETWORK,
     _fmt_ms,
     _pid_alive,
 )
@@ -295,7 +297,13 @@ class LiteService:
         if facts.get("error"):
             return ("err", "ошибка: %s" % facts["error"])
         login_state = str(facts.get("login_state") or "")
-        if login_state and login_state != "жив":
+        if login_state and login_state != STATE_ALIVE:
+            # ⚠️ **Обрыв связи ≠ поломка входа** (живой случай 10.12.2026,
+            # 10:20): токен был живым, но «до вендора не дошли» — это жёлтое
+            # «ждёт», а не красная кнопка. Красное — только настоящий отказ.
+            if login_state == STATE_NO_NETWORK:
+                why = str(facts.get("state_why") or "до вендора не дошли")
+                return ("wait", "ждёт: %s (%s)" % (login_state, why))
             return ("err", "вход не жив: %s" % login_state)
         app_status = str(facts.get("app_status") or "")
         if app_status and app_status != "authenticated":
