@@ -156,6 +156,122 @@ QUOTA_PATTERNS = re.compile(
 #: Таймаут живой проверки аккаунта (секунды).
 PROBE_TIMEOUT = 30
 
+#: Таймаут одного запроса к панели вендора (секунды).
+#:
+#: ⚠️ Короткий: панель спрашивается **часто** (раз в 10 с в окне), и медленный
+#: ответ подвешивает индикатор. Запасной путь (прокси) мы всё равно успеваем.
+PANEL_TIMEOUT = 12
+
+#: Таймаут попытки «напрямую» (секунды).
+#:
+#: ⚠️ Короткий намеренно: замер 10.12 после 16:00 — DIRECT висел 12 с и
+#: падал, а наш тоннель отвечал за 0,5 с. С полным таймаутом запасной путь
+#: не успевал ⇒ панель «слепла» на всё время ожидания.
+DIRECT_TIMEOUT = 4
+
+#: Состояния входа — как их видит оператор.
+#:
+#: ⚠️ **Разные состояния — разный цвет индикатора** (живой случай
+#: 10.12.2026, 10:20): окно показывало «вход не жив: токен не отвечает» и
+#: **красную** кнопку при **живом** токене — просто потому, что до вендора
+#: не дошли по сети. Теперь обрыв связи — жёлтое «ждёт», а красное бывает
+#: только при настоящем отказе вендора.
+STATE_ALIVE = "жив"
+STATE_REJECTED = "вход отвергнут вендором"
+STATE_NO_NETWORK = "вендор недоступен (сеть)"
+STATE_NO_TOKEN = "нет входа"
+
+#: Прокси, которые пробуем, если «напрямую» не вышло.
+#:
+#: ⚠️ **Вендор на машине владельца напрямую недостижим** (TLS handshake
+#: timeout): нужен прокси. Пути берём из `minigen_lite_net.DEFAULT_PATHS` —
+#: там они уже перечислены и правятся в одном месте.
+#:
+#: ⚠️ **Порядок — сначала постоянный путь** (`permanent: True`, наш тоннель),
+#: и только потом VPN-путь. Заказ владельца 10.12.2026: «MiniMax должен
+#: работать через свой прокси и НЕ зависеть от VPN» ⇒ проверка через
+#: 10808/10809 — это проверка чужого пути, и ставить её первым нельзя.
+#:
+#: ⚠️ Порт прокси **не зашит** в этот модуль (D-038): машина и её пути —
+#: местное знание, а не код программы.
+def _fallback_proxies() -> list[str]:
+    """Список прокси-путей, которые пробуем после неудачи «напрямую»."""
+    out: list[str] = []
+    permanent: list[str] = []
+    other: list[str] = []
+    try:
+        import minigen_lite_net as net
+        for path in net.DEFAULT_PATHS:
+            proxy = str((path or {}).get("proxy") or "").strip()
+            if not proxy or proxy in out or proxy in permanent or proxy in other:
+                continue
+            if (path or {}).get("permanent"):
+                permanent.append(proxy)
+            else:
+                other.append(proxy)
+    except Exception:  # noqa: BLE001 — сторож сети мог не загрузиться
+        pass
+    # Постоянный путь (наш тоннель) — первым; VPN-путь — последним.
+    out.extend(permanent)
+    # Прокси из окружения — обычно его ставит сам сторож на текущий путь.
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        proxy = str(os.environ.get(name) or "").strip()
+        if proxy and proxy not in out:
+            out.append(proxy)
+    out.extend(other)
+    # Без повторов: один и тот же порт может стоять и в путях, и в окружении.
+    seen: set[str] = set()
+    unique: list[str] = []
+    for proxy in out:
+        if proxy not in seen:
+            seen.add(proxy)
+            unique.append(proxy)
+    return unique
+
+
+def _open_with_fallback(req, timeout: int) -> tuple[Any, str]:
+    """Открыть соединение: сначала напрямую, потом по прокси-пути.
+
+    Возвращает `(ответ, чем соединились)`. Бросает последнюю ошибку, если
+    не сработал ни один путь.
+
+    ⚠️ **Зачем запасной путь** (живой случай 10.12.2026, 10:20): панель вендора
+    отвечала «токен не отвечает» при **живом** токене — просто потому, что
+    «напрямую» до вендора на этой машине не доходит (TLS handshake timeout).
+    Окно показывало красную кнопку, а токен был в порядке.
+
+    ⚠️ **У «напрямую» — свой короткий таймаут** (замер 10.12 после 16:00:
+    DIRECT вис 12 с и падал, а наш тоннель отвечал за 0.5 с). Если ждать
+    прямой путь полным `timeout`, то запасной путь не успевает ⇒ панель
+    «слепнет» на всё время ожидания. Поэтому: DIRECT — быстрый
+    (DIRECT_TIMEOUT), прокси-пути — полный бюджет.
+    """
+    problems: list[str] = []
+    ctx = ssl.create_default_context()
+    # 1) напрямую (как раньше) — на машинах без прокси это единственный путь.
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx))
+        return opener.open(req, timeout=min(timeout, DIRECT_TIMEOUT)), "напрямую"
+    except urllib.error.HTTPError:
+        raise          # ответ сервера (401/403/429) — это не «нет связи»
+    except Exception as exc:  # noqa: BLE001 — пробуем другой путь
+        problems.append("напрямую: %s: %s" % (type(exc).__name__, str(exc)[:100]))
+    # 2) прокси-пути: сначала наш тоннель (не зависит от VPN), потом VPN-путь.
+    for proxy in _fallback_proxies():
+        try:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+                urllib.request.HTTPSHandler(context=ctx))
+            return opener.open(req, timeout=timeout), "через прокси %s" % proxy
+        except urllib.error.HTTPError:
+            raise          # вендор ответил — дальше идти незачем
+        except Exception as exc:  # noqa: BLE001 — пробуем следующий путь
+            problems.append("прокси %s: %s: %s"
+                            % (proxy, type(exc).__name__, str(exc)[:100]))
+    raise urllib.error.URLError("; ".join(problems) or "нет доступных путей")
+
 # ─────────────────────────────────────────── главный десктоп MiniMax Code
 
 #: Программа десктопа MiniMax Code (профиль по умолчанию).
@@ -605,6 +721,58 @@ class LiteCore:
 
     # ── чтение ──────────────────────────────────────────────────────────────
 
+    def _open_vendor(self, req, timeout: int) -> tuple[Any, str]:
+        """Пробить вендора: сначала напрямую, потом по прокси-пути.
+
+        ⚠️ Отдельный метод — **точка подмены для тестов** (живой машины в
+        тестах быть не должно: сеть ненадёжна, и тест мигал бы).
+        """
+        return _open_with_fallback(req, timeout)
+
+    def live_token_state(self) -> tuple[str, str, dict]:
+        """Честный вердикт о входе: жив / отказ вендора / нет связи.
+
+        ⚠️ **Зачем свой, а не `account_state()`**: тот путает «до вендора не
+        дошли по сети» и «вендор отверг токен» — оба случая выглядят как
+        «токен не отвечает» (живой случай 10.12.2026, 10:20: токен был живой,
+        а окно горело красной кнопкой). Развод принципиален: **красная
+        кнопка — только настоящий отказ**, обрыв связи — жёлтое «ждёт».
+
+        Возвращает `(состояние, пояснение, панель)`. Панель — ответ вендора
+        (нужен для очков); пустой ⇒ вендор не ответил.
+        """
+        try:
+            sw = self.switch
+            rec = (sw.read_store(self.profile_dir).get("records") or {}).get(
+                sw.store_key(self.profile_dir)) or {}
+        except Exception as exc:  # noqa: BLE001
+            return STATE_NO_NETWORK, "стор профиля не прочитан: %s" % exc, {}
+        token = str(rec.get("accessToken") or "")
+        if not token:
+            return STATE_NO_TOKEN, "в сторе профиля нет access-токена", {}
+        try:
+            url = "%s/status?timezone_id=%s" % (sw.PANEL_BASE, sw.SIGNIN_TZ)
+            req = urllib.request.Request(
+                url, headers={"Authorization": "Bearer " + token,
+                              "Accept": "application/json"})
+            resp, how = self._open_vendor(req, PANEL_TIMEOUT)
+        except urllib.error.HTTPError as exc:
+            if int(exc.code) in (401, 403):
+                return STATE_REJECTED, "вендор не принимает токен (HTTP %s)" % exc.code, {}
+            return STATE_NO_NETWORK, "вендор вернул HTTP %s" % exc.code, {}
+        except Exception as exc:  # noqa: BLE001 — сеть/вендор недоступны
+            return STATE_NO_NETWORK, ("до вендора не дошли: %s: %s"
+                                      % (type(exc).__name__, str(exc)[:140])), {}
+        try:
+            with resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001
+            return STATE_NO_NETWORK, "ответ вендора не разобран: %s" % exc, {}
+        code = (payload.get("base_resp") or {}).get("status_code")
+        if code == 0:
+            return STATE_ALIVE, "вендор подтвердил вход (%s)" % how, payload
+        return STATE_REJECTED, ("вендор ответил, но вход не подтвердил (код %s)" % code), {}
+
     def read_state(self) -> dict:
         """Что сейчас в профиле по умолчанию: аккаунт, вход, очки.
 
@@ -636,22 +804,36 @@ class LiteCore:
         except Exception as exc:  # noqa: BLE001
             out["state"] = "механика входа недоступна: %s" % exc
             return out
+        # ⚠️ **Один запрос к вендору на весь снимок состояния** (живой случай
+        # 10.12.2026, 10:20): раньше здесь стоял `sw.account_state()` (он сам
+        # ходит на панель) **плюс** наш вердикт ⇒ два обращения к вендору на
+        # каждый пересчёт фактов (раз в 10 с). Панель отвечает не всегда, и
+        # два хода подряд удваивали шанс нарваться на обрыв ⇒ индикатор
+        # «мигал» красным. Теперь: один ответ панели ⇒ и вердикт, и очки.
+        verdict, why, payload = self.live_token_state()
+        out["state"] = verdict
+        out["state_why"] = why
+        out["token_alive"] = (verdict == STATE_ALIVE)
         try:
-            st = sw.account_state(self.profile_dir)
-        except Exception as exc:  # noqa: BLE001
-            out["state"] = "не удалось прочитать состояние: %s" % exc
-            return out
-        out.update({
-            "state": st.get("state") or "—",
-            "email": st.get("email") or "",
-            "karman_id": st.get("karman_id"),
-            "app_status": st.get("app_status") or "нет файла",
-            "token_alive": bool(st.get("live")),
-            "points_today": st.get("points_today"),
-            "claimed_today": st.get("claimed_today"),
-            "next_points": st.get("next_points"),
-            "day_no": st.get("day_no"),
-        })
+            meta = sw.read_meta(self.profile_dir) or {}
+            out["email"] = meta.get("email") or ""
+            out["karman_id"] = meta.get("karman_account_id")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            app = sw.read_app_state(self.profile_dir) or {}
+            out["app_status"] = app.get("status") or "нет файла"
+        except Exception:  # noqa: BLE001
+            pass
+        if payload:
+            try:
+                cell = sw.today_cell(payload) or {}
+                out["points_today"] = cell.get("points")
+                out["claimed_today"] = bool(sw.claimed(cell))
+                out["next_points"] = sw.next_points(payload)
+                out["day_no"] = cell.get("day_no")
+            except Exception:  # noqa: BLE001
+                pass
         try:
             rec = (sw.read_store(self.profile_dir).get("records") or {}).get(
                 sw.store_key(self.profile_dir)) or {}
@@ -981,6 +1163,12 @@ class LiteCore:
         """Живая проверка ТОКЕНА: один дешёвый запрос к модели.
 
         Возвращает (`ok` / `exhausted` / `invalid` / `unknown`, пояснение).
+
+        ⚠️ **Запасной путь обязателен** (живой случай 10.12.2026, 07:32):
+        запрос шёл только «напрямую», а на этой машине вендор напрямую
+        недостижим ⇒ живая проверка молчала ⇒ детектор отказа по очкам
+        ждал **окончания** сессии (13 минут вместо 1–2). Теперь путь тот же,
+        что у панели вендора: сначала напрямую, потом через прокси.
         """
         base, model = self.provider_of()
         if not access:
@@ -995,15 +1183,7 @@ class LiteCore:
                      "anthropic-version": "2023-06-01",
                      "Authorization": "Bearer " + access})
         try:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-        except Exception as exc:  # noqa: BLE001
-            return "unknown", "проба не собралась: %s" % exc
-        try:
-            with opener.open(req, timeout=PROBE_TIMEOUT) as resp:
-                resp.read()
-                return "ok", "вендор ответил %s" % resp.status
+            resp, how = _open_with_fallback(req, PROBE_TIMEOUT)
         except urllib.error.HTTPError as exc:
             try:
                 detail = exc.read().decode("utf-8", "replace")[:400]
@@ -1017,7 +1197,25 @@ class LiteCore:
                 return status, "вендор не принимает вход (HTTP %s)" % exc.code
             return "unknown", "вендор вернул HTTP %s: %s" % (exc.code, detail[:200] or "без тела")
         except Exception as exc:  # noqa: BLE001 — сеть/вендор недоступны
-            return "unknown", "проба не прошла: %s: %s" % (type(exc).__name__, exc)
+            return "unknown", "проба не прошла: %s: %s" % (type(exc).__name__, str(exc)[:160])
+        try:
+            with resp:
+                resp.read()
+                return "ok", "вендор ответил %s (%s)" % (resp.status, how)
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:400]
+            except Exception:  # noqa: BLE001
+                detail = ""
+            status = self._classify(exc.code, detail)
+            if status == "exhausted":
+                return status, ("вендор отказал по лимиту (HTTP %s): %s"
+                                % (exc.code, detail[:200] or "без тела"))
+            if status == "invalid":
+                return status, "вендор не принимает вход (HTTP %s)" % exc.code
+            return "unknown", "вендор вернул HTTP %s: %s" % (exc.code, detail[:200] or "без тела")
+        except Exception as exc:  # noqa: BLE001
+            return "unknown", "проба не прошла: %s: %s" % (type(exc).__name__, str(exc)[:160])
 
     def probe_current(self) -> tuple:
         """Живая проверка ТЕКУЩЕГО входа профиля (токен из стора)."""
@@ -1708,8 +1906,15 @@ class LiteCore:
             return False, ("ротацией главного десктопа владеет полная версия "
                            "(маркер, pid %s) — лайт уступает" % owner_pid)
         if who == "lite" and owner_pid and owner_pid != os.getpid() and _pid_alive(owner_pid):
-            return False, ("главный десктоп уже обслуживает лайт-версия (pid %s) — "
-                           "второй экземпляр не трогает вход" % owner_pid)
+            # ⚠️ **Формулировка — для владельца** (заказ 10.12.2026, голосовое):
+            # «А где, какой второй экземпляр?» Прежняя надпись читалась как
+            # «лайт-версию встроили в основной МиниГен». Теперь прямо: это
+            # **окно** лайт-версии, а ротацией главного десктопа владеет
+            # **служба** лайт-версии (другой её экземпляр) — лайт-версия
+            # остаётся отдельной программой и в основной МиниГен не встроена.
+            return False, ("обслуживание главного десктопа ведёт служба лайт-версии "
+                           "(pid %s) — это окно лайт-версии, второй её экземпляр: "
+                           "вход не трогает" % owner_pid)
         if self.full_version_running():
             if not self.full_version_honours_marker():
                 return False, ("демон авто-лечения полной версии работает и НЕ знает про "
@@ -1742,6 +1947,7 @@ class LiteCore:
             "profile": str(self.profile_dir),
             "email": st.get("email") or "",
             "login_state": st.get("state") or "",
+            "state_why": st.get("state_why") or "",
             "app_status": st.get("app_status") or "",
             "generation": st.get("generation"),
             "points_today": st.get("points_today"),

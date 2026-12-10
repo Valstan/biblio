@@ -237,6 +237,90 @@ class TestDetection(CoreCase):
         self.assertIsNone(self.core.detect_exhaustion())
 
 
+# ─────────────────────────────────────────────────── честный вердикт о входе
+
+class TestLiveTokenState(CoreCase):
+    """Вердикт о входе: жив / отказ вендора / нет связи.
+
+    ⚠️ Живой случай 10.12.2026, 10:20: панель вендора не ответила ⇒
+    `account_state()` отдал «токен не отвечает» ⇒ окно показало **красную**
+    кнопку при **живом** токене. Развод: обрыв связи ≠ поломка входа.
+    """
+
+    def _put_token(self) -> None:
+        self.switch.store = {"records": {self.switch.store_key(self.profile): {
+            "accessToken": "acc-1"}}}
+
+    def _stub_vendor(self, mode: str) -> None:
+        """Подменить обращение к вендору (сети в тестах быть не должно)."""
+        import urllib.error  # noqa: PLC0415 — импорт внутри теста
+        import urllib.request  # noqa: PLC0415
+
+        class Resp:
+            status = 200
+
+            def read(self) -> bytes:
+                return json.dumps({"base_resp": {"status_code": 0},
+                                   "data": {"days": []}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def opener(req, timeout):
+            if mode == "alive":
+                return Resp(), "тест"
+            if mode == "reject":
+                raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+            raise urllib.error.URLError("сеть недоступна")
+
+        self.core._open_vendor = opener  # noqa: SLF001 — подмена в тесте
+
+    def test_alive_when_panel_confirms(self) -> None:
+        self._put_token()
+        self._stub_vendor("alive")
+        state, why, payload = self.core.live_token_state()
+        self.assertEqual(state, lite.STATE_ALIVE, why)
+
+    def test_network_outage_is_not_a_rejection(self) -> None:
+        """До вендора не дошли ⇒ это «нет связи», а НЕ «вход отвергнут»."""
+        self._put_token()
+        self._stub_vendor("network")
+        state, why, _payload = self.core.live_token_state()
+        self.assertNotEqual(state, lite.STATE_REJECTED)
+        self.assertEqual(state, lite.STATE_NO_NETWORK, why)
+
+    def test_real_rejection_is_reported(self) -> None:
+        """Вендор ответил 401 ⇒ настоящий отказ (красная кнопка)."""
+        self._put_token()
+        self._stub_vendor("reject")
+        state, why, _payload = self.core.live_token_state()
+        self.assertEqual(state, lite.STATE_REJECTED, why)
+
+    def test_no_token_is_reported_honestly(self) -> None:
+        state, why, _payload = self.core.live_token_state()
+        self.assertEqual(state, lite.STATE_NO_TOKEN, why)
+
+    def test_read_state_uses_one_verdict(self) -> None:
+        """Снимок состояния должен брать вердикт из ответа панели, а не из
+        `account_state()` (иначе — два хода к вендору на каждый пересчёт)."""
+        self._put_token()
+        self._stub_vendor("alive")
+        st = self.core.read_state()
+        self.assertEqual(st.get("state"), lite.STATE_ALIVE)
+        self.assertTrue(st.get("token_alive"))
+        self.assertTrue(st.get("state_why"))
+
+    def test_read_state_reports_network_outage(self) -> None:
+        self._put_token()
+        self._stub_vendor("network")
+        st = self.core.read_state()
+        self.assertEqual(st.get("state"), lite.STATE_NO_NETWORK)
+        self.assertFalse(st.get("token_alive"))
+
+
 # ───────────────────────────────────────────────────────────── получение
 
 class TestAcquire(CoreCase):
@@ -622,6 +706,32 @@ class TestStatusAndJournal(unittest.TestCase):
         self.service.start()
         self.service.run_once()
         self.core.facts["login_state"] = "токен не отвечает"
+        self.service.refresh_facts()
+        state, text = self.service.status()
+        self.assertEqual(state, "err", text)
+        self.assertIn("вход не жив", text)
+
+    def test_network_outage_is_not_a_red_button(self) -> None:
+        """⚠️ Живой случай 10.12.2026, 10:20: токен **живой**, но до вендора не
+        дошли по сети ⇒ окно горело **красной** кнопкой «вход не жив».
+
+        Теперь обрыв связи — жёлтое «ждёт», а красное бывает только при
+        настоящем отказе вендора."""
+        self.service.start()
+        self.service.run_once()
+        self.core.facts["login_state"] = lite.STATE_NO_NETWORK
+        self.core.facts["state_why"] = "до вендора не дошли: URLError: timeout"
+        self.service.refresh_facts()
+        state, text = self.service.status()
+        self.assertEqual(state, "wait", text)
+        self.assertNotEqual(state, "err", "обрыв связи не должен гореть красным")
+        self.assertIn("ждёт", text)
+
+    def test_vendor_rejects_token_is_red(self) -> None:
+        """Настоящий отказ вендора (401/403) — красная кнопка."""
+        self.service.start()
+        self.service.run_once()
+        self.core.facts["login_state"] = lite.STATE_REJECTED
         self.service.refresh_facts()
         state, text = self.service.status()
         self.assertEqual(state, "err", text)
