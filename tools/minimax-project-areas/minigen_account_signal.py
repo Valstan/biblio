@@ -269,16 +269,79 @@ def bunny_root_session(sw: Any) -> dict:
             "error_code": int(code or 0)}
 
 
+def delivered(sw: Any, since_ms: int = 0, marker: str = MARKER) -> bool:
+    """Легла ли сигнал в переписку сессии агента `bunny`?
+
+    ⚠️ **Проверка по факту, а не по «процесс пошёл»**: `send_to_session` в фоне
+    возвращает «ход пошёл» уже через 3 секунды, а `mcode exec` может упасть
+    **позже** — например, «Session already has an active Turn» (сессия занята
+    ходом). Живой случай 10.12.2026: отправка отчиталась успехом, а сообщения
+    в сессии не было ⇒ автопилот маркер не увидел.
+
+    Проверяем ровно то, что читает автопилот (`bunny-lanes.py`):
+    сообщение-**пользователь** в сессии агента `bunny`, текст которого
+    **начинается** с маркера.
+    """
+    try:
+        core = sw.core
+        con = core.connect(core.area_db(core.MAIN_DIR))
+    except Exception:  # noqa: BLE001
+        return False
+    if not con:
+        return False
+    try:
+        rows = con.execute(
+            "select m.data_json from local_runtime_message_rows m "
+            "join local_runtime_sessions s on s.session_id = m.session_id "
+            "where s.agent_name = 'bunny' and m.role = 'user' "
+            "and coalesce(m.created_at_ms,0) > ?", (int(since_ms or 0),)).fetchall()
+    except Exception:  # noqa: BLE001
+        rows = []
+    finally:
+        con.close()
+    for row in rows:
+        if _starts_with_marker(row[0] if row else "", marker):
+            return True
+    return False
+
+def _starts_with_marker(raw: str, marker: str = MARKER) -> bool:
+    """Начинается ли сообщение **с** маркера? (та же проверка, что у автопилота)"""
+    try:
+        data = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    content = data.get("msg_content")
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or ""))
+            elif isinstance(item, str):
+                parts.append(item)
+        content = "\n".join(parts)
+    return str(content or "").strip().startswith(marker)
+
+
 def notify_switch(scope: str, email: str = "", generation: int = 0,
                   switched_at_ms: int = 0, sessionwatch: Any = None,
                   folder: Path | None = None, tag: str = NOTIFY_TAG,
-                  why: str = "смена аккаунта: очки есть — оживляй упавшие нитки"
-                  ) -> dict:
+                  why: str = "смена аккаунта: очки есть — оживляй упавшие нитки",
+                  attempts: int = 3, wait_sec: float = 6.0,
+                  verify_sec: float = 20.0) -> dict:
     """Отправить сигнал смены аккаунта в сессию Bunny. **Ровно один раз.**
 
     Возвращает `{"ok": bool, "sent": bool, "why": str, "key": str}`.
     **Никогда не бросает исключений** — сбой отправки не должен ломать смену
     аккаунта.
+
+    ⚠️ **Доставка проверяется по факту.** «Процесс пошёл» ≠ «сообщение
+    доставлено»: если сессия занята ходом, `mcode exec` падает с «Session
+    already has an active Turn», а отправка об этом узнаёт только через
+    несколько секунд. Поэтому: отправка → проверка по базе рантайма
+    (легла ли сообщение в переписку `bunny`) → при неудаче **повтор** (сессия
+    могла освободиться) → и только потом отметка «уведомлено».
     """
     key = switch_key(scope, email, generation, switched_at_ms)
     out = {"ok": False, "sent": False, "why": "", "key": key}
@@ -301,17 +364,62 @@ def notify_switch(scope: str, email: str = "", generation: int = 0,
         sess = {"session_id": root["session_id"],
                 "workspace_dir": root.get("workspace_dir") or area.get("folder", "")}
         text = build_message(scope, email, generation, switched_at_ms)
+
         # отметка ДО отправки: два писателя не пошлют два сообщения
         mark_notified(key, scope, email, generation, switched_at_ms,
                       status="pending", folder=folder)
-        res = sw.send_to_session(area, sess, text, background=True,
-                                  tag=tag, why=why)
-        ok = bool(res.get("ok"))
+
+        last_why = ""
+        for attempt in range(1, max(1, int(attempts or 1)) + 1):
+            since = _now_ms()
+            try:
+                # ⚠️ **Первая попытка** — обычная отправка, но со снятой
+                # стражей «сессия закрыта»: корневая сессия агента `bunny`
+                # между заходами владельца стоит с **финальным ответом** ⇒
+                # рантайм считает её закрытой и обычная отправка отказала бы
+                # («сессия уже закрыта»). А сигнал смены аккаунта как раз для
+                # такого момента: он обязан лежать в переписке сессии, чтобы
+                # автопилот его прочитал (он читает маркер **из сообщений**
+                # сессии `bunny`).
+                #
+                # ⚠️ **Повтор** (после того, как проверка показала: сообщение
+                # **не легло**) — с полным снятием стражей (`force_closed`):
+                # иначе лекарка команд сторожа сессий откажет по «та же
+                # команда уже отправлялась» (текст у смены один и тот же) —
+                # а сообщения в сессии нет, повтор нужен.
+                #
+                # ⚠️ Свою защиту от дублей мы ведём **отдельно** (общий файл
+                # отметок, ключ = профиль + аккаунт + поколение + момент
+                # смены) ⇒ повтор той же смены второго сообщения не создаст.
+                if attempt == 1:
+                    res = sw.send_to_session(area, sess, text, background=True,
+                                             tag=tag, why=why,
+                                             check_closed=False)
+                else:
+                    res = sw.send_to_session(area, sess, text, background=True,
+                                             tag=tag, why=why,
+                                             force_closed=True)
+                last_why = res.get("why") or ""
+            except Exception as exc:  # noqa: BLE001
+                last_why = "%s: %s" % (type(exc).__name__, exc)
+            if _await_delivery(sw, since, verify_sec):
+                mark_notified(key, scope, email, generation, switched_at_ms,
+                              status="sent", folder=folder)
+                out["ok"] = True
+                out["sent"] = True
+                out["why"] = last_why or "сообщение доставлено в сессию Bunny"
+                return out
+            if attempt < max(1, int(attempts or 1)):
+                # сессия могла быть занята ходом ⇒ ждём и пробуем ещё раз
+                try:
+                    time.sleep(max(0.0, float(wait_sec or 0.0)))
+                except Exception:  # noqa: BLE001
+                    pass
+
         mark_notified(key, scope, email, generation, switched_at_ms,
-                      status="sent" if ok else "failed", folder=folder)
-        out["ok"] = ok
-        out["sent"] = ok
-        out["why"] = res.get("why") or ("ход пошёл" if ok else "сообщение не ушло")
+                      status="failed", folder=folder)
+        out["why"] = ("сообщение не доставлено: %s" % (last_why or "сессия занята")
+                      if last_why else "сообщение не доставлено")
         return out
     except Exception as exc:  # noqa: BLE001 — смена аккаунта важнее сигнала
         try:
@@ -321,3 +429,17 @@ def notify_switch(scope: str, email: str = "", generation: int = 0,
             pass
         out["why"] = "сигнал не отправлен: %s: %s" % (type(exc).__name__, exc)
         return out
+
+
+def _await_delivery(sw: Any, since_ms: int, timeout_sec: float) -> bool:
+    """Ждать (недолго), пока сообщение реально ляжет в переписку `bunny`."""
+    deadline = time.time() + max(0.0, float(timeout_sec or 0.0))
+    while True:
+        if delivered(sw, since_ms):
+            return True
+        if time.time() >= deadline:
+            return False
+        try:
+            time.sleep(1.0)
+        except Exception:  # noqa: BLE001
+            return False

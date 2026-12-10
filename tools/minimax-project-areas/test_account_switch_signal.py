@@ -83,11 +83,16 @@ class FakeSessionWatch:
     восстановителя: доставка идёт существующим путём, свой не заводим.
     """
 
-    def __init__(self, fail: bool = False, boom: bool = False) -> None:
+    def __init__(self, fail: bool = False, boom: bool = False,
+                 lands: bool = True) -> None:
         self.core = FakeCore()
         self.sent: list = []
         self.fail = fail
         self.boom = boom
+        #: доходит ли сообщение до переписки сессии (живой случай 10.12.2026:
+        #: `mcode exec` падает с «Session already has an active Turn», а
+        #: отправка отчитывается успехом ⇒ проверка по факту обязательна).
+        self.lands = lands
 
     def send_to_session(self, area: dict, sess: dict, text: str,
                         background: bool = True, force: bool = False,
@@ -97,8 +102,25 @@ class FakeSessionWatch:
         if self.fail:
             return {"ok": False, "why": "сессия закрыта"}
         self.sent.append({"area": area, "sess": sess, "text": text,
-                           "tag": tag, "why": why, "background": background})
+                           "tag": tag, "why": why, "background": background,
+                           "check_closed": kw.get("check_closed", True),
+                           "force_closed": kw.get("force_closed", False)})
         return {"ok": True, "why": "ход пошёл (pid 1)"}
+
+
+class FakeSessionWatchWithDb(FakeSessionWatch):
+    """Подделка сторожа с базой рантайма — чтобы проверка доставки работала."""
+
+    def __init__(self, **kw) -> None:
+        super().__init__(**kw)
+        self.rows: list = []
+
+    def send_to_session(self, area: dict, sess: dict, text: str, **kw) -> dict:
+        res = super().send_to_session(area, sess, text, **kw)
+        if self.lands:
+            self.rows.append({"data_json": json.dumps(
+                {"msg_content": text, "role": "user"}, ensure_ascii=False)})
+        return res
 
 
 def fake_bunny_root(sw) -> dict:
@@ -246,9 +268,11 @@ def test_one_message_per_switch(sig) -> list[str]:
     failures: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         folder = pathlib.Path(tmp)
-        sw = FakeSessionWatch()
+        sw = FakeSessionWatchWithDb()
         orig = sig.bunny_root_session
+        orig_delivered = sig.delivered
         sig.bunny_root_session = lambda s: fake_bunny_root(s)
+        sig.delivered = lambda s, since=0, marker=None: bool(s.rows)
         try:
             first = sig.notify_switch("main", "user@example.com", 42,
                                       1768000000000, sessionwatch=sw,
@@ -258,6 +282,7 @@ def test_one_message_per_switch(sig) -> list[str]:
                                        folder=folder)
         finally:
             sig.bunny_root_session = orig
+            sig.delivered = orig_delivered
         if not first.get("sent"):
             failures.append("первая отправка не ушла: %s" % first.get("why"))
         if len(sw.sent) != 1:
@@ -274,9 +299,11 @@ def test_other_switch_is_not_blocked(sig) -> list[str]:
     failures: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         folder = pathlib.Path(tmp)
-        sw = FakeSessionWatch()
+        sw = FakeSessionWatchWithDb()
         orig = sig.bunny_root_session
+        orig_delivered = sig.delivered
         sig.bunny_root_session = lambda s: fake_bunny_root(s)
+        sig.delivered = lambda s, since=0, marker=None: bool(s.rows)
         try:
             sig.notify_switch("main", "user@example.com", 42, 1768000000000,
                               sessionwatch=sw, folder=folder)
@@ -284,9 +311,46 @@ def test_other_switch_is_not_blocked(sig) -> list[str]:
                               sessionwatch=sw, folder=folder)
         finally:
             sig.bunny_root_session = orig
+            sig.delivered = orig_delivered
         if len(sw.sent) != 2:
             failures.append("две разные смены дали %d сообщений (ожидалось 2)"
                             % len(sw.sent))
+    return failures
+
+
+def test_silent_failure_is_not_mistaken_for_success(sig) -> list[str]:
+    """Отправка отчиталась успехом, но сообщение не легло ⇒ это не успех.
+
+    ⚠️ Живой случай 10.12.2026: `mcode exec` упал с «Session already has an
+    active Turn», а отправка отчиталась «ход пошёл» ⇒ автопилот маркер не
+    увидел. Значит, успех проверяется **по факту** (по базе рантайма), а не
+    по возврату отправки.
+    """
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = pathlib.Path(tmp)
+        # сообщение НЕ доходит до переписки (сессия занята)
+        sw = FakeSessionWatchWithDb(lands=False)
+        orig = sig.bunny_root_session
+        orig_delivered = sig.delivered
+        sig.bunny_root_session = lambda s: fake_bunny_root(s)
+        sig.delivered = lambda s, since=0, marker=None: bool(s.rows)
+        try:
+            res = sig.notify_switch("main", "user@example.com", 42,
+                                    1768000000000, sessionwatch=sw,
+                                    folder=folder, attempts=2, wait_sec=0.0,
+                                    verify_sec=0.0)
+        finally:
+            sig.bunny_root_session = orig
+            sig.delivered = orig_delivered
+        if res.get("sent"):
+            failures.append("доставка не состоялась, а отмечена как отправленная")
+        if "не доставлено" not in (res.get("why") or ""):
+            failures.append("недоставка не объяснена: %r" % res.get("why"))
+        # ⚠️ и повтор возможен: отметка «failed» ⇒ можно послать ещё раз
+        if sig.notification_state(res["key"], folder) != "failed":
+            failures.append("после недоставки отметка должна быть failed, "
+                             "а не %r" % sig.notification_state(res["key"], folder))
     return failures
 
 
@@ -297,13 +361,17 @@ def test_send_failure_does_not_break_switch(sig) -> list[str]:
         folder = pathlib.Path(tmp)
         sw = FakeSessionWatch(fail=True)
         orig_root = sig.bunny_root_session
+        orig_delivered = sig.delivered
         sig.bunny_root_session = lambda s: fake_bunny_root(s)
+        sig.delivered = lambda s, since=0, marker=None: False
         try:
             res = sig.notify_switch("main", "user@example.com", 42,
                                     1768000000000, sessionwatch=sw,
-                                    folder=folder)
+                                    folder=folder, attempts=1, wait_sec=0.0,
+                                    verify_sec=0.0)
         finally:
             sig.bunny_root_session = orig_root
+            sig.delivered = orig_delivered
         if res.get("ok"):
             failures.append("сбой доставки не должен выглядеть как успех")
         if res.get("sent"):
@@ -314,15 +382,48 @@ def test_send_failure_does_not_break_switch(sig) -> list[str]:
         # 💥 авария внутри доставки — тоже не должна вылететь наружу
         sw2 = FakeSessionWatch(boom=True)
         orig_root = sig.bunny_root_session
+        orig_delivered = sig.delivered
         sig.bunny_root_session = lambda s: fake_bunny_root(s)
+        sig.delivered = lambda s, since=0, marker=None: False
         try:
             res2 = sig.notify_switch("main", "user@example.com", 42,
                                      1768000000000, sessionwatch=sw2,
-                                     folder=folder)
+                                     folder=folder, attempts=1, wait_sec=0.0,
+                                     verify_sec=0.0)
         finally:
             sig.bunny_root_session = orig_root
+            sig.delivered = orig_delivered
         if res2.get("sent"):
             failures.append("авария доставки: сообщение помечено как отправленное")
+    return failures
+
+
+def test_closed_session_guard_is_lifted(sig) -> list[str]:
+    """Стража «сессия закрыта» снята — иначе сигнал не уйдёт никогда.
+
+    ⚠️ Живой случай 10.12.2026: корневая сессия агента `bunny` между заходами
+    владельца стоит с финальным ответом ⇒ рантайм считает её закрытой ⇒
+    обычная отправка отказала бы. Но сигнал обязан лежать в переписке сессии.
+    """
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = pathlib.Path(tmp)
+        sw = FakeSessionWatchWithDb()
+        orig = sig.bunny_root_session
+        orig_delivered = sig.delivered
+        sig.bunny_root_session = lambda s: fake_bunny_root(s)
+        sig.delivered = lambda s, since=0, marker=None: bool(s.rows)
+        try:
+            sig.notify_switch("main", "user@example.com", 42, 1768000000000,
+                              sessionwatch=sw, folder=folder)
+        finally:
+            sig.bunny_root_session = orig
+            sig.delivered = orig_delivered
+        if not sw.sent:
+            failures.append("сообщение не отправлялось вовсе")
+        elif sw.sent[0].get("check_closed") is not False:
+            failures.append("стража «сессия закрыта» не снята — сигнал в бою "
+                             "не уйдёт")
     return failures
 
 
@@ -456,6 +557,46 @@ def test_full_version_sends_signal(autheal) -> list[str]:
     return failures
 
 
+def test_retry_after_miss_is_allowed(sig) -> list[str]:
+    """Повтор после недоставки **разрешён** (лекарка команд не должна мешать).
+
+    ⚠️ Живой случай 10.12.2026: первая отправка отчиталась успехом, но
+    сообщение не легло (сессия занята ходом). Повтор упирался в «та же команда
+    уже отправлялась» — а сообщения-то не было ⇒ повтор обязан пройти.
+    """
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = pathlib.Path(tmp)
+        sw = FakeSessionWatchWithDb(lands=False)
+        orig = sig.bunny_root_session
+        orig_delivered = sig.delivered
+        sig.bunny_root_session = lambda s: fake_bunny_root(s)
+        # ⚠️ проверка доставки: первая попытка — нет, вторая — да
+        state = {"calls": 0}
+
+        def fake_delivered(s, since=0, marker=None):
+            state["calls"] += 1
+            return state["calls"] > 1
+
+        sig.delivered = fake_delivered
+        try:
+            res = sig.notify_switch("main", "user@example.com", 42,
+                                    1768000000000, sessionwatch=sw,
+                                    folder=folder, attempts=2, wait_sec=0.0,
+                                    verify_sec=0.0)
+        finally:
+            sig.bunny_root_session = orig
+            sig.delivered = orig_delivered
+        if not res.get("sent"):
+            failures.append("повтор после недоставки не сработал: %r" % res.get("why"))
+        if len(sw.sent) != 2:
+            failures.append("попыток отправки: %d (ожидалось 2)" % len(sw.sent))
+        elif sw.sent[1].get("check_closed") is not False and \
+                not sw.sent[1].get("force_closed"):
+            failures.append("повтор не снял стражу «та же команда уже уходила»")
+    return failures
+
+
 def test_uses_existing_delivery_path(sig) -> list[str]:
     """Доставка — существующий путь сторожа сессий, свой не заводим."""
     failures: list[str] = []
@@ -501,6 +642,12 @@ def main() -> int:
          lambda: test_one_message_per_switch(sig)),
         ("другая смена — другое сообщение",
          lambda: test_other_switch_is_not_blocked(sig)),
+        ("недоставка не выдаётся за успех (живой случай 10.12)",
+         lambda: test_silent_failure_is_not_mistaken_for_success(sig)),
+        ("стража «сессия закрыта» снята (иначе сигнал не уйдёт)",
+         lambda: test_closed_session_guard_is_lifted(sig)),
+        ("повтор после недоставки разрешён (живой случай 10.12)",
+         lambda: test_retry_after_miss_is_allowed(sig)),
         ("сбой отправки не ломает смену",
          lambda: test_send_failure_does_not_break_switch(sig)),
         ("лайт-версия шлёт ровно одно сообщение после смены",
