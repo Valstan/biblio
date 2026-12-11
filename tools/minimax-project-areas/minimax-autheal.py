@@ -162,6 +162,10 @@ ERROR_WINDOW = 86400    # окно отказа по очкам (сутки): с
                         # повторного лечения — время установки ТЕКУЩЕГО аккаунта
 BALANCE_MARK = "insufficient balance"
 BALANCE_CODE = 50110    # код рантайма на отказ провайдера «insufficient balance (1008)»
+BALANCE_REFRESH_SEC = 120  # как часто обновлять кэш панельного остатка (сек).
+                          # Ровно TTL кэша остатка в `minimax-points.py`: чаще —
+                          # лишние ходы в панель вендора, реже — решение
+                          # «почти без очков» принимается по устаревшему остатку.
 PROBE_TIMEOUT = 150     # секунд на живой проверку (T2)
 MIN_TOKEN_LIFE_MIN = 30 # минимальный остаток жизни access-токена, который мы ставим
 MAX_PULL_TRIES = 3      # сколько аккаунтов пробуем взять, пока не найдём живой токен
@@ -172,6 +176,7 @@ _last_verdict = {}      # прошлый вердикт по области — 
                         # одно и то же «лечить нечего» каждые 15 секунд
 _next_check = {}        # slug → время следующей проверки области
 _lite_notice = {}       # slug → «уже сказали, что область обслуживает лайт»
+_balance_refreshed = {}  # slug → когда последний раз обновляли кэш остатка
 
 
 # ────────────────────────────────────────────────────────── журнал и утилиты
@@ -426,6 +431,45 @@ def points_low(area_dir: Path, slug: str) -> str:
     if str(info.get("verdict")) == "почти без очков":
         return str(info.get("why") or "расход близок к порогу")
     return ""
+
+
+def refresh_balance(area: dict) -> None:
+    """Обновить кэш панельного остатка по области (медленный путь).
+
+    ⚠️ Горячий путь (раз в 10 с на область) в панель вендора НЕ ходит: запрос
+    встал бы в очередь всем областям, а при сбое вендора (HTTP 500) лечащий
+    встал бы целиком. Поэтому в горячем пути остаток берётся из кэша, а
+    обновляет кэш этот проход — по одному аккаунту за раз.
+
+    ⚠️ Панель не ответила ⇒ остаток НЕИЗВЕСТЕН («не знаем»), и вердикт
+    «почти без очков» НЕ выносится: аккаунт остаётся в пуле, счётчик
+    умерших не растёт (см. `verdict_for` в `minimax-points.py`).
+    """
+    mod = load_points()
+    if not mod:
+        return
+    try:
+        mod.usage(area["dir"], area["slug"], network=True)
+    except Exception as exc:  # noqa: BLE001
+        log("%s: остаток очков не обновить: %s: %s" % (
+            area.get("title") or area.get("slug"), type(exc).__name__, exc))
+
+
+def refresh_balances(areas: list) -> None:
+    """Обновить кэш остатков — не больше одного аккаунта за проход."""
+    now = time.time()
+    for area in areas or []:
+        slug = area.get("slug") or ""
+        if not slug or not area.get("dir"):
+            continue
+        last = float(_balance_refreshed.get(slug) or 0)
+        if now - last < BALANCE_REFRESH_SEC:
+            continue
+        # Метку ставим ДО запроса: если панель лежит, повторять её опрос
+        # каждый проход нельзя — вендор от этого не оживёт.
+        _balance_refreshed[slug] = now
+        refresh_balance(area)
+        return
 
 
 def points_learn(area_dir: Path, slug: str) -> None:
@@ -1519,87 +1563,6 @@ def claim_bonus(switch, area_dir: Path) -> str:
     """
     return _claim_bonus_full(switch, area_dir)[0]
 
-def _main_remaining(switch, area: dict) -> float | None:
-    """Настоящий остаток очков аккаунта (`credit/details`) — или None.
-
-    Через watchdog очков (`minimax-points.py`): там уже есть разбор леджера
-    вендора и кэш. Кэш обходим (`force=True`) — нас интересует остаток **сейчас**.
-    """
-    mod = load_points()
-    if not mod:
-        return None
-    try:
-        rec = (switch.read_store(area["dir"]).get("records") or {}).get(
-            switch.store_key(area["dir"])) or {}
-        email = rec.get("email") or ""
-        if not email:
-            return None
-        value = mod.remaining_points(area["dir"], email, force=True)
-        return float(value) if value is not None else None
-    except Exception:  # noqa: BLE001 — остаток не узнали ⇒ None
-        return None
-
-
-def _main_extended(switch, area: dict, code) -> bool:
-    """Продлён ли **главный десктоп** — по факту, а не по номиналу клетки.
-
-    ⚠️ Живой случай 08.12.2026: «продлён» определялось как «у клетки панели есть
-    очки» — а это **номинал** дневного гранта (400/1000), а не остаток. Итог:
-    аккаунт с нулевым остатком считался продлённым, полная версия писала
-    «аккаунт продлён ⇒ новый аккаунт не беру», а квота не возвращалась.
-
-    Продлённым считаем то, что вендор подтвердил начислением: `claim_result` = 1
-    («забрали сегодня»). Код 2 («уже получено сегодня») ⇒ очки **не** начислены
-    (claim идемпотентен по суткам). Если код неизвестен — пробуем остаток.
-    """
-    if code == CLAIM_CLAIMED:
-        return True
-    if code == CLAIM_ALREADY:
-        return False
-    rem = _main_remaining(switch, area)
-    if rem is None:
-        return False
-    return rem > 0
-
-
-def extend_account(switch, area: dict) -> bool:
-    """Продлить аккаунт дневным бонусом — вместо нового аккаунта из пула.
-
-    ⚠️ Заказ владельца (05.12.2026): «обслуживал этот десктоп автоматически
-    **продлевая аккаунты** минимакса, **меняя их на новые, неиспользованные**»
-    ⇒ порядок: сначала продлить (это бесплатно — пул Кармана не тратится),
-    и только если продление не вышло — брать следующий аккаунт.
-
-    Claim идемпотентен по суткам: повтор вернёт «уже получено» без очков.
-    Продлённым считаем только то, что **подтвердило начисление очков**
-    (`claim_result` = 1), а не наличие номинала у клетки панели.
-    """
-    res, code = _claim_bonus_full(switch, area["dir"])
-    ok = False
-    try:
-        rec = (switch.read_store(area["dir"]).get("records") or {}).get(
-            switch.store_key(area["dir"])) or {}
-        tok = rec.get("accessToken") or ""
-        status, payload = switch.panel(tok) if tok else (0, {})
-        cell = switch.today_cell(payload) if payload else {}
-        ok = bool(status == 200
-                  and switch.claimed(cell)
-                  and int(cell.get("points") or 0) > 0)
-    except Exception:  # noqa: BLE001 — панель не ответила ⇒ продления нет
-        ok = False
-    if area.get("slug") == "main":
-        # ⚠️ Главный десктоп: номинал клетки — не остаток ⇒ по нему судить нельзя.
-        ok = _main_extended(switch, area, code)
-    log("%s: продление аккаунта (claim) — %s ⇒ %s" % (
-        area["title"], res, "продлён" if ok else "не продлён"))
-    if ok:
-        # Отказ снят: аккаунт снова с очками. Пометку «последнего лечения»
-        # двигаем ⇒ сторож сессий отдаст «Продолжай» ровно один раз.
-        _state.setdefault("failure", {}).pop(area["slug"], None)
-        _state["last_heal"][area["slug"]] = time.time()
-        save_cooldowns()
-    return ok
-
 def desktop_running(slug: str) -> bool:
     """Запущен ли сейчас десктоп области.
 
@@ -2144,33 +2107,21 @@ def heal(area: dict, switch, force: bool = False) -> bool:
         log("%s: лечить нечего (%s)" % (area["title"], diag["reason"]))
         return False
 
-    # ⚠️ Сначала **продлить** текущий аккаунт (заказ владельца 05.12.2026:
-    # «продлевая аккаунты минимакса, меняя их на новые, неиспользованные»):
-    # дневной бонус даёт очки без расхода пула Кармана. Продлилось — новый
-    # аккаунт не нужен, нить продолжит сторож сессий.
-    # ⚠️ 07.12.2026, жалоба владельца: «очки кончились, а МиниГен не переактивировал;
-    # есть живые свежие аккаунты». При ПОЛНОМ отказе по очкам сначала берём СВЕЖИЙ
-    # аккаунт у Кармана. Раньше первым шёл claim (дневной бонус) — но он идемпотентен
-    # по суткам: у аккаунта, который бонус уже собрал, он НИЧЕГО не даёт, область
-    # оставалась мёртвой, а пул Кармана зря не тратился. Продление (claim) теперь —
-    # запасной путь, если свежих аккаунтов нет. Для «почти без очков» (аккаунт ещё
-    # жив, расход близок к порогу) порядок прежний: сначала claim.
-    if diag["verdict"] == "ОТКАЗ ПО ОЧКАМ":
+    # ⚠️ Решение владельца 10.12.2026: **продлений нет**. Аккаунт умирает сам,
+    # когда баланс исчерпан; «продление» через `signin/claim` бесполезно — claim
+    # идемпотентен по суткам (код 2 = «уже получено сегодня», очки НЕ начислены).
+    # Живой счёт: 156 вызовов claim, 0 удачных продлений — путь только жёг время.
+    # Поэтому и «почти без очков», и полный отказ по очкам ⇒ **сразу новый
+    # аккаунт у Кармана** (renew).
+    if diag["verdict"] in ("ОТКАЗ ПО ОЧКАМ", "ПОЧТИ БЕЗ ОЧКОВ"):
         ok, why = renew(switch, area, burst)
         if ok:
             _state["probe"].pop(slug, None)
             save_cooldowns()
             return True
-        log("%s: свежий аккаунт не взят (%s) — пробую продлить текущий (claim)" % (
+        log("%s: свежий аккаунт не взят (%s) — ждём следующего прохода" % (
             area["title"], why))
-        if extend_account(switch, area):
-            log("%s: аккаунт продлён (claim) — новый аккаунт не беру" % area["title"])
-            return False
         return False
-    if diag["verdict"] == "ПОЧТИ БЕЗ ОЧКОВ":
-        if extend_account(switch, area):
-            log("%s: аккаунт продлён (claim) — новый аккаунт не беру" % area["title"])
-            return False
 
     log("%s: %s (%s) — беру следующий аккаунт у Кармана" % (
         area["title"], diag["verdict"], diag["reason"]))
@@ -2287,6 +2238,10 @@ def main() -> int:
                 continue
             if healed:
                 _next_check[area["slug"]] = time.time() + HEAL_QUIET
+        # Кэш панельного остатка: обновляем по одному аккаунту за проход.
+        # Горячий путь в панель не ходит (см. `points_low`), поэтому без этого
+        # прохода решение «почти без очков» никогда не принималось бы.
+        refresh_balances(areas)
         if args.once or args.dry_run:
             break
         time.sleep(max(5, args.interval if args.interval else FAST_INTERVAL))

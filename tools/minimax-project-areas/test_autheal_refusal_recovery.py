@@ -69,7 +69,7 @@ class Healer:
     def _patch(self):
         mod = self.mod
         self._save = {k: getattr(mod, k) for k in (
-            "diagnose", "renew", "extend_account", "probe_exhausted", "pull_account",
+            "diagnose", "renew", "probe_exhausted", "pull_account",
             "owner_changed_recently", "log", "save_cooldowns", "STATE_FILE",
             "points_installed_at", "current_account", "config", "_core", "OWNER_FILE",
             "claim_bonus", "store_generation", "login_lost", "desktop_running",
@@ -84,10 +84,6 @@ class Healer:
         def fake_renew(switch, area, burst=None):
             calls.append("renew")
             return (self.renew_ok, "аккаунт получен" if self.renew_ok else "пул пуст")
-
-        def fake_extend(switch, area):
-            calls.append("claim")
-            return self.claim_ok
 
         def fake_probe(area_dir, folder):
             calls.append("probe")
@@ -105,7 +101,6 @@ class Healer:
 
         mod.diagnose = fake_diagnose
         mod.renew = fake_renew
-        mod.extend_account = fake_extend
         mod.probe_exhausted = fake_probe
         mod.pull_account = fake_pull
         mod.claim_bonus = lambda switch, adir: "бонус активирован (тест)"
@@ -166,7 +161,7 @@ def main() -> int:
 
     mod = load_healer()
 
-    print("1) полный отказ по очкам ⇒ сначала свежий аккаунт, claim — потом")
+    print("1) полный отказ по очкам ⇒ свежий аккаунт, БЕЗ продлений")
     with tempfile.TemporaryDirectory() as tmp:
         area_dir = pathlib.Path(tmp) / "p-test"
         area_dir.mkdir(parents=True, exist_ok=True)
@@ -181,7 +176,7 @@ def main() -> int:
         check(h.calls.index("renew") < h.calls.index("claim") if "claim" in h.calls else True,
               "порядок нарушен: %s" % h.calls)
 
-    print("2) нет свежих аккаунтов ⇒ claim как запасной путь")
+    print("2) нет свежих аккаунтов ⇒ продления нет, ждём следующего прохода")
     with tempfile.TemporaryDirectory() as tmp:
         area_dir = pathlib.Path(tmp) / "p-test"
         area_dir.mkdir(parents=True, exist_ok=True)
@@ -192,11 +187,10 @@ def main() -> int:
         h.claim_ok = True
         h.run(mod.heal, h.area(), object())
         check("renew" in h.calls, "свежий аккаунт не пробовали: %s" % h.calls)
-        check("claim" in h.calls, "claim не сработал как запасной путь: %s" % h.calls)
-        check(h.calls.index("renew") < h.calls.index("claim"),
-              "claim пошёл раньше свежего аккаунта: %s" % h.calls)
+        check("claim" not in h.calls,
+              "продления через claim быть не должно: %s" % h.calls)
 
-    print("3) «почти без очков» ⇒ порядок прежний (сначала claim)")
+    print("3) «почти без очков» ⇒ сразу свежий аккаунт")
     with tempfile.TemporaryDirectory() as tmp:
         area_dir = pathlib.Path(tmp) / "p-test"
         area_dir.mkdir(parents=True, exist_ok=True)
@@ -205,9 +199,10 @@ def main() -> int:
         h.failure = int(time.time() * 1000)
         h.claim_ok = True
         h.run(mod.heal, h.area(), object())
-        check("claim" in h.calls, "claim не сработал: %s" % h.calls)
-        check("renew" not in h.calls,
-              "свежий аккаунт брали раньше времени: %s" % h.calls)
+        check("renew" in h.calls,
+              "при малом остатке аккаунт надо взять у Кармана: %s" % h.calls)
+        check("claim" not in h.calls,
+              "продления через claim быть не должно: %s" % h.calls)
 
     print("4) кулдаун 1800 с не перекрывает живой отказ по очкам")
     with tempfile.TemporaryDirectory() as tmp:

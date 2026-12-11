@@ -1,67 +1,69 @@
 #!/usr/bin/env python3
-"""Watchdog очков: расход токенов по КАЖДОМУ аккаунту + проба аккаунта.
+"""Watchdog очков: остаток по панели MiniMax + скорость расхода + проба аккаунта.
 
 Зачем этот модуль. Реактивное лечение (уже есть в `minimax-autheal.py`) ловит
 отказ провайдера **после** того, как он случился: `error_code = 50110`
 «insufficient balance (1008)». Ход при этом уже упал, и площадка работы теряется.
-Этот модуль даёт **два опережающих** сигнала:
+Этот модуль даёт **опережающий** сигнал — по **настоящему** остатку очков.
 
-1. **Учёт расхода по аккаунту.** Локальная база рантайма области
-   (`v2/sqlite/runtime-state.sqlite`, таблица `local_runtime_token_usage`) пишет
-   по каждому запросу к модели: input/output/reasoning/cache_read. Из этого
-   считается **биллинговый расход** = `input + output`.
+## Что такое очки у MiniMax (проверено по панели 10.12.2026)
 
-   ⚠️ Почему именно `input + output`, а не `totalTokens` из `raw`: cache_read
-   бывает в 30–240 раз больше биллинговых при той же самой ёмкости аккаунта
-   (замер по 24 областям за 26.11: 50.3M input + 13.2M output против 4.59
-   миллиарда cache_read). Если бы кэш тарифицировался по номиналу, аккаунты
-   умирали бы за десятки тысяч токенов — а они живут миллионы. Значит кэш не
-   тарифицируется, и «счёт очков» — это `input + output`.
+⚠️ **Очки НЕ сгорают за сутки и НЕ «одноразовые».** Это исходная ошибка, из-за
+которой весь прежний учёт был неверным. Правда (панель `credit/details`,
+28 грантов по аккаунту, снимки 17:04 → 17:20):
 
-   ⚠️ Считаем расход **области**, а не сессии: один аккаунт из пула КАРМАНА
-   со временем стоит в нескольких областях (проверено: 101 аккаунт из 153
-   побывал больше чем в одной области), и очки у него общие. Счёт по сессии
-   дал бы перерасход.
+1. **Дневной бонус — ступенька, а не остаток.** 400 или 1000 очков выдаёт
+   ежедневный чек-ин; сетка недели — `400/400/400/1000/400/400/1000`
+   (`lib/accounts/weekly.ts`, `WEEKLY_ACTIVATION_POINTS`).
+2. **Грант живёт ≈ 30 суток** (`expire_at_ms`), а не сутки. Остатки грантов
+   **складываются** ⇒ баланс аккаунта — это сумма остатков по всем непросроченным
+   грантам.
+3. **Траты идут FIFO** — с самых старых грантов. Сегодняшний грант (400) при
+   расходе не трогают, пока не вычерпаны старые.
+4. **Остаток — настоящий расходный баланс, а не итог истории.** Прямое
+   доказательство: за 15 минут панель списала 1820.64 очка **исключительно из
+   грантов прошлых дней**.
+5. **Бонус надо активировать** (`POST /signin/claim`), иначе недельный цикл
+   начинается заново. Активацию в 05:00 МСК делает КАРМАН.
 
-2. **Проба аккаунта.** Прямой запрос к модели (`POST {baseURL}/messages`,
-   `max_tokens=1`, промпт «ping») токеном **той же области**. Ответ вендора
-   разбирается на три случая: жив / кончились очки / недействительный вход.
-   Проба стоит ~10 токенов и не трогает сессии области.
+Следствия для этого модуля:
 
-⚠️ **Главное ограничение (проверено на живых данных).** Остаток очков вендор
-**не отдаёт**: панель `signin/status` показывает дневной **грант** (400/1000),
-а не остаток, — аккаунт, уже умерший от «insufficient balance», продолжает
-показывать «1000 очков». Поэтому порог по номиналу — **приближение**, а не
-гарантия: настоящий остаток аккаунта может быть нулевым уже при установке.
+* **Остаток читаем с панели** (`credit/details`) — и он единственный источник
+  правды об очках. Переводить расход токенов в очки («837 токенов = 1 очко»)
+  **нельзя**: такой перевод выведен из неверной модели суточного номинала и на
+  накопленных грантах выжигает пул впустую.
+* **Порог «почти без очков» считается из скорости расхода**, снятой с той же
+  панели (очки/мин) × запас в минутах. Так порог одинаково работает и на
+  аккаунте с 400 очками, и на накопленном с тысячами: «сколько минут работы
+  аккаунт ещё переживёт». Абсолютное число очков (было 150) для этого не
+  годится: на накопленном аккаунте 150 очков — это 1.5 минуты работы, меньше
+  времени реакции лечащего.
+* **«Не знаем» ≠ «умер».** Панель могла не ответить (сеть) ⇒ остаток
+  неизвестен ⇒ это **не** повод объявлять аккаунт умирающим (живой случай
+  10.12.2026, 16:37: панель не ответила из-за перезапуска тоннеля, и живой
+  аккаунт с тысячами очков был помечен «почти без очков»). Три состояния
+  различаются явно: остаток есть / остатка нет / не знаем.
 
-Отсюда и устройство: проба ловит «мёртвый на входе» аккаунт, а порог по
-расходу ловит «вот-вот кончится». Страховкой остаётся реактивный путь
-лечащего (50110).
+## Что осталось от прежнего учёта
 
-Замеры, на которых стоят дефолты (журнал установок × базы 24 областей,
-26.11.2026, биллинговые токены `input+output` до момента отказа 50110):
-
-| номинал очков | умерли (n) | median | max | выжили: median | max |
-|---|---|---|---|---|---|
-| 1000 | 13 | 1 219 720 | 3 297 047 | 1 221 044 | 6 154 192 |
-| 400  | 11 |   743 456 | 2 276 205 |   891 480 | 3 617 266 |
-
-Видно две вещи: (1) медиана умерших почти совпадает с медианой выживших —
-распределения перекрываются, порог по токенам **не гарантирует** выживание,
-а лишь сдвигает момент; (2) 400 и 1000 очков умирают при одном расходе —
-номинал очков ёмкость аккаунта **не задаёт**. Отсюда дефолты взяты
-**консервативно**: половина медианы выживших.
+* **Расход в биллинговых токенах** (`input + output`, кэш не тарифицируется) —
+  остаётся как **телеметрия** (сколько токенов проглотил аккаунт). Решений
+  по нему больше не принимается.
+* **Проба аккаунта** (`POST {baseURL}/messages`, `max_tokens=1`) — ловит
+  «мёртвый на входе» аккаунт. Стоит ~10 токенов.
+* **Номинал клетки дня** (`signin/status`) — факт активации, не остаток.
 
 Состояние — `%LOCALAPPDATA%\\mcode-web\\points-watchdog.json` (рядом с
 состоянием лечащего): помнит, какой аккаунт и когда стоит в каждой области,
-и накопленную статистику отказов.
+и **ряды замеров остатка** (по ним считается скорость расхода).
 
 Запуск:
-    python minimax-points.py status            # расход и пороги по областям
+    python minimax-points.py status            # остаток, скорость, запас по областям
     python minimax-points.py status --json
+    python minimax-points.py balance            # остаток с панели (три состояния)
     python minimax-points.py probe p-minigen    # проба аккаунта области
-    python minimax-points.py learn              # выученная статистика отказов
-    python minimax-points.py set p-minigen 400000   # ручной порог области
+    python minimax-points.py set p-minigen 15   # запас в минутах для области
+    python minimax-points.py set-points p-minigen 150  # абсолютный запас в очках
 """
 
 from __future__ import annotations
@@ -88,42 +90,77 @@ import minigen_time as mtime  # noqa: E402
 LOCAL = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
 STATE_FILE = LOCAL / "mcode-web" / "points-watchdog.json"
 
-#: Порог по расходу (биллинговые токены) для каждого номинала очков.
-#: Взят по замерам смертей (медиана умерших — 1.219M при 1000 очках и 743k
-#: при 400): ниже медианы, но не ниже p25 — иначе аккаунт сжигается впустую.
-#: Точный выбор — за владельцем: `minimax-points.py set <область> <порог>`.
+#: Остаток известен и больше нуля.
+BALANCE_HAS = "has"
+#: Остаток известен и равен нулю — очки кончились.
+BALANCE_EMPTY = "none"
+#: Остаток узнать НЕ удалось (панель не ответила) — «не знаем», а не «ноль».
+BALANCE_UNKNOWN = "unknown"
+
+#: Порог по расходу (биллинговые токены) — **больше не решение**.
+#:
+#: ⚠️ Эти пороги были выведены из модели «очки за сутки сгорают, доступен
+#: только сегодняшний номинал 400/1000». Модель неверна (см. шапку модуля):
+#: доступен накопленный остаток до 30 суток. На таком аккаунте порог по
+#: расходу срабатывает в несколько раз раньше, чем надо ⇒ аккаунт уходит в
+#: ротацию, недожив, а пул выжигается впустую.
+#:
+#: Оставлены как **телеметрия** (сколько токенов проглотил аккаунт) и как
+#: **последний рубеж** на случай, когда панель не ответила. Решением о ротации
+#: они больше не являются.
+#:
+#: Точный выбор — за владельцем: `minimax-points.py set-budget <область> <токены>`.
 DEFAULT_BUDGET = {1000: 800_000, 400: 600_000}
 #: Номинал неизвестен (панель не ответила) — порог по умолчанию.
 FALLBACK_BUDGET = 700_000
 #: Остаток очков аккаунта — по данным сайта MiniMax. Это тот же эндпоинт,
 #: который дёргает веб-консоль MiniMax (`GET /minimax-cloud/api/v1/credit/details`):
 #: леджер дневных грантов с выданным / потраченным / остатком. Остаток =
-#: сумма `remaining_amount` по непросроченным грантам.
+#: сумма `remaining_amount` по **непросроченным** грантам.
 #:
-#: ⚠️ Очки **накапливаются**: каждый дневной грант (400 или 1000) живёт ~30 суток
-#: (проверено: `expire_at_ms - granted_at_ms` ≈ 29.8 сут на всех грантах) и
-#: остатки складываются. Поэтому «сегодняшняя клетка» из `signin/status` — это
-#: НЕ остаток: у бывшего аккаунта p-orca остаток 4779.70 при дневном гранте 400.
-#: Тратится остаток по очереди, с самых старых грантов.
-BALANCE_URL = "https://agent.minimax.io/minimax-cloud/api/v1/credit/details"
+#: ⚠️ **`page_size=100` обязателен.** Без него панель отдаёт только 20 строк
+#: при `total_count` 28 (проверено 10.12.2026) ⇒ часть грантов не попадает в
+#: сумму, и остаток оказывается занижен. Сегодня это не проявляется (прячемые
+#: строки — самые старые, уже вычерпанные в ноль), но полагаться на FIFO в
+#: этом нельзя: как только у старого гранта появится ненулевой остаток, счёт
+#: его потеряет.
+BALANCE_URL = ("https://agent.minimax.io/minimax-cloud/api/v1/credit/details"
+               "?page_size=100")
 #: Кэш остатка: панель отвечает небыстро, а лечащий ходит по областям каждые
 #: 10 с. Двух минут кэша хватает: остаток меняется медленно.
 BALANCE_TTL_SEC = 120
-#: Остаток ниже этого — аккаунт меняем.
+#: Сколько замеров остатка держим на аккаунт — по ним считается скорость
+#: расхода (очки/мин). Достаточно двух замеров, взятых в разное время.
+BALANCE_HISTORY = 8
+#: Запас перед ротацией — **в минутах работы**.
 #:
-#: ⚠️ Владелец предлагал 10 очков («когда очков станет меньше 10»). По замеру это
-#: слишком туго: один очко ≈ 837 биллинговых токенов, то есть 10 очков — это
-#: ~8 тыс. токенов запаса, а **один запрос** стоит медианой 1 178, а на хвосте
-#: (p99 по 133 657 запросам) — 206 138 токенов ≈ 246 очков, максимум — 845 тыс.
-#: ≈ 1 009 очков. При пороге 10 аккаунт умирал бы прямо посреди хода.
+#: ⚠️ Раньше порог был абсолютным числом (150 очков). На накопленном аккаунте
+#: это 1.5–1.7 минуты работы (при наблюдаемой скорости 90–103 очка/мин) —
+#: меньше, чем время реакции лечащего, ⇒ отказ 50110 приходил посреди хода.
+#: В минутах запас одинаков и для аккаунта с 400 очками, и для накопленного с
+#: тысячами: «сколько минут работы аккаунт ещё переживёт».
+RESERVE_MINUTES = 15.0
+#: Пол запаса в очках — когда скорость посчитать нечем (один замер).
+#: Это НЕ «порог 150 очков»: 150 — пол, а не решение.
+RESERVE_MIN_POINTS = 150.0
+#: Потолок запаса в очках: на быстром аккаунте 15 минут работы — это тысячи
+#: очков, и такой запас съел бы половину баланса.
+RESERVE_MAX_POINTS = 4000.0
+#: Запас не больше этой доли от наблюдавшегося пика остатка. Нужно, чтобы
+#: свежий аккаунт (400 очков) не объявлялся исчерпанным мгновенно: запас не
+#: может превысить половину того, что у аккаунта было.
+RESERVE_PEAK_FRACTION = 0.5
+#: Минимальный запас в очках — когда скорость расхода посчитать нечем (один
+#: замер остатка). Это НЕ «порог 150 очков»: 150 — пол, а не решение.
 #:
-#: **Порог выбрал владелец 27.11.2026 — 150 очков** («подмены чаще»): ≈125 тыс.
-#: биллинговых токенов запаса. Это перекрывает медиану запроса, но **уже не
-#: перекрывает хвост**: при остатке 150–246 очков один крупный запрос (p99 —
-#: 246 очков) может перечеркнуть остаток, и провайдер откажет на середине хода.
-#: Владелец выбрал это осознанно (аккаунты в пуле КАРМАНА кончаются, а живой
-#: ход важнее); для отдельной области порог меняется: `minimax-points.py set
-#: <область> <очки>`.
+#: ⚠️ **Перевод «токены ⇒ очки» удалён 10.12.2026.** Эвристика «837 токенов =
+#: 1 очко» была выведена из неверной модели суточного номинала: на накопленных
+#: грантах (у аккаунта из разбора — 15 400 очков суммарно, остаток 4353) порог
+#: по расходу срабатывал в 3.4 раза раньше нужного ⇒ аккаунт уходил в ротацию
+#: недожив, а пул выжигался впустую.
+#:
+#: Теперь решение о ротации принимает **панельный остаток** (см. `reserve_points`),
+#: а расход в биллинговых токенах остаётся **телеметрией** (`burn_since`).
 POINTS_THRESHOLD = 150.0
 #: Порог не может быть нулевым и не может превышать дефолт класса.
 MIN_BUDGET = 50_000
@@ -404,14 +441,95 @@ def remaining_points(area_dir: Path, email: str, force: bool = False) -> float:
     """Остаток очков аккаунта по данным сайта MiniMax.
 
     Возвращает сумму остатков по грантам. `None` — остаток узнать не удалось
-    (токен протух, сеть или сайт недоступны): тогда вердикт опирается на
-    расход токенов.
+    (токен протух, сеть или сайт недоступны): это **«не знаем»**, а НЕ «очки
+    кончились» (см. `verdict_for`).
+
+    ⚠️ Очки **накапливаются**: каждый дневной грант (400 или 1000) живёт ~30 суток
+    (проверено: `expire_at_ms - granted_at_ms` ≈ 29.8 сут на всех грантах) и
+    остатки складываются. Поэтому «сегодняшняя клетка» из `signin/status` — это
+    НЕ остаток: у бывшего аккаунта p-orca остаток 4779.70 при дневном гранте 400.
+    Тратится остаток по очереди, с самых старых грантов.
 
     ⚠️ Кэш на `BALANCE_TTL_SEC`: лечащий ходит по областям каждые 10 с, а
     панель отвечает небыстро.
     """
+    return read_balance(area_dir, email, force=force)["remaining"]
+
+
+def balance_state(remaining) -> str:
+    """Состояние остатка по его величине — РОВНО ТРИ.
+
+    ⚠️ Путаница «не знаем» и «ноль» стоила живого случая 10.12.2026, 16:37:
+    панель не ответила (перезапуск тоннеля), сводка напечатала «?» и объявила
+    аккаунт с тысячами очков «почти без очков» (см. `verdict_for`).
+    """
+    if remaining is None:
+        return BALANCE_UNKNOWN
+    try:
+        return BALANCE_EMPTY if float(remaining) <= 0 else BALANCE_HAS
+    except (TypeError, ValueError):
+        return BALANCE_UNKNOWN
+
+
+def balance_expiry(details: list) -> int | None:
+    """Когда истекает ближайший непотраченный грант (мс).
+
+    Срок жизни гранта — ~30 суток. Это и есть «хвост», который у аккаунта,
+    который месяц не трогали, молча исчезает.
+    """
+    best = None
+    now_ms = int(time.time() * 1000)
+    for row in details or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            left = float(row.get("remaining_amount") or 0)
+        except (TypeError, ValueError):
+            continue
+        if left <= 0:
+            continue
+        exp = int(row.get("expire_at_ms") or 0)
+        if exp <= 0 or exp <= now_ms:
+            continue
+        if best is None or exp < best:
+            best = exp
+    return best
+
+
+def balance_total(details: list, field: str) -> float:
+    """Сумма одного поля по всем грантам (выдано / потрачено)."""
+    total = 0.0
+    for row in details or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            total += float(row.get(field) or 0)
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def read_balance(area_dir: Path, email: str, force: bool = False,
+                  network: bool = True) -> dict:
+    """Прочитать остаток по панели — вместе со сроком жизни гранта и тремя состояниями.
+
+    Возвращает:
+      {
+        "state": BALANCE_HAS | BALANCE_EMPTY | BALANCE_UNKNOWN,
+        "remaining": float | None,       # None только при BALANCE_UNKNOWN
+        "grants": int,                   # сколько грантов пришло
+        "expires_at_ms": int | None,     # когда истекает ближайший непустой грант
+        "total_granted": float,          # всего выдано по панели
+        "total_consumed": float,         # всего потрачено по панели
+      }
+
+    ⚠️ `page_size=100` в `BALANCE_URL` обязателен: без него панель отдаёт 20
+    строк при `total_count` 28, и часть грантов в сумму не попадает.
+    """
+    empty = {"state": BALANCE_UNKNOWN, "remaining": None, "grants": 0,
+             "expires_at_ms": None, "total_granted": 0.0, "total_consumed": 0.0}
     if not email:
-        return None
+        return empty
     state = load_state()
     cache = (state.get("areas") or {}).get("balance")
     cache = cache if isinstance(cache, dict) else {}
@@ -421,10 +539,21 @@ def remaining_points(area_dir: Path, email: str, force: bool = False) -> float:
             and cached.get("email") == email
             and now - float(cached.get("at") or 0) < BALANCE_TTL_SEC):
         value = cached.get("remaining")
-        return float(value) if value is not None else None
+        return {"state": balance_state(value),
+                "remaining": float(value) if value is not None else None,
+                "grants": int(cached.get("grants") or 0),
+                "expires_at_ms": cached.get("expires_at_ms"),
+                "total_granted": float(cached.get("total_granted") or 0),
+                "total_consumed": float(cached.get("total_consumed") or 0)}
+    if not network:
+        # ⚠️ Горячий путь лечащего (раз в 10 с на область) в панель не ходит:
+        # ответ небыстрый, и запрос встал бы в очередь всем областям. Без свежего
+        # замера остаток НЕИЗВЕСТЕН — это «не знаем», а не «очки кончились»
+        # (см. `verdict_for`).
+        return empty
     token = (store_record(area_dir) or {}).get("accessToken") or ""
     if not token:
-        return None
+        return empty
     req = urllib.request.Request(
         BALANCE_URL, method="GET",
         headers={"Accept": "application/json", "Authorization": "Bearer " + token})
@@ -432,10 +561,10 @@ def remaining_points(area_dir: Path, email: str, force: bool = False) -> float:
         with _opener().open(req, timeout=20) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
     except Exception:  # noqa: BLE001
-        return None
+        return empty
     details = payload.get("details")
     if not isinstance(details, list):
-        return None
+        return empty
     total = 0.0
     for row in details:
         if not isinstance(row, dict):
@@ -444,27 +573,126 @@ def remaining_points(area_dir: Path, email: str, force: bool = False) -> float:
             total += float(row.get("remaining_amount") or 0)
         except (TypeError, ValueError):
             continue
+    expiry = balance_expiry(details)
+    granted = balance_total(details, "granted_amount")
+    consumed = balance_total(details, "consumed_amount")
     areas = state.setdefault("areas", {})
     cache = areas.get("balance")
     cache = cache if isinstance(cache, dict) else {}
     cache[email] = {"remaining": total, "at": now, "email": email,
-                    "grants": len(details)}
+                    "grants": len(details),
+                    "state": balance_state(total),
+                    "expires_at_ms": expiry,
+                    "total_granted": granted,
+                    "total_consumed": consumed}
     areas["balance"] = cache
     save_state(state)
-    return total
+    # Замер остатка — по нему считается скорость расхода (см. `burn_rate`).
+    remember_balance(email, total)
+    return {"state": balance_state(total), "remaining": total,
+            "grants": len(details), "expires_at_ms": expiry,
+            "total_granted": granted, "total_consumed": consumed}
 
 
-# ─────────────────────────────────────────────────────────────── порог
+def balance_history(email: str) -> list:
+    """Ряд замеров остатка по аккаунту: [(ts, remaining), …].
+
+    По нему считается **скорость расхода очков** — панельная, без перевода
+    «токены ⇒ очки». Нужен, чтобы перевести запас «в очках» в «в минутах
+    работы»: абсолютное число очков не значит ничего (у накопленного аккаунта
+    их тысячи, у свежего — 400).
+    """
+    state = load_state()
+    cache = (state.get("areas") or {}).get("balance_history")
+    cache = cache if isinstance(cache, dict) else {}
+    rows = cache.get(email)
+    return rows if isinstance(rows, list) else []
+
+
+def remember_balance(email: str, remaining: float) -> None:
+    """Запомнить замер остатка (для скорости расхода)."""
+    if not email or remaining is None:
+        return
+    state = load_state()
+    areas = state.setdefault("areas", {})
+    cache = areas.get("balance_history")
+    cache = cache if isinstance(cache, dict) else {}
+    rows = cache.get(email)
+    rows = list(rows) if isinstance(rows, list) else []
+    rows.append([time.time(), float(remaining)])
+    if len(rows) > BALANCE_HISTORY:
+        rows = rows[-BALANCE_HISTORY:]
+    cache[email] = rows
+    areas["balance_history"] = cache
+    save_state(state)
+
+
+def burn_rate(email: str) -> float | None:
+    """Скорость расхода очков (очки/мин) — по ряду замеров остатка.
+
+    ⚠️ Только панельные данные: никакого перевода «токены ⇒ очки». Пока замеров
+    мало, скорость неизвестна (`None`) — и это «не знаем», а не «нулевая
+    скорость».
+    """
+    rows = balance_history(email)
+    if len(rows) < 2:
+        return None
+    first, last = rows[0], rows[-1]
+    try:
+        dt = float(last[0]) - float(first[0])
+        drop = float(first[1]) - float(last[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt <= 0:
+        return None
+    if drop < 0:
+        # Остаток ВЫРОС (набежал новый дневной бонус) ⇒ за окно расхода не
+        # видно: скорость неизвестна, а не отрицательная.
+        return None
+    return drop / (dt / 60.0)
+
+
+def reserve_points(email: str, remaining=None) -> float:
+    """Запас очков, ниже которого аккаунт считаем исчерпанным.
+
+    Считается из **панельного** остатка: скорость расхода (очки/мин, по ряду
+    замеров) × RESERVE_MINUTES. Так запас одинаково работает и для свежего
+    аккаунта (400 очков), и для накопленного (тысячи): «сколько минут работы
+    аккаунт ещё переживёт».
+
+    ⚠️ Запас не может превысить половину наблюдавшегося пика остатка: иначе
+    свежий аккаунт (400 очков) объявлялся бы исчерпанным мгновенно.
+    """
+    rate = burn_rate(email)
+    if not rate or rate <= 0:
+        return RESERVE_MIN_POINTS
+    value = rate * RESERVE_MINUTES
+    value = max(RESERVE_MIN_POINTS, min(RESERVE_MAX_POINTS, value))
+    if remaining is not None:
+        peak = 0.0
+        for row in balance_history(email):
+            if not isinstance(row, (list, tuple)) or len(row) < 2:
+                continue
+            try:
+                peak = max(peak, float(row[1]))
+            except (TypeError, ValueError):
+                continue
+        if peak > 0:
+            value = min(value, max(RESERVE_MIN_POINTS, peak * RESERVE_PEAK_FRACTION))
+    return value
+
+
+
+# ─────────────────────────────────────────── история отказов (не решение)
 
 def budget_for(points: int, deaths: list = None) -> int:
     """Порог расхода для аккаунта с номиналом `points` очков.
 
-    База — дефолт класса (половина медианы выживших). Если накоплена своя
-    статистика отказов по этому классу, порог **понижается** до p25 отказов:
-    значит по факту аккаунты этого класса умирают раньше дефолта.
-
-    Отказы с 1–2 запросами в статистику не идут: это «мёртвый на входе»
-    аккаунт (очки кончились до нас), его ловит проба, а не порог.
+    ⚠️ **Больше не решение.** Оставлено для команды `minimax-points.py learn`
+    (история отказов) и для команды `set-budget`. Ротацию определяет
+    **панельный остаток** (см. `reserve_points`), а не перевод расхода токенов
+    в очки: такой перевод выведен из неверной модели
+    суточного номинала и на накопленных грантах выжигает пул впустую.
     """
     base = DEFAULT_BUDGET.get(int(points or 0), FALLBACK_BUDGET)
     rows = [d for d in (deaths or [])
@@ -479,7 +707,7 @@ def budget_for(points: int, deaths: list = None) -> int:
 
 
 def learn_death(email: str, points: int, burn: int, requests: int) -> None:
-    """Запомнить расход аккаунта в момент отказа по очкам."""
+    """Запомнить расход аккаунта в момент отказа по очкам (история, не решение)."""
     if not email:
         return
     state = load_state()
@@ -493,10 +721,7 @@ def learn_death(email: str, points: int, burn: int, requests: int) -> None:
 
 
 def learn_current(area_dir: Path, slug: str = "") -> dict:
-    """Запомнить расход ТЕКУЩЕГО аккаунта как «отказ по очкам».
-
-    Вызывается, когда лечащий увидел отказ 50110: порог должен учиться на
-    своих данных, а не на чужой медиане.
+    """Запомнить расход ТЕКУЩЕГО аккаунта как «отказ по очкам» (история).
 
     ⚠️ Повторно за тот же отказ не пишем: диагностика ходит каждые 10 с, и без
     этого накопление ушло бы в тысячу одинаковых записей.
@@ -520,6 +745,7 @@ def learn_current(area_dir: Path, slug: str = "") -> dict:
     return {"email": email, "points": points,
             "burn": int(burn.get("billable") or 0),
             "requests": int(burn.get("requests") or 0)}
+
 
 
 # ──────────────────────────────────────────────────────────────── проба
@@ -626,28 +852,42 @@ def probe(area_dir: Path, timeout: int = 30) -> tuple:
 
 # ─────────────────────────────────────────────────────────── сводка
 
-def verdict_for(remaining, threshold: float, billable: int, budget: int,
-                idle: bool, points: int = 0) -> tuple:
+def verdict_for(balance: dict, reserve: float, billable: int = 0,
+                idle: bool = False) -> tuple:
     """Вердикт по аккаунту: (вердикт, пояснение).
 
-    Порядок:
-    1. **Остаток очков известен** — он с сайта MiniMax и он точен:
-       ниже порога ⇒ аккаунт меняем, выше ⇒ живой (расход тут ни при чём:
-       у аккаунта может быть накоплено до 4 800 очков);
-    2. остаток узнать не удалось ⇒ запасная эвристика «расход токенов»;
-    3. область простаивает ⇒ не трогаем (очки не растут).
+    ⚠️ **Три состояния остатка различаются явно** (`balance_state`):
+    1. **остаток известен** (панель ответила):
+       - остаток ≤ запаса ⇒ «почти без очков» ⇒ аккаунт меняем;
+       - остаток > запаса ⇒ «жив» (расход токенов тут ни при чём: у аккаунта
+         может быть накоплено до 10 000 очков);
+    2. **остатка нет** (панель ответила, остаток = 0) ⇒ «почти без очков»;
+    3. **остаток НЕИЗВЕСТЕН** (панель не ответила) ⇒ «не знаем» — это **не**
+       повод объявлять аккаунт умирающим.
+
+    ⚠️ Живой случай 10.12.2026, 16:37: панель не ответила из-за перезапуска
+    тоннеля, сводка упала на эвристику «расход токенов» и объявила живой
+    аккаунт с тысячами очков «почти без очков». Теперь «не знаем» ⇒ «не знаем».
     """
-    if remaining is not None and remaining <= threshold:
-        return "почти без очков", "осталось %s очков (порог %s)" % (remaining, threshold)
-    if remaining is not None:
-        return "жив", "осталось %s очков, расход %s" % (remaining, billable)
-    if idle:
-        return "простаивает", "последний запрос давно — расход не растёт"
-    if billable >= budget:
-        return "почти без очков", (
-            "расход %s при пороге %s (номинал %s очков, остаток узнать не удалось)" % (
-                billable, budget, points or "?"))
-    return "жив", "расход %s из %s (номинал %s очков)" % (billable, budget, points or "?")
+    state = str(balance.get("state") or BALANCE_UNKNOWN)
+    remaining = balance.get("remaining")
+    if state == BALANCE_EMPTY:
+        return "почти без очков", "панель: остаток 0 — очки кончились"
+    if state == BALANCE_UNKNOWN or remaining is None:
+        if idle:
+            return "простаивает", "последний запрос давно — расход не растёт"
+        return "не знаем", (
+            "панель не ответила — остаток неизвестен (это НЕ «умер»); "
+            "решает факт отказа 50110")
+    try:
+        left = float(remaining)
+    except (TypeError, ValueError):
+        return "не знаем", "остаток нечитаем — панель ответила странно"
+    if left <= reserve:
+        return "почти без очков", "осталось %s очков (запас %s)" % (left, reserve)
+    return "жив", "осталось %s очков, запас %s, расход %s токенов" % (
+        left, reserve, billable)
+
 
 
 def usage(area_dir: Path, slug: str = "", force: bool = False, network: bool = True) -> dict:
@@ -657,7 +897,8 @@ def usage(area_dir: Path, slug: str = "", force: bool = False, network: bool = T
     generation = rec.get("generation")
     out = {"slug": slug or area_dir.name, "email": email, "generation": generation,
            "installed_at": 0, "billable": 0, "requests": 0, "cache": 0, "last_ms": 0,
-           "points": 0, "budget": 0, "remaining": None, "threshold": POINTS_THRESHOLD,
+           "points": 0, "budget": 0, "remaining": None, "threshold": None,
+           "balance_state": BALANCE_UNKNOWN, "expires_at_ms": None,
            "verdict": "нет данных", "why": ""}
     if not email:
         out["why"] = "в области нет записи входа"
@@ -679,9 +920,10 @@ def usage(area_dir: Path, slug: str = "", force: bool = False, network: bool = T
     manual = int(((state.get("areas") or {}).get(out["slug"]) or {}).get("budget") or 0)
     budget = manual or budget_for(points, state.get("deaths") or [])
     out["budget"] = budget
-    # Порог по остатку очков — свой на область (владелец может менять).
-    threshold = float(((state.get("areas") or {}).get(out["slug"]) or {})
-                      .get("pointsThreshold") or POINTS_THRESHOLD)
+    # Запас очков: по умолчанию — из скорости расхода (панель) × минуты.
+    # Владелец может задать абсолютный запас для области.
+    override = ((state.get("areas") or {}).get(out["slug"]) or {}).get("pointsThreshold")
+    threshold = float(override) if override else None
     out["threshold"] = threshold
     # ⚠️ Простаивающую область подменять незачем: очки не растут, а аккаунт
     # сгорит зря. Меняем только область, которая сейчас работает.
@@ -689,12 +931,21 @@ def usage(area_dir: Path, slug: str = "", force: bool = False, network: bool = T
     idle = bool(last_ms and (time.time() * 1000 - last_ms) > IDLE_GAP_SEC * 1000)
     if not last_ms:
         idle = True
-    # Остаток очков — по данным сайта MiniMax. Это точнее расхода: остаток
-    # видим прямо, а расход — эвристика (номинал очков ёмкость не задаёт).
-    remaining = remaining_points(area_dir, email, force=force)
+    # Остаток очков — по данным сайта MiniMax: единственный источник правды.
+    # `network=False` (горячий путь лечащего) ⇒ берём только кэш: нет свежего
+    # замера — остаток неизвестен, а это «не знаем», а не «почти без очков».
+    balance = read_balance(area_dir, email, force=force, network=network)
+    remaining = balance.get("remaining")
     out["remaining"] = remaining
+    out["balance_state"] = balance.get("state")
+    # Запас: из скорости расхода (панель) × RESERVE_MINUTES, либо заданный
+    # владельцем для области.
+    reserve = threshold if threshold else reserve_points(email, remaining)
+    out["threshold"] = reserve
+    out["expires_at_ms"] = balance.get("expires_at_ms")
     out["verdict"], out["why"] = verdict_for(
-        remaining, threshold, out["billable"], budget, idle, points)
+        {"state": balance.get("state"), "remaining": remaining},
+        reserve, out["billable"], idle)
     return out
 
 

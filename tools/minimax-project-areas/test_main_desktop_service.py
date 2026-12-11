@@ -219,27 +219,21 @@ class _FakeSwitch:
         return int(cell.get("status") or 0) == 3
 
 
-def test_account_extended_before_rotation():
-    """Продление аккаунта (claim) — раньше, чем новый аккаунт из пула."""
-    area = {"slug": "main", "title": core.MAIN_TITLE, "dir": core.MAIN_DIR}
-    # Продление обязано быть чистой функцией состояния: отказ снимается.
-    autheal._state.setdefault("failure", {})["main"] = {"at": 1, "why": "отказ по очкам"}
-    ok = autheal.extend_account(_FakeSwitch(claim_code=1), area)
-    assert ok is True, "аккаунт с забранным бонусом должен продлеваться"
-    assert "main" not in (autheal._state.get("failure") or {}), "отказ снят"
-    autheal._state.setdefault("failure", {}).pop("main", None)
+def test_no_account_extension_in_healer():
+    """Продлений в лечащем нет: аккаунт умирает сам, баланс исчерпан.
 
-
-def test_not_extended_when_bonus_already_taken():
-    """Код 2 («уже получено сегодня») ⇒ очки НЕ начислены ⇒ продления нет.
-
-    ⚠️ Живой случай 08.12.2026: claim идемпотентен по суткам, а проверка
-    «продлён» смотрела на номинал клетки (400/1000) ⇒ аккаунт с нулевым
-    остатком считался продлённым, и полная версия новый аккаунт не брала.
+    ⚠️ Решение владельца 10.12.2026: путь продления через `signin/claim` удалён.
+    Живой счёт: 156 вызовов claim, 0 удачных продлений (claim код 2 = «уже
+    получено сегодня», очки не начислялись) ⇒ путь только жёг время.
     """
-    area = {"slug": "main", "title": core.MAIN_TITLE, "dir": core.MAIN_DIR}
-    ok = autheal.extend_account(_FakeSwitch(claim_code=2), area)
-    assert ok is False, "бонус уже забран ⇒ продления нет"
+    assert not hasattr(autheal, "extend_account"), \
+        "продление аккаунта должно быть удалено из лечащего"
+    assert not hasattr(autheal, "_main_extended"), \
+        "проверка «продлён по номиналу клетки» должна быть удалена"
+    source = (HERE / "minimax-autheal.py").read_text(encoding="utf-8")
+    assert "extend_account(" not in source, \
+        "в рабочем пути лечащего не должно быть вызовов продления"
+    assert "ПОЧТИ БЕЗ ОЧКОВ" in source, "вердикт T4 должен остаться"
 
 
 def test_journal_is_temporary():

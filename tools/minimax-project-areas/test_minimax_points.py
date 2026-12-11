@@ -86,14 +86,14 @@ def main() -> int:
           "500 — неизвестно, очки не трогаем")
     check(mp.classify_response(200, "") != "exhausted", "живой ответ не должен быть отказом")
 
-    print("2) порог по расходу")
+    print("2) порог по расходу — история, НЕ решение")
     check(mp.budget_for(1000, []) == mp.DEFAULT_BUDGET[1000],
           "дефолт для 1000 очков не взят")
     check(mp.budget_for(400, []) == mp.DEFAULT_BUDGET[400],
           "дефолт для 400 очков не взят")
     check(mp.budget_for(0, []) == mp.FALLBACK_BUDGET,
           "без номинала — запасной порог")
-    # своя статистика отказов порог понижает
+    # своя статистика отказов порог понижает (история остаётся на месте)
     deaths = [{"points": 1000, "burn": 300_000, "requests": 40},
               {"points": 1000, "burn": 400_000, "requests": 60},
               {"points": 1000, "burn": 500_000, "requests": 80}]
@@ -137,27 +137,84 @@ def main() -> int:
     check(abs(start - ref.timestamp()) < 120,
           "окно не совпадает с сегодняшним сбросом (получено %s)" % datetime.datetime.fromtimestamp(start))
 
-    print("5) вердикт по остатку очков (данные сайта MiniMax)")
-    v, why = mp.verdict_for(50.0, mp.POINTS_THRESHOLD, 0, 800000, False)
-    check(v == "почти без очков", "остаток ниже порога должен давать подмену (получено %s)" % v)
+    print("5) вердикт по ОСТАТКУ ОЧКОВ с панели (три состояния)")
+    has = {"state": mp.BALANCE_HAS, "remaining": 50.0}
+    v, why = mp.verdict_for(has, mp.POINTS_THRESHOLD, 0, False)
+    check(v == "почти без очков", "остаток ниже запаса должен давать подмену (получено %s)" % v)
     check("осталось" in why, "пояснение должно называть остаток")
-    v2, _ = mp.verdict_for(5000.0, mp.POINTS_THRESHOLD, 3000000, 800000, False)
+    big = {"state": mp.BALANCE_HAS, "remaining": 5000.0}
+    v2, _ = mp.verdict_for(big, mp.POINTS_THRESHOLD, 3000000, False)
     check(v2 == "жив",
           "большой остаток при большом расходе — аккаунт живой (получено %s)" % v2)
-    v3, _ = mp.verdict_for(None, mp.POINTS_THRESHOLD, 900000, 800000, False, 1000)
-    check(v3 == "почти без очков",
-          "без остатка работает запасная эвристика по расходу (получено %s)" % v3)
-    v4, _ = mp.verdict_for(None, mp.POINTS_THRESHOLD, 1000, 800000, True)
+    # ⚠️ «Не знаем» (панель не ответила) — это НЕ «почти без очков»:
+    # живой случай 10.12.2026, 16:37 — аккаунт с тысячами очков был помечен
+    # умирающим из-за неответа панели.
+    unknown = {"state": mp.BALANCE_UNKNOWN, "remaining": None}
+    v3, why3 = mp.verdict_for(unknown, mp.POINTS_THRESHOLD, 900000, False)
+    check(v3 == "не знаем",
+          "без остатка ⇒ «не знаем», а не «почти без очков» (получено %s)" % v3)
+    check("НЕ" in why3 or "не" in why3.lower(),
+          "пояснение должно сказать, что это не смерть")
+    v4, _ = mp.verdict_for(unknown, mp.POINTS_THRESHOLD, 1000, True)
     check(v4 == "простаивает", "простаивающая область не трогается (получено %s)" % v4)
-    check(mp.POINTS_THRESHOLD == 150,
-          "порог по очкам — решение владельца (27.11.2026): 150 очков, а не %s"
-          % mp.POINTS_THRESHOLD)
-    check(mp.POINTS_THRESHOLD > 10,
-          "порог по очкам не может быть тугим: при 10 аккаунт умирал бы посреди хода")
+    # Остаток = 0 (панель ответила) ⇒ исчерпан.
+    empty = {"state": mp.BALANCE_EMPTY, "remaining": 0.0}
+    v5, _ = mp.verdict_for(empty, mp.POINTS_THRESHOLD, 0, False)
+    check(v5 == "почти без очков", "нулевой остаток ⇒ подмена (получено %s)" % v5)
+    # Три состояния различаются явно.
+    check(mp.balance_state(None) == mp.BALANCE_UNKNOWN, "None ⇒ «не знаем»")
+    check(mp.balance_state(0.0) == mp.BALANCE_EMPTY, "ноль ⇒ «остатка нет»")
+    check(mp.balance_state(5.0) == mp.BALANCE_HAS, "пять ⇒ «остаток есть»")
+    check(mp.BALANCE_UNKNOWN != mp.BALANCE_EMPTY,
+          "«не знаем» и «остатка нет» — разные состояния")
+    # Запас — в минутах работы, а не абсолютные 150 очков.
+    check(mp.RESERVE_MINUTES > 0, "запас должен быть задан в минутах")
+    check(mp.RESERVE_MIN_POINTS >= 100,
+          "пол запаса должен быть не меньше сотни очков")
+    check(mp.RESERVE_MAX_POINTS > mp.RESERVE_MIN_POINTS,
+          "потолок запаса должен быть выше пола")
     src_points = (HERE / "minimax-points.py").read_text(encoding="utf-8")
     check("credit/details" in src_points,
           "остаток должен читаться с сайта MiniMax (credit/details)")
     check("remaining_points" in src_points, "функция чтения остатка не найдена")
+    check("page_size=100" in src_points,
+          "чтение леджера обязано брать ВСЕ гранты (page_size=100), а не первые 20")
+    check("837 биллинговых токенов" not in src_points,
+          "эвристика «837 токенов = 1 очко» не должна оставаться в живом коде")
+    check("billable >= budget" not in src_points,
+          "решение не должно опираться на перевод расхода токенов в очки")
+
+    print("5a) запас считается из скорости расхода по панели")
+    # Ряд замеров: 5000 → 3500 за 10 минут = 150 очков/мин.
+    tmp_state = pathlib.Path(tempfile.mkdtemp()) / "points-watchdog.json"
+    saved_state = mp.STATE_FILE
+    try:
+        mp.STATE_FILE = tmp_state
+        mp.save_state({"areas": {"balance_history": {
+            "acc@test": [[1000.0, 5000.0], [1600.0, 3500.0]]}}})
+        rate = mp.burn_rate("acc@test")
+        check(rate is not None and abs(rate - 150.0) < 0.01,
+              "скорость расхода должна считаться по панели (получено %s)" % rate)
+        # Запас = скорость × минуты ⇒ 150 × 15 = 2250 очков.
+        reserve = mp.reserve_points("acc@test", 3500.0)
+        check(abs(reserve - 150.0 * mp.RESERVE_MINUTES) < 1.0,
+              "запас должен быть пропорционален скорости расхода (получено %s)" % reserve)
+        check(reserve > mp.RESERVE_MIN_POINTS,
+              "запас при известной скорости должен быть больше пола (получено %s)" % reserve)
+        # Свежий аккаунт (пик 400) ⇒ запас не больше половины пика.
+        mp.save_state({"areas": {"balance_history": {
+            "fresh@test": [[1000.0, 400.0], [1600.0, 300.0]]}}})
+        fresh_reserve = mp.reserve_points("fresh@test", 300.0)
+        check(fresh_reserve <= 400.0 * mp.RESERVE_PEAK_FRACTION + 1.0,
+              "свежий аккаунт не должен объявляться исчерпанным мгновенно "
+              "(получено %s)" % fresh_reserve)
+        # Остаток вырос (набежал новый дневной бонус) ⇒ скорость неизвестна.
+        mp.save_state({"areas": {"balance_history": {
+            "acc@test": [[1000.0, 300.0], [1600.0, 700.0]]}}})
+        check(mp.burn_rate("acc@test") is None,
+              "выросший остаток ⇒ скорость неизвестна, а не отрицательная")
+    finally:
+        mp.STATE_FILE = saved_state
 
     print("6) лечащий: вердикт T4 и проба аккаунта на месте")
     source = (HERE / "minimax-autheal.py").read_text(encoding="utf-8")
@@ -170,6 +227,46 @@ def main() -> int:
     check("points_learn(" in source, "лечащий не учит порог на своих отказах")
     probe_call = source.count("points_probe(area[\"dir\"])")
     check(probe_call >= 1, "проба аккаунта не стоит в пути получения аккаунта")
+    # ⚠️ Продлений в рабочем пути нет (решение владельца 10.12.2026).
+    check("extend_account(" not in source,
+          "продления аккаунта должны быть убраны из рабочего пути лечащего")
+    check("продлить" not in source,
+          "в лечащем не должно остаться слов о продлении аккаунта")
+
+    print("5b) горячий путь не ходит в панель: «не знаем» ⇒ не ротация")
+    tmp_state2 = pathlib.Path(tempfile.mkdtemp()) / "points-watchdog-2.json"
+    saved_state2 = mp.STATE_FILE
+    try:
+        mp.STATE_FILE = tmp_state2
+        fresh_row = {"remaining": 1200.0, "at": time.time(), "email": "acc@test",
+                     "grants": 3, "expires_at_ms": 0,
+                     "total_granted": 3000.0, "total_consumed": 1800.0}
+        mp.save_state({"areas": {"balance": {"acc@test": dict(fresh_row)}}})
+        fresh = mp.read_balance(pathlib.Path(tempfile.gettempdir()), "acc@test", network=False)
+        check(fresh.get("state") == mp.BALANCE_HAS,
+              "свежий кэш без сети ⇒ остаток известен (получено %s)" % fresh.get("state"))
+        check(abs(float(fresh.get("remaining")) - 1200.0) < 0.01,
+              "остаток из кэша должен отдаваться как есть")
+        stale_row = dict(fresh_row)
+        stale_row["at"] = time.time() - 10_000
+        mp.save_state({"areas": {"balance": {"acc@test": stale_row}}})
+        stale = mp.read_balance(pathlib.Path(tempfile.gettempdir()), "acc@test", network=False)
+        check(stale.get("state") == mp.BALANCE_UNKNOWN,
+              "протухший кэш без сети ⇒ «не знаем» (получено %s)" % stale.get("state"))
+        check(stale.get("remaining") is None,
+              "протухший кэш без сети ⇒ остаток неизвестен, а не ноль")
+        mp.save_state({"areas": {}})
+        absent = mp.read_balance(pathlib.Path(tempfile.gettempdir()), "acc@test", network=False)
+        check(absent.get("state") == mp.BALANCE_UNKNOWN,
+              "без кэша и без сети ⇒ «не знаем» (получено %s)" % absent.get("state"))
+    finally:
+        mp.STATE_FILE = saved_state2
+    check("network=network" in src_points,
+          "usage() должен уважать network: горячий путь лечащего не ходит в панель")
+    check("refresh_balances(" in source,
+          "лечащий должен обновлять кэш остатка отдельным медленным проходом")
+    check("BALANCE_REFRESH_SEC" in source,
+          "у лечащего должен быть интервал обновления кэша остатка")
 
     print("7) watchdog не ломает лечащего без сети")
     check(mp.classify_response(0, "") == "unknown",
