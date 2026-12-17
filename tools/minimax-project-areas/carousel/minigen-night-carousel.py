@@ -344,8 +344,13 @@ def worker_alive() -> bool:
           "$_.CommandLine -notlike '*--watch*' -and "
           "$_.ProcessId -ne %d } | Measure-Object).Count" % os.getpid())
     try:
+        # ⚠️ CREATE_NO_WINDOW обязателен: карусель идёт **без консоли**, а
+        # дочерний powershell без этого флага получает свою ⇒ на экране
+        # мигает окно, которое тут же закрывается (жалоба владельца 08.12).
         proc = core.subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                                   capture_output=True, text=True, timeout=90)
+                                   capture_output=True, text=True, timeout=90,
+                                   creationflags=getattr(core.subprocess,
+                                                        "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001
         return True
     for line in (proc.stdout or "").splitlines():
