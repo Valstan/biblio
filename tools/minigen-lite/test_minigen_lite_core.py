@@ -365,6 +365,43 @@ class TestAcquire(CoreCase):
         self.assertFalse(ok)
         self.assertIn("пул", why.lower())
 
+    def test_account_source_is_karman_not_local_pool(self) -> None:
+        """⚠️ Источник аккаунтов lite — **КАРМАН**, а не локальный пул.
+
+        Решение владельца 17.12.2026: КАРМАН — единый пул MiniMax, локальный
+        пул — источник **подачи** в Карман (`minimax_karman_feed.py`), а
+        забирает из Кармана — lite. Заводим «живой» локальный пул и проверяем,
+        что клиент его игнорирует: если в ядре снова появится «локальный пул —
+        первый источник», приёмка это поймает.
+        """
+        pool_dir = Path(self.tmp.name) / "локальный-пул"
+        pool_dir.mkdir()
+        card = pool_dir / "0102.json"
+        card.write_text(json.dumps({
+            "account_id": "0102@example.invalid", "email": "0102@example.invalid",
+            "access_token": "acc-local", "refresh_token": "ref-local",
+            "status": "active", "credits_remaining": "100,0",
+            "busy": False, "busy_until": "", "busy_by": "",
+        }, ensure_ascii=False), encoding="utf-8")
+        old = os.environ.get("MINIMAX_LOCAL_POOL")
+        os.environ["MINIMAX_LOCAL_POOL"] = str(pool_dir)
+        try:
+            self.switch.karman_payload = self._good_payload()
+            ok, why, account = self.core.acquire()
+        finally:
+            if old is None:
+                os.environ.pop("MINIMAX_LOCAL_POOL", None)
+            else:
+                os.environ["MINIMAX_LOCAL_POOL"] = old
+        self.assertTrue(ok, why)
+        self.assertEqual(account["access"], "acc-1",
+                         "аккаунт берём из Кармана, а не из локального пула")
+        self.assertGreaterEqual(self.switch.karman_calls, 1,
+                                "клиент обязан спросить Карман")
+        data = json.loads(card.read_text(encoding="utf-8"))
+        self.assertFalse(data.get("busy"),
+                         "карточка локального пула lite не занимает")
+
 
 # ───────────────────────────────────────────────────────────── применение
 
