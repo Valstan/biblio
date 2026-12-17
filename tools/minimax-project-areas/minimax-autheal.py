@@ -849,7 +849,7 @@ def healable_areas() -> list:
             if a["autoheal"] and a["dir"].is_dir() and a["dir"].name in running]
 
 
-def last_install_ts(area_dir: Path) -> int:
+def last_install_ts(area_dir: Path, slug: str = "") -> int:
     """Когда в область посажен ТЕКУЩИЙ аккаунт (profile.json, updated_at).
 
     ⚠️ `profile.json` переписывает **сам десктоп** при каждом входе (примерно
@@ -866,8 +866,20 @@ def last_install_ts(area_dir: Path) -> int:
         prof = int(datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S").timestamp() * 1000) if ts else 0
     except (OSError, ValueError, KeyError, TypeError):
         prof = 0
-    slug = area_dir.name.replace("p-", "")
-    known = (_state.get("install") or {}).get(slug) or {}
+    # ⚠️ Ключ состояния установки — **слаг области** (`renew` пишет
+    # `_state["install"][slug]`), а не имя каталога. У главного десктопа
+    # каталог называется `.minimax`, а слаг — `main` (он вне AREAS_ROOT) ⇒ по
+    # имени каталога ключ не совпадал, якорь установки оставался нулевым, и
+    # отказы по очкам из прошлых суток держали область на вердикте «ОТКАЗ ПО
+    # ОЧКАМ» даже после успешной смены аккаунта (живой случай 06.12.2026).
+    known = {}
+    for key in (slug, area_dir.name.replace("p-", "")):
+        if not key:
+            continue
+        found = (_state.get("install") or {}).get(key) or {}
+        if found:
+            known = found
+            break
     gen = store_generation(area_dir)
     if known and gen and int(known.get("generation") or 0) == int(gen):
         return min(int(known.get("at") or 0) or prof, prof or int(known.get("at") or 0))
@@ -1221,7 +1233,7 @@ def account_anchor(area: dict) -> int:
     одной области), отказом по очкам считаться не должны — иначе лечащий
     переключает аккаунт по кругу, не давая очкам израсходоваться.
     """
-    inst = last_install_ts(area["dir"])
+    inst = last_install_ts(area["dir"], area.get("slug") or "")
     act = int(_state["activated"].get(area["slug"], 0) or 0)
     return max(inst, act)
 
