@@ -143,6 +143,11 @@ def prepare(mod, root: pathlib.Path):
     mod.AREAS_ROOT = root
     mod.panel = lambda token: (200, OK_PAYLOAD)
     mod.running_areas = lambda: set()
+    # ⚠️ Главный десктоп — **тоже временный**: иначе приёмка видит живой
+    # каталог машины (`~\.minimax`) и ведёт себя как на боевой машине, а не
+    # как в приёмке (живой случай 06.12.2026: «аккаунт взят из .minimax» —
+    # донором оказался настоящий главный десктоп владельца).
+    mod.MAIN_DIR = root / ".minimax"
 
 
 def main() -> int:
@@ -237,6 +242,19 @@ def main() -> int:
               "взяли аккаунт у области, чей рантайм не прочитался: %s" % why)
         check(get_record(mod, donor).get("accessToken") == "access-donor",
               "донор с нечитаемым рантаймом потерял вход")
+
+    # ── 4-б. главный десктоп (окно владельца) донором не бывает ──
+    with temp_root() as tmp:
+        root = pathlib.Path(tmp)
+        prepare(mod, root)
+        target = make_area(root, "p-target")
+        main_dir = make_area(root, ".minimax")
+        put_record(mod, target, "access-target", "stub-refresh", epoch="epoch-target")
+        put_record(mod, main_dir, "access-main", "stub-main-refresh")
+        ok, why = mod.rotate_from_donor(target)
+        check(not ok, "взяли аккаунт у главного десктопа (окно владельца): %s" % why)
+        check(get_record(mod, main_dir).get("accessToken") == "access-main",
+              "главный десктоп потерял свой вход")
 
     # ── 5. донора нет ⇒ честный отказ ──
     with temp_root() as tmp:
