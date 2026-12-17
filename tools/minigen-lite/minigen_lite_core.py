@@ -1101,6 +1101,18 @@ class LiteCore:
             sw = self.switch
         except Exception as exc:  # noqa: BLE001
             return False, "механика входа недоступна: %s" % exc, {}
+
+        # ── КАРМАН — единственный источник аккаунтов ───────────────────────
+        # ⚠️ **Решение владельца (17.12.2026):** аккаунты lite берутся **из
+        # КАРМАНА** — это единый пул MiniMax. Локальный пул на машине — **не**
+        # источник для lite: он сам наполняет Карман (подача карточек через
+        # `POST /api/minimax/accounts/intake`, скрипт `minimax_karman_feed.py`),
+        # а забирает из Кармана — lite. Правило «локальный пул — первый
+        # источник» (было в живой копии lite с 14.12.2026, пока сайт Кармана
+        # был недоступен) отменено.
+        #
+        # ⚠️ Если Карман недоступен (сеть) — честно говорим об этом; в локальный
+        # пул **не ходим**: источник один.
         project, target = self.karman_target()
         for attempt in range(1, MAX_PULL_TRIES + 1):
             status, payload = sw.karman_available(project, target)
