@@ -264,7 +264,14 @@ LEASES_FILE = "minigen-lite-leases.json"
 #: отвечает на 443). Без предохранителя клиент тратил бы на каждую попытку
 #: полминуты таймаута. Пока КАРМАН жив, этот путь вообще не используется:
 #: аккаунты берём из Кармана по кругу (правило владельца 17.12.2026).
-KARMAN_BREAKER_MIN = 15
+#:
+#: ⚠️ **Было 15 минут — стало 3** (заказ владельца 18.12.2026, 13:00:
+#: «почему карман недоступен, зачем эти паузы, сделай так чтобы был доступен
+#: всегда для получения аккаунтов»). Живой случай того же дня: сеть легла
+#: в 07:54, лайт набил предохранитель — и когда сеть ожила в 12:30, лайт
+#: **не ходил** в живой КАРМАН ещё 15 минут, пока аккаунт десктопа был мёртв.
+#: Пауза в предохранителе — это «не тратить время», а не «не давать аккаунт».
+KARMAN_BREAKER_MIN = 3
 #: Сколько неудач подряд включает предохранитель.
 KARMAN_FAILS_TO_TRIP = 2
 
@@ -1700,15 +1707,33 @@ class LiteCore:
         until = self.karman_breaker_until()
         return bool(until) and until > int(time.time() * 1000)
 
-    def note_karman_failure(self) -> None:
-        """КАРМАН не ответил — считаем неудачу и, возможно, включаем предохранитель."""
+    def note_karman_failure(self, why: str = "") -> None:
+        """КАРМАН не ответил — считаем неудачу и, возможно, включаем предохранитель.
+
+        ⚠️ `why` — **причина** неудачи: она пишется в состояние, чтобы журнал
+        отвечал на вопрос «почему карман недоступен» (а не просто «предохранитель
+        до 13:09»).
+        """
         data = self.load_state()
         fails = int(data.get("karman_fails") or 0) + 1
         data["karman_fails"] = fails
+        if why:
+            data["karman_last_error"] = str(why)[:200]
+            data["karman_last_error_ms"] = int(time.time() * 1000)
         if fails >= KARMAN_FAILS_TO_TRIP:
             data["karman_off_until_ms"] = int(time.time() * 1000) + KARMAN_BREAKER_MIN * 60_000
             data["karman_fails"] = 0
         self._write_state(data)
+
+    def _karman_breaker_reason_text(self) -> str:
+        """Почему предохранитель открыт — коротко, для журнала."""
+        data = self.load_state()
+        why = str(data.get("karman_last_error") or "").strip()
+        if not why:
+            return ""
+        at = int(data.get("karman_last_error_ms") or 0)
+        stamp = _fmt_ms(at) if at else "неизвестно"
+        return "; последняя неудача в %s: %s" % (stamp, why)
 
     def note_karman_ok(self) -> None:
         """КАРМАН ответил — предохранитель снимаем."""
@@ -1716,6 +1741,8 @@ class LiteCore:
         if data.get("karman_fails") or data.get("karman_off_until_ms"):
             data["karman_fails"] = 0
             data["karman_off_until_ms"] = 0
+            data.pop("karman_last_error", None)
+            data.pop("karman_last_error_ms", None)
             self._write_state(data)
 
     def karman_target(self) -> tuple[str, str]:
@@ -1730,7 +1757,7 @@ class LiteCore:
             project = "brain_matrica"
         return str(project), self.profile_dir.name
 
-    def acquire(self) -> tuple[bool, str, dict]:
+    def acquire(self, force: bool = False) -> tuple[bool, str, dict]:
         """Взять свежий аккаунт у КАРМАНА. **Ничего не пишем** в профиль.
 
         Возвращает `(ok, описание, аккаунт)`.
@@ -1740,6 +1767,16 @@ class LiteCore:
         и ответ панели вендора. Дублирование намеренное: `cmd_pull` не разбит
         на шаги, а ядру нужны шаги по отдельности — их же потом встроит
         основная версия переключателем.
+
+        ⚠️ `force=True` — **идём в КАРМАН даже при открытом предохранителе**.
+        Заказ владельца (18.12.2026, 13:00): *«почему карман недоступен, зачем
+        эти паузы, сделай так чтобы был доступен всегда для получения
+        аккаунтов»*. Живой случай того же дня: сеть легла в 07:54, лайт
+        набил предохранитель, а когда сеть ожила в 12:30, аккаунт десктопа
+        уже был мёртв (0 очков) — и лайт **15 минут не ходил** в живой
+        КАРМАН, потому что предохранитель был открыт. Работа стояла.
+        Теперь предохранитель — это только «не тратить время», а «аккаунт
+        нужен сейчас» ⇒ идём.
         """
         try:
             sw = self.switch
@@ -1760,15 +1797,25 @@ class LiteCore:
         # ⚠️ Карман может быть недоступен (сеть). Чтобы не висеть по минутам,
         # после серии неудач включается **предохранитель**: в Карман не ходим
         # KARMAN_BREAKER_MIN минут.
-        if self.karman_breaker_open():
-            return False, ("Карман недоступен (предохранитель до %s) — жду"
-                           % _fmt_ms(self.karman_breaker_until())), {}
+        #
+        # ⚠️ **Но аккаунт нужен сейчас** (`force=True`) ⇒ идём в любом случае:
+        # ждать хуже, чем потратить один таймаут (заказ владельца 18.12.2026,
+        # 13:00: «сделай так чтобы был доступен всегда для получения
+        # аккаунтов»).
+        if self.karman_breaker_open() and not force:
+            return False, ("Карман недоступен (предохранитель до %s%s) — жду"
+                           % (_fmt_ms(self.karman_breaker_until()),
+                              self._karman_breaker_reason_text())), {}
+        if force and self.karman_breaker_open():
+            self.log("предохранитель Кармана открыт, но аккаунт нужен сейчас — "
+                     "иду в Карман")
         project, target = self.karman_target()
         for attempt in range(1, MAX_PULL_TRIES + 1):
             status, payload = self.karman_available(project, target)
             if status != 200:
-                self.note_karman_failure()
                 why = payload.get("error") if isinstance(payload, dict) else None
+                self.note_karman_failure("Карман ответил %s: %s"
+                                         % (status, why or "без пояснения"))
                 return False, "Карман ответил %s: %s" % (status, why or ""), {}
             account = payload.get("account") or {}
             access = str(payload.get("access_token") or "")
@@ -1901,7 +1948,7 @@ class LiteCore:
             return True, ("Карман отдал аккаунт (id=%s, email=%s, tier=%s; проба: %s)"
                           % (karman_id, account.get("email"),
                              payload.get("tier"), probe)), info
-        self.note_karman_failure()
+        self.note_karman_failure("Карман %d раз подряд отдал негодный токен" % MAX_PULL_TRIES)
         return False, "Карман %d раз подряд отдал негодный токен — беру следующий позже" % MAX_PULL_TRIES, {}
 
     # ── продление цепочки токенов у Кармана ─────────────────────────────────
@@ -2590,7 +2637,11 @@ class LiteCore:
             #    старый аккаунт с потраченными очками уже не спасти).
             fresh_why = ""
             if not extend_first:
-                ok, fresh_why, account = self.acquire()
+                # ⚠️ `force=True`: здесь аккаунт **нужен сейчас** (текущий мёртв
+                # или кончились очки) ⇒ предохранитель не должен закрывать
+                # КАРМАН (заказ владельца 18.12.2026, 13:00: «сделай так чтобы
+                # был доступен всегда для получения аккаунтов»).
+                ok, fresh_why, account = self.acquire(force=True)
                 self.log("получение свежего аккаунта: %s" % fresh_why)
                 if ok:
                     ok2, why2 = self.apply(account)
