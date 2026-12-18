@@ -59,6 +59,9 @@ class FakeSwitch:
         self.karman_payload: dict = {}
         self.karman_status = 200
         self.karman_calls = 0
+        #: Ротировать ли аккаунт на каждый запрос (как настоящий Карман).
+        #: Выключается в приёмке «Карман отдаёт тот же аккаунт».
+        self.karman_rotate = True
         self.claimed_cell: dict = {"day_no": 1, "points": 400, "status": 3}
 
     # --- чтение ---
@@ -106,7 +109,30 @@ class FakeSwitch:
 
     def karman_available(self, project: str = "", area: str = "") -> tuple:
         self.karman_calls += 1
-        return self.karman_status, self.karman_payload
+        return self.karman_status, self.karman_payload_now()
+
+    def karman_payload_now(self) -> dict:
+        """Ответ Кармана на текущий запрос — с ротацией аккаунтов.
+
+        ⚠️ **Настоящий Карман отдаёт аккаунты по кругу** — каждый запрос
+        новый id/почта. Стаб повторял один и тот же аккаунт, и приёмка
+        «берём следующего» врёт: на деле следующего не было ⇒ новый дедуп
+        («Карман отдаёт тот же аккаунт») ловил повтор и ломал проверку.
+
+        ⚠️ **Первый ответ — ровно как задали** (id и почта из стаба): проверки
+        одиночной выдачи смотрят именно на них. Вращение включается со
+        второго запроса — там, где на самом деле нужен «следующий».
+        """
+        payload = self.karman_payload
+        if (isinstance(payload, dict) and payload.get("account")
+                and self.karman_rotate and self.karman_calls > 1):
+            payload = dict(payload)
+            account = dict(payload["account"])
+            account["id"] = "%s#%d" % (account.get("id", "acc"), self.karman_calls)
+            account["email"] = "%s+%d@example.invalid" % (
+                str(account.get("email") or "acc").split("@")[0], self.karman_calls)
+            payload["account"] = account
+        return payload
 
     def karman_base(self) -> str:
         return "https://karman.invalid"
@@ -209,7 +235,10 @@ class CoreCase(unittest.TestCase):
 
         def _karman_available(project: str = "", area: str = "") -> tuple:
             self.switch.karman_calls += 1
-            return self.switch.karman_status, self.switch.karman_payload
+            # ⚠️ `karman_payload_now()` — с ротацией аккаунтов (как настоящий
+            # Карман): иначе стаб отдаёт один и тот же аккаунт и приёмка
+            # «берём следующего» проверяет не то.
+            return self.switch.karman_status, self.switch.karman_payload_now()
 
         self.core.karman_available = _karman_available
         self.db = make_runtime_db(self.profile)
@@ -391,6 +420,24 @@ class TestAcquire(CoreCase):
         self._open_breaker()
         _ok, why, _acc = self.core.acquire()
         self.assertIn("последняя неудача", why)
+
+    def test_same_account_from_karman_is_not_asked_again(self) -> None:
+        """Карман повторяет один и тот же аккаунт ⇒ больше не долбим.
+
+        ⚠️ Живой случай 18.12.2026, 13:19: в круге Кармана был один аккаунт
+        с нулём очков, и lite спрашивал **25 раз подряд**, получая его же.
+        Теперь хватает двух попыток: повтор ⇒ круг пройден целиком.
+        """
+        payload = self._good_payload()
+        self.switch.karman_payload = payload
+        self.switch.karman_rotate = False      # Карман повторяет один и тот же
+        self.core.points_state = lambda access: {"state": "empty", "why": "остаток 0",
+                                                  "remaining": 0.0}
+        ok, why, _acc = self.core.acquire(force=True)
+        self.assertFalse(ok)
+        self.assertIn("тот же аккаунт", why)
+        self.assertEqual(self.switch.karman_calls, 2,
+                         "повторяющийся аккаунт - второй попытки достаточно")
 
     def test_renew_reaches_karman_even_with_breaker_open(self) -> None:
         """Путь «нужен свежий аккаунт» идёт в КАРМАН при открытом предохранителе."""
