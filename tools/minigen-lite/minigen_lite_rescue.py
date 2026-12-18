@@ -26,9 +26,13 @@
      `minigen_lite_net.model_ok()`;
    * проверить, работает ли лайт-МиниГен, и если не работает —
      **перезапустить/восстановить/запустить заново**, чтобы он снова начал
-     менять аккаунты у десктопа;
-   * при необходимости **подтолкнуть главного агента (Bunny)** — послать
-     сообщение в его чат, чтобы он продолжил работу с места остановки.
+     менять аккаунты у десктопа.
+
+⚠️ **Нити восстановитель не поднимает** (правило владельца 18.12.2026:
+лайт-версия **только подменяет аккаунт**). Раньше здесь был шаг «подтолкнуть
+главного агента (Bunny)» — сообщение в его чат, чтобы он продолжил работу с
+места остановки. Это **продолжение нитки** ⇒ шага больше нет, а механизма
+доставки в сессии в лайте **нет вовсе**. Владелец продлевает сессии вручную.
 
 ⚠️ **Границы (железные).**
 
@@ -39,10 +43,14 @@
   делается её собственным ядром (`LiteCore.renew()`), а не лечащим полной
   версии;
 * **модель заданий MiniMax-M3.1-Flash не меняем**;
-* **никаких внешних действий**: ни публикаций, ни сообщений в чужие чаты —
-  «пинок» уходит **только** главному агенту (Bunny) и только в его
-  корневую сессию;
+* **никаких внешних действий**: ни публикаций, ни сообщений в чужие чаты, ни
+  сообщений в сессии владельца — в лайте доставки в сессии **нет**;
 * **свои ветки, чужие деревья не трогаем**.
+
+⚠️ **Правило владельца (18.12.2026) — в одном месте.** Что лайт-версии
+разрешено, лежит в `minigen_lite_policy.py` (`ALLOWED`): подмена аккаунта —
+да; нити, сессии, сигнал в Bunny, подъём десктопа, смена серверов VPN, пульс
+и самовосстановление — нет. Меняем правило — меняется поведение везде.
 
 ⚠️ **Источники отказов 50110 — те же, что у существующих сторожей.** Восстановитель
 **не заводит параллельную логику**: он читает базу рантайма главного десктопа
@@ -68,7 +76,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import sqlite3
@@ -87,6 +94,8 @@ from minigen_lite_core import (  # noqa: E402
     JournalFilter,
     append_journal,
     append_main_journal,
+    policy_allows,
+    policy_why,
     STATE_DIR,
     _fmt_ms,
     _pid_alive,
@@ -438,123 +447,41 @@ def restart_lite(core: LiteCore, state_dir: Path | None = None) -> dict:
 
 # ──────────────────────────────────────── подталкивание главного агента (Bunny)
 
-def _load_sessionwatch() -> Any:
-    """Подключить `minimax-sessionwatch.py` как модуль.
-
-    ⚠️ Это **тот же** механизм, которым «Продолжай» отправляет сторож сессий
-    полной версии — свой не заводим (заказ владельца: «используй существующий
-    механизм, не изобретай второй»).
-    """
-    here = Path(__file__).resolve().parent
-    candidates = [
-        here.parent / "minimax-project-areas" / "minimax-sessionwatch.py",
-        Path(os.environ.get("MINIGEN_BIN", str(Path.home() / "bin")))
-        / "minimax-sessionwatch.py",
-        here / "minimax-sessionwatch.py",
-    ]
-    env = os.environ.get("MINIMAX_SESSIONWATCH_PATH")
-    if env:
-        candidates.insert(0, Path(env))
-    for cand in candidates:
-        if not cand.is_file():
-            continue
-        spec = importlib.util.spec_from_file_location("minimax_sessionwatch",
-                                                      str(cand))
-        if spec is None or spec.loader is None:
-            continue
-        mod = importlib.util.module_from_spec(spec)
-        try:
-            spec.loader.exec_module(mod)
-        except Exception:  # noqa: BLE001 — попробуем следующий кандидат
-            continue
-        return mod
-    return None
-
-
-def bunny_root_session(sw: Any) -> dict:
-    """Корневая сессия агента `bunny` — приёмник доставки расписания.
-
-    ⚠️ Это **тот же** способ, что у `bunny-selfheal.py`
-    (`agent_root_session()`): рантайм сам выбирает корневую сессию агента
-    (`session_type='root'`), и доставка расписания идёт в неё.
-    """
-    try:
-        core = sw.core
-        con = core.connect(core.area_db(core.MAIN_DIR))
-    except Exception:  # noqa: BLE001
-        return {}
-    if not con:
-        return {}
-    try:
-        rows = con.execute(
-            "select session_id, workspace_dir, status, title, error_code "
-            "from local_runtime_sessions "
-            "where agent_name = 'bunny' and session_type = 'root' "
-            "and session_kind = 'conversation' and coalesce(archived,0) = 0 "
-            "order by updated_at_ms desc").fetchall()
-    except Exception:  # noqa: BLE001
-        rows = []
-    finally:
-        con.close()
-    if not rows:
-        return {}
-    sid, ws, status, title, code = rows[0]
-    return {"session_id": str(sid or ""), "workspace_dir": str(ws or ""),
-            "status": str(status or ""), "title": str(title or ""),
-            "error_code": int(code or 0)}
-
-
-#: Текст «пинка» — продолжать работу с места остановки.
-NUDGE_TEXT = (
-    "Продолжай нитку с места остановки.\n"
-    "Порядок:\n"
-    "1) Сначала посмотри свой контекст: если работа уже закончена и "
-    "напечатана итоговая сводка — не начинай заново, просто подтверди, "
-    "что всё закрыто, и жди.\n"
-    "2) Если нужен выбор владельца — перечисли варианты и жди, ничего "
-    "не решай сам.\n"
-    "3) Иначе продолжай работу с места, где остановился.\n"
-    "МиниГен (лайт) восстановил обслуживание аккаунта и поднял тебя."
-)
+#: ⚠️ **Механизма доставки в сессии у лайта больше нет.**
+#:
+#: Раньше тут был `_load_sessionwatch()` (подключение
+#: `minimax-sessionwatch.py`) и `bunny_root_session()` (поиск корневой
+#: сессии агента `bunny`) — чтобы отправить «Продолжай нитку с места
+#: остановки». Это и есть **продолжение ниток**, а правило владельца
+#: (18.12.2026) запрещает лайту продолжать и завершать сессии ⇒ оба
+#: помощника **удалены**, а не просто заглушены: иначе отправка вернулась бы
+#: при любом рефакторинге. Текст самого пинка тоже удалён — нечего
+#: отправлять.
+#:
+#: Доставку в сессии имеет **полная версия** МиниГена.
 
 
 def nudge_bunny(state_dir: Path | None = None) -> dict:
-    """Подтолкнуть главного агента (Bunny) — через существующий механизм.
+    """Подтолкнуть главного агента (Bunny) — **отключено**.
 
-    Используем `minimax-sessionwatch.send_to_session()` — тот же самый
-    вызывающий, которым сторож сессий отправляет «Продолжай». Свой способ
-    доставки не заводим.
+    ⚠️ **Правило владельца (18.12.2026)**: *«пусть лайтминиген не продолжает
+    и не завершает сессии, только подменяет аккаунт, больше никаких действий,
+    отключи ему всё остальное»*.
 
-    ⚠️ Отправляем **только** в корневую сессию агента `bunny` (приёмник
-    доставки расписания) — ни в какие другие чаты.
+    «Продолжай нитку с места остановки» — это **продолжение нитки** ⇒
+    лайт-версия его **не отправляет**. Владелец продлевает сессии вручную.
+
+    ⚠️ Тела отправки здесь **нет вообще** (раньше был `send_to_session`):
+    иначе правило держалось бы на одном `return`, и любой рефакторинг его
+    включил бы обратно. Право поднимать нитки остаётся у полной версии
+    МиниГена и у владельца.
+
+    ⚠️ Ничего не отправляем **даже** при `force=True` (ручная команда):
+    ручная команда восстановителя — это «почини лайт», а не «продолжи нитку».
     """
-    sw = _load_sessionwatch()
-    if sw is None:
-        return {"ok": False, "why": "сторож сессий не найден — пинок не отправлен"}
-    try:
-        root = bunny_root_session(sw)
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "why": "приёмник не найден: %s: %s"
-                % (type(exc).__name__, exc)}
-    if not root or not root.get("session_id"):
-        return {"ok": False, "why": "корневая сессия агента bunny не найдена"}
-    core = sw.core
-    area = core.main_area()
-    sess = {"session_id": root["session_id"],
-            "workspace_dir": root.get("workspace_dir") or area.get("folder", "")}
-    try:
-        res = sw.send_to_session(
-            area, sess, NUDGE_TEXT, background=True,
-            tag="восстановление лайта",
-            why="восстановитель лайт-версии: работа встала на отказе по очкам")
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "why": "пинок не ушёл: %s: %s"
-                % (type(exc).__name__, exc)}
-    ok = bool(res.get("ok"))
-    if state_dir:
-        emit("восстановление: пинок Bunny — %s" % (res.get("why") or ""),
-             state_dir)
-    return {"ok": ok, "why": res.get("why") or "", "session": root["session_id"]}
+    why = policy_why("sessions")
+    emit("пинок Bunny не отправляю: %s" % why, state_dir)
+    return {"ok": False, "sent": False, "why": why}
 
 
 # ──────────────────────────────────────────────────────────── основной проход
@@ -572,8 +499,11 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
        переключается;
     3. **восстановление** — если пульс молчит 30 минут **или** подтверждён
        зависший лайт (заминка + лайт не отвечает/не переключает) ⇒
-       проверить связь с MiniMax, поднять/перезапустить лайт-версию и
-       подтолкнуть Bunny.
+       проверить связь с MiniMax, поднять/перезапустить лайт-версию.
+
+    ⚠️ **Нити не поднимаем** (правило владельца 18.12.2026): лайт-версия
+    только подменяет аккаунт, поэтому шага «подтолкнуть Bunny» здесь нет —
+    пинок в сессию не уходит (см. `nudge_bunny`).
 
     `force=True` — восстановление безусловно (ручная команда).
 
@@ -597,7 +527,11 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
     # ── 1. пульс ────────────────────────────────────────────────────────────
     last_pulse = int(st.get("last_pulse_ms") or 0)
     due = force or (not last_pulse) or (now - last_pulse) >= PULSE_INTERVAL_SEC * 1000
-    if due:
+    if not policy_allows("pulse"):
+        # ⚠️ Правило владельца (18.12.2026): лайт только подменяет аккаунт ⇒
+        # канал пульса (heartbeat) отключён.
+        report["pulse"] = "отключено правилом владельца"
+    elif due:
         pulse.send_pulse(state_dir=folder)
         st["last_pulse_ms"] = now
         report["pulse"] = "отправлен"
@@ -661,6 +595,12 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
         report["actions"].append("поднять/перезапустить лайт-МиниГен "
                                  "(сухой прогон — процессы не трогаем)")
         report["lite_restart"] = {"dry_run": True}
+    elif not policy_allows("self_rescue"):
+        # ⚠️ Правило владельца (18.12.2026): лайт только подменяет аккаунт ⇒
+        # самовосстановление лайта выключено (ничего не поднимаем и не
+        # перезапускаем).
+        report["actions"].append("лайт не поднимаем (правило владельца)")
+        report["lite_restart"] = {"ok": False, "why": policy_why("self_rescue")}
     elif cooldown_ok:
         if lite.get("daemon_pids") or lite.get("gui_pids"):
             # Процессы живы, но связи нет ⇒ это зависший лайт: перезапускаем.
@@ -685,6 +625,11 @@ def one_pass(core: LiteCore, state_dir: Path | None = None,
     elif not allow_nudge:
         report["actions"].append("пинок Bunny не отправляем (--no-nudge)")
         report["nudge"] = {"ok": False, "why": "пинок отключён флагом"}
+    elif not policy_allows("sessions"):
+        # ⚠️ Правило владельца (18.12.2026): нити не продолжаем ⇒ пинок не
+        # отправляем **никогда** (даже при `force=True`).
+        report["actions"].append("пинок Bunny не отправляем (правило владельца)")
+        report["nudge"] = {"ok": False, "sent": False, "why": policy_why("sessions")}
     elif nudge_ok:
         res = nudge_bunny(folder)
         report["nudge"] = res

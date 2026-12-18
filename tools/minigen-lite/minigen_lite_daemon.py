@@ -43,6 +43,8 @@ from minigen_lite_core import (  # noqa: E402
     LiteCore,
     JournalFilter,
     append_journal,
+    policy_allows,
+    policy_why,
     STATE_DIR,
     _fmt_ms,
     _pid_alive,
@@ -68,6 +70,27 @@ INSTANCE_LOCK_NAME = "daemon"
 #: Фильтр журнала: критическое — в отдельный файл (его читает панель),
 #: промежуточное — только в основной журнал (его урезать нельзя).
 _JOURNAL = JournalFilter()
+
+#: Отметки «действие отключено правилом владельца» — **один раз** на процесс,
+#: а не на каждый такт: иначе журнал засоряется одинаковыми строками.
+_NOTED_BLOCKED: set[str] = set()
+
+
+def _blocked_once(core: LiteCore, action: str) -> bool:
+    """Действие отключено правилом владельца? (и сказать об этом один раз).
+
+    ⚠️ Правило владельца (18.12.2026): лайт-версия **только подменяет
+    аккаунт**. Всё остальное (подъём десктопа, смена серверов VPN, пульс)
+    выключено ⇒ служба молча это не делает, а один раз пишет об этом в
+    журнал, чтобы оператор видел причину.
+    """
+    if policy_allows(action):
+        return False
+    if action not in _NOTED_BLOCKED:
+        _NOTED_BLOCKED.add(action)
+        emit("действие отключено правилом владельца: %s" % policy_why(action),
+             core.state_dir)
+    return True
 
 
 def emit(msg: str, state_dir: Path | None = None) -> bool:
@@ -152,7 +175,13 @@ def confirm_pulse(core: LiteCore) -> None:
     Логика: в журнале ищется свежая строка «пульс: …» — если она есть и её
     ещё не подтверждали, пишем отметку подтверждения. Спасатель читает её и
     знает: связь с лайт-версией жива.
+
+    ⚠️ **Правило владельца (18.12.2026)**: пульс — не дело лайт-версии (она
+    только подменяет аккаунт) ⇒ если правило его выключило, подтверждения не
+    пишем (и один раз говорим об этом в журнал).
     """
+    if _blocked_once(core, "pulse"):
+        return
     try:
         st = pulse.read_ack(core.state_dir)
         last_ack = int(st.get("at_ms") or 0)
@@ -197,7 +226,13 @@ def watch_desktop(core: LiteCore) -> None:
       нет.
 
     ⚠️ Если ротацией владеет полная версия — десктоп трогает она, не мы.
+
+    ⚠️ **Правило владельца (18.12.2026)**: подъём десктопа — не дело
+    лайт-версии (она только подменяет аккаунт) ⇒ если правило его выключило,
+    служба не поднимает десктоп и один раз пишет об этом в журнал.
     """
+    if _blocked_once(core, "raise_desktop"):
+        return
     may, _why = core.may_act()
     if not may:
         return
@@ -238,7 +273,13 @@ def watch_network(core: LiteCore) -> None:
 
     ⚠️ Служба трогает сеть **только когда владеет обслуживанием** главного
     десктопа: иначе это работа полной версии, и две сразу не должны.
+
+    ⚠️ **Правило владельца (18.12.2026)**: смена серверов VPN — не дело
+    лайт-версии ⇒ если правило её выключило, служба сеть не трогает и один
+    раз пишет об этом в журнал.
     """
+    if _blocked_once(core, "cycle_network"):
+        return
     may, _why = core.may_act()
     if not may:
         return
@@ -351,12 +392,17 @@ def main(argv: list[str] | None = None) -> int:
     # не запущен. В цикле — только если десктоп **упал** (метка сессии на месте);
     # закрытый владельцем десктоп не воскрешаем.
     if args.autostart:
-        try:
-            ok, why = core.ensure_desktop(force=True)
-            emit("десктоп MiniMax Code: %s" % why, state_dir)
-        except Exception as exc:  # noqa: BLE001 — автозапуск не должен падать
-            emit("ошибка прохода: десктоп не поднят: %s: %s"
-                 % (type(exc).__name__, exc), state_dir)
+        # ⚠️ Правило владельца (18.12.2026): подъём десктопа — не дело
+        # лайт-версии ⇒ если выключено правилом, десктоп не трогаем.
+        if _blocked_once(core, "raise_desktop"):
+            pass
+        else:
+            try:
+                ok, why = core.ensure_desktop(force=True)
+                emit("десктоп MiniMax Code: %s" % why, state_dir)
+            except Exception as exc:  # noqa: BLE001 — автозапуск не должен падать
+                emit("ошибка прохода: десктоп не поднят: %s: %s"
+                     % (type(exc).__name__, exc), state_dir)
 
     next_desktop_check = time.time() + DESKTOP_CHECK_SEC
     next_net_check = time.time() + NET_CHECK_SEC

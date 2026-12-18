@@ -72,8 +72,9 @@ foreach ($p in @($running)) {
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
 foreach ($f in @('minigen_lite_core.py', 'minigen_lite_gui.py', 'minigen_lite.py',
                  'minigen_lite_daemon.py', 'minigen_lite_autostart.py',
-                 'minigen_lite_net.py',
+                 'minigen_lite_net.py', 'minigen_lite_pool.py',
                  'minigen_lite_pulse.py', 'minigen_lite_rescue.py',
+                 'minigen_lite_policy.py', 'minigen_account_signal.py',
                  'install-autostart.ps1', 'install-rescue.ps1',
                  'Запустить.cmd', 'Запустить.vbs',
                  'launch.vbs', 'README.md')) {

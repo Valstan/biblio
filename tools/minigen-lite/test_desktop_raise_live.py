@@ -31,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import minigen_lite_core as lite  # noqa: E402
+import minigen_lite_policy as policy  # noqa: E402
 
 #: Подменяем исполняемый файл десктопа на заглушку.
 STUB_NAME = "MiniMax Code.exe"
@@ -54,6 +55,10 @@ def main() -> int:
 
     # Настоящий код ядра, но подменённый исполняемый файл и «готовность».
     lite.DESKTOP_EXE = stub
+    # ⚠️ Правило владельца (18.12.2026) по умолчанию выключает подъём
+    # десктопа (лайт только подменяет аккаунт). Эта проверка — про саму
+    # механику подъёма ⇒ включаем флаг.
+    policy.ALLOWED["raise_desktop"] = True
     core = lite.LiteCore(profile_dir=tmpdir / "profile", state_dir=state_dir)
     core.desktop_ready = lambda: True
 

@@ -35,6 +35,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import minigen_lite_core as lite  # noqa: E402
+import minigen_lite_policy as policy  # noqa: E402
 
 
 # ───────────────────────────────────────────── подставной переключатель входа
@@ -342,6 +343,71 @@ class TestAcquire(CoreCase):
         ok, why, _acc = self.core.acquire()
         self.assertFalse(ok)
         self.assertIn("пул", why.lower())
+
+    # ── предохранитель КАРМАНА (заказ владельца 18.12.2026, 13:00) ────────
+    def _open_breaker(self, minutes: int = 10) -> None:
+        """Открыть предохранитель в состоянии (как после серии неудач)."""
+        data = self.core.load_state()
+        data["karman_off_until_ms"] = int(time.time() * 1000) + minutes * 60_000
+        self.core._write_state(data)
+
+    def test_breaker_does_not_block_account_when_it_is_needed(self) -> None:
+        """Предохранитель открыт, а аккаунт нужен ⇒ КАРМАН всё равно зовём.
+
+        ⚠️ Живой случай 18.12.2026: сеть легла в 07:54, лайт набил
+        предохранитель; сеть ожила в 12:30, аккаунт десктопа был мёртв — а
+        лайт 15 минут не ходил в живой КАРМАН. Заказ владельца: «сделай так
+        чтобы был доступен всегда для получения аккаунтов».
+        """
+        self._open_breaker()
+        self.switch.karman_payload = self._good_payload()
+        ok, why, account = self.core.acquire(force=True)
+        self.assertTrue(ok, why)
+        self.assertEqual(self.switch.karman_calls, 1,
+                         "предохранитель не должен закрывать Карман, когда аккаунт нужен")
+        self.assertEqual(account["email"], "user@example.invalid")
+
+    def test_breaker_still_saves_time_when_account_is_not_needed(self) -> None:
+        """Обычная попытка (аккаунт не нужен) — предохранитель бережёт время."""
+        self._open_breaker()
+        ok, why, _acc = self.core.acquire()
+        self.assertFalse(ok)
+        self.assertEqual(self.switch.karman_calls, 0)
+        self.assertIn("предохранитель", why)
+
+    def test_breaker_window_is_short(self) -> None:
+        """Пауза предохранителя — короткая (работа не должна стоять)."""
+        self.assertLessEqual(lite.KARMAN_BREAKER_MIN, 3,
+                             "пауза в предохранителе — это «не тратить время», "
+                             "а не «не давать аккаунт»")
+
+    def test_breaker_explains_why_karman_was_unavailable(self) -> None:
+        """Журнал отвечает на вопрос «почему карман недоступен»."""
+        self.switch.karman_status = 500
+        self.switch.karman_payload = {"error": "вендор не ответил"}
+        self.core.acquire()
+        data = self.core.load_state()
+        self.assertIn("вендор не ответил", str(data.get("karman_last_error") or ""))
+        self._open_breaker()
+        _ok, why, _acc = self.core.acquire()
+        self.assertIn("последняя неудача", why)
+
+    def test_renew_reaches_karman_even_with_breaker_open(self) -> None:
+        """Путь «нужен свежий аккаунт» идёт в КАРМАН при открытом предохранителе."""
+        now = int(time.time() * 1000)
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-y", now - 5_000)
+        self._open_breaker()
+        self.switch.karman_payload = {
+            "access_token": "acc-new", "refresh_token": "ref-new",
+            "expires_at_ms": now + 8 * 3600 * 1000,
+            "account": {"id": 78, "email": "new2@example.invalid"},
+        }
+        res = self.core.renew(extend_first=False)
+        self.assertGreaterEqual(self.switch.karman_calls, 1,
+                                "Карман должен быть доступен всегда")
+        self.assertTrue(res["ok"], res.get("why"))
+        self.assertEqual(res["action"], "аккаунт заменён")
 
     # ── очки проверяем У СЕБЯ (заказ владельца 17.12.2026) ─────────────────
     def test_account_without_points_asks_karman_for_next(self) -> None:
@@ -1081,6 +1147,18 @@ class TestDesktopSupervision(CoreCase):
     def setUp(self) -> None:
         super().setUp()
         self.started: list[int] = []
+        # ⚠️ Правило владельца (18.12.2026) по умолчанию **выключает** подъём
+        # десктопа (лайт только подменяет аккаунт). Здесь проверяется сама
+        # логика подъёма, а не право на него ⇒ включаем флаг на время приёмки
+        # и возвращаем как было (`addCleanup`, чтобы не перекрыть `tearDown`
+        # базового класса).
+        self._policy_before = dict(policy.ALLOWED)
+        policy.ALLOWED["raise_desktop"] = True
+        self.addCleanup(self._restore_policy)
+
+    def _restore_policy(self) -> None:
+        policy.ALLOWED.clear()
+        policy.ALLOWED.update(self._policy_before)
 
     def _fake_core(self, alive: bool, marker: bool) -> "lite.LiteCore":
         """Ядро с подменёнными проверками десктопа (без PowerShell)."""
