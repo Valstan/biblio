@@ -81,6 +81,38 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+# ───────────────────────────────────────────────────── правило владельца
+
+#: Каталог лайт-версии — в `sys.path` нужен всегда: правило лежит рядом.
+_LITE_DIR = Path(__file__).resolve().parent
+if str(_LITE_DIR) not in sys.path:
+    sys.path.insert(0, str(_LITE_DIR))
+
+try:
+    import minigen_lite_policy as policy  # noqa: E402
+except ImportError:  # pragma: no cover — правило не загрузилось
+    policy = None  # type: ignore[assignment]
+
+
+def _policy_allows(action: str) -> bool:
+    """Разрешено ли действие по правилу владельца (fail-closed)."""
+    if policy is None:
+        return False
+    try:
+        return bool(policy.allowed(action))
+    except Exception:  # noqa: BLE001 — правило не должно ронять сторож
+        return False
+
+
+def _policy_why(action: str) -> str:
+    """Пояснение для журнала: действие отключено правилом."""
+    if policy is None:
+        return "«%s» отключено: модуль правила владельца не загрузился" % action
+    try:
+        return str(policy.why_blocked(action))
+    except Exception:  # noqa: BLE001 — правило не должно ронять сторож
+        return "«%s» отключено правилом владельца" % action
+
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -898,7 +930,18 @@ def diagnose(core: Any = None) -> dict:
 
 
 def cycle(core: Any = None, dry_run: bool = False) -> dict:
-    """Один проход сторожа: диагностика → (если надо) восстановление."""
+    """Один проход сторожа: диагностика → (если надо) восстановление.
+
+    ⚠️ **Правило владельца (18.12.2026)**: лайт-версия **только подменяет
+    аккаунт** ⇒ сторож сети (смена серверов VPN, перезапуск тоннеля, починка
+    прокси-переменных) отключён. Гейт стоит **здесь**, а не в вызывающих
+    модулях: иначе ручной запуск сторожа обходил бы правило.
+    """
+    if not _policy_allows("cycle_network"):
+        why = _policy_why("cycle_network")
+        _log("СЕТЬ: %s" % why)
+        return {"action": "отключено правилом владельца", "why": why,
+                "paths": [], "vendor": {"ok": False, "why": why}}
     state = read_state()
     report = diagnose(core)
     paths = {p["name"]: p for p in report["paths"]}

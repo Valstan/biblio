@@ -35,6 +35,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import minigen_lite_core as lite  # noqa: E402
+import minigen_lite_policy as policy  # noqa: E402
 
 
 # ───────────────────────────────────────────── подставной переключатель входа
@@ -1081,6 +1082,18 @@ class TestDesktopSupervision(CoreCase):
     def setUp(self) -> None:
         super().setUp()
         self.started: list[int] = []
+        # ⚠️ Правило владельца (18.12.2026) по умолчанию **выключает** подъём
+        # десктопа (лайт только подменяет аккаунт). Здесь проверяется сама
+        # логика подъёма, а не право на него ⇒ включаем флаг на время приёмки
+        # и возвращаем как было (`addCleanup`, чтобы не перекрыть `tearDown`
+        # базового класса).
+        self._policy_before = dict(policy.ALLOWED)
+        policy.ALLOWED["raise_desktop"] = True
+        self.addCleanup(self._restore_policy)
+
+    def _restore_policy(self) -> None:
+        policy.ALLOWED.clear()
+        policy.ALLOWED.update(self._policy_before)
 
     def _fake_core(self, alive: bool, marker: bool) -> "lite.LiteCore":
         """Ядро с подменёнными проверками десктопа (без PowerShell)."""

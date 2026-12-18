@@ -39,6 +39,8 @@ from minigen_lite_core import (  # noqa: E402
     LiteCore,
     JournalFilter,
     append_journal,
+    policy_allows,
+    policy_why,
     read_critical_journal,
     LITE_CRITICAL_LOG_FILE,
     STATE_DIR,
@@ -462,6 +464,9 @@ class LiteWindow(tk.Tk):
         self._info_text = ""
         #: Когда сторож последний раз пробовал поднять службу.
         self._watchdog_at = 0.0
+        #: Отметка «сторож окна не поднимает службу (правило владельца)» —
+        #: пишем в журнал **один раз**, а не на каждом такте.
+        self._watchdog_blocked = False
         #: Смещение в файле критических событий — с чего читать новые записи.
         self._journal_offset = 0
         self._journal_seeded = False
@@ -505,7 +510,17 @@ class LiteWindow(tk.Tk):
         ⚠️ Не вмешиваемся, если: режим не «лайт» (маркер отсутствует или отдан
         полной версии — это выбор владельца), владелец жив, обслуживание ведёт
         само окно, либо служба жива (маркер заберёт она).
+
+        ⚠️ **Правило владельца (18.12.2026)**: лайт-версия только подменяет
+        аккаунт ⇒ самовосстановление (подъём службы) спрашивает то же правило,
+        что и восстановитель. Иначе окно было бы вторым путём, обходящим
+        словарь `ALLOWED`.
         """
+        if not policy_allows("self_rescue"):
+            if not self._watchdog_blocked:
+                self._watchdog_blocked = True
+                self.service.emit("службу не поднимаю: %s" % policy_why("self_rescue"))
+            return
         facts = self.service.facts()
         # ⚠️ Служба — долговременный держатель ротации (переживает закрытие
         # окна). Поэтому поднимаем её, когда её **нет**, а не когда «окно

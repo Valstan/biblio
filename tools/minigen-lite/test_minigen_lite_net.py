@@ -31,6 +31,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import minigen_lite_net as net  # noqa: E402
+import minigen_lite_policy as policy  # noqa: E402
 
 #: Настоящие функции модуля — снимаем **один раз**, до всяких заглушек.
 #: (Если снимать в setUp, то второй тест capture'ит уже подменённое ⇒ подмена
@@ -167,6 +168,16 @@ class NetWatchTests(unittest.TestCase):
         net.STATE_DIR = self.state_dir
         net.RESERVE_XRAY = self.state_dir / "xtunnel.exe"
         net.RESERVE_CONFIG = self.state_dir / "config.json"
+        # ⚠️ Правило владельца (18.12.2026) по умолчанию **выключает** сторож
+        # сети (лайт только подменяет аккаунт). Здесь проверяется сама логика
+        # сторожа ⇒ включаем флаг на время приёмки и возвращаем как было.
+        self._policy_before = dict(policy.ALLOWED)
+        policy.ALLOWED["cycle_network"] = True
+        self.addCleanup(self._restore_policy)
+
+    def _restore_policy(self) -> None:
+        policy.ALLOWED.clear()
+        policy.ALLOWED.update(self._policy_before)
 
     def _paths(self):
         net.DEFAULT_PATHS = [

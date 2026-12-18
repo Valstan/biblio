@@ -9,8 +9,9 @@
 3. **Признак заминки**: отказы `50110` идут больше 3–4 минут подряд ⇒
    заминка; идут меньше — не заминка.
 4. **Восстановление**: при потере связи восстановитель (а) проверяет связь
-   с MiniMax, (б) поднимает/перезапускает лайт-МиниГен, (в) подталкивает
-   Bunny через существующий механизм.
+   с MiniMax, (б) поднимает/перезапускает лайт-МиниГен. **Нити он не
+   поднимает** — правило владельца (18.12.2026): лайт-версия только
+   подменяет аккаунт, нити и сессии не продолжает и не завершает.
 5. **Границы**: десктоп по умолчанию **не трогаем** (никогда не убиваем его
    процессы), `minimax-autheal.py` **не зовём**.
 
@@ -21,6 +22,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sys
@@ -34,7 +36,14 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import minigen_lite_pulse as pulse  # noqa: E402
+import minigen_lite_policy as policy  # noqa: E402
 import minigen_lite_rescue as rescue  # noqa: E402
+
+
+def _restore_policy(before: dict) -> None:
+    """Вернуть правило владельца как было (приёмка правит флаги)."""
+    policy.ALLOWED.clear()
+    policy.ALLOWED.update(before)
 
 
 class PulseChannelTests(unittest.TestCase):
@@ -189,6 +198,13 @@ class RecoveryLogicTests(unittest.TestCase):
     def test_recovery_triggers_on_lost_link(self) -> None:
         """Нет подтверждения 30+ минут ⇒ восстановитель срабатывает."""
         calls: list[str] = []
+        # ⚠️ Правило владельца (18.12.2026) по умолчанию выключает
+        # самовосстановление лайта. Здесь проверяется **порядок** действий
+        # восстановителя (связь → лайт), поэтому механику включаем; отдельный
+        # тест ниже проверяет, что по умолчанию лайт не поднимается.
+        policy_before = dict(policy.ALLOWED)
+        policy.ALLOWED["self_rescue"] = True
+        self.addCleanup(_restore_policy, policy_before)
 
         class FakeCore:
             profile_dir = Path(self.state)
@@ -241,10 +257,12 @@ class RecoveryLogicTests(unittest.TestCase):
         self.assertIsNotNone(rep["trigger"])
         self.assertIn("vendor", calls)
         self.assertIn("restart", calls)
-        self.assertIn("nudge", calls)
-        # Порядок замысла владельца: сначала связь, потом лайт, потом Bunny.
+        # ⚠️ Правило владельца (18.12.2026): нити не продолжаем ⇒ пинок
+        # Bunny **не отправляется** (даже при потере связи).
+        self.assertNotIn("nudge", calls)
+        self.assertFalse(rep["nudge"].get("ok"))
+        # Порядок замысла владельца: сначала связь, потом лайт.
         self.assertLess(calls.index("vendor"), calls.index("restart"))
-        self.assertLess(calls.index("restart"), calls.index("nudge"))
 
     def test_no_trigger_when_link_alive_and_no_stall(self) -> None:
         """Пока пульс подтверждается — восстановитель не дёргает лайт."""
@@ -340,16 +358,99 @@ class RecoveryLogicTests(unittest.TestCase):
                          "полной версии вне документации")
 
     def test_nudge_targets_bunny_root_only(self) -> None:
-        """Пинок уходит **только** в корневую сессию агента bunny."""
+        """Пинка **нет**: в исходнике восстановителя нет доставки в сессии.
+
+        ⚠️ Правило владельца (18.12.2026): лайт-версия не продолжает и не
+        завершает нитки ⇒ механизма «найти корневую сессию Bunny и отправить
+        туда сообщение» в лайте **нет** вовсе.
+        """
         src = Path(rescue.__file__).read_text(encoding="utf-8")
-        self.assertIn("agent_name = 'bunny'", src)
-        self.assertIn("session_type = 'root'", src)
+        self.assertNotIn("agent_name = 'bunny'", src)
+        self.assertNotIn("session_type = 'root'", src)
 
     def test_rescue_uses_existing_sessionwatch_mechanism(self) -> None:
-        """Пинок — через существующий механизм сторожа сессий, не свой."""
-        src = Path(rescue.__file__).read_text(encoding="utf-8")
-        self.assertIn("send_to_session", src)
-        self.assertIn("minimax-sessionwatch.py", src)
+        """Лайт **не** пользуется механизмом сторожа сессий.
+
+        ⚠️ Раньше восстановитель подключал `minimax-sessionwatch.py` и слал
+        «Продолжай» через его `send_to_session()`. Это продолжение ниток ⇒
+        по правилу владельца (18.12.2026) в лайте такого механизма **нет**.
+
+        ⚠️ Проверяем **исполняемый код** (разбор дерева), а не текст: в
+        докстрингах и комментариях механизм ещё **назван** — как напоминание
+        о том, что именно лайт больше не делает.
+        """
+        tree = ast.parse(Path(rescue.__file__).read_text(encoding="utf-8-sig"))
+        calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = getattr(func, "attr", None) or getattr(func, "id", None)
+                if name and "send_to_session" in name:
+                    calls.append("%s (строка %d)" % (name, node.lineno))
+        self.assertEqual(calls, [],
+                         "восстановитель не должен ничего доставлять в сессии")
+
+    def test_by_default_rescue_raises_nobody(self) -> None:
+        """По правилу по умолчанию восстановитель не поднимает ни лайт, ни нитки.
+
+        ⚠️ Правило владельца (18.12.2026) включено по умолчанию: лайт только
+        подменяет аккаунт. Значит даже при потере связи восстановитель не
+        поднимает лайт-версию и не отправляет «Продолжай» в нитки.
+        """
+        calls: list[str] = []
+
+        class FakeCore:
+            profile_dir = Path(self.state)
+            state_dir = self.state
+
+            def read_owner(self) -> dict:
+                return {"owner": "lite", "pid": 0}
+
+            def lite_daemon_pids(self) -> list[int]:
+                return [4242]
+
+            def lite_gui_pids(self) -> list[int]:
+                return []
+
+            def desktop_running(self) -> bool:
+                return True
+
+            def desktop_pids(self) -> list[int]:
+                return [3316]
+
+        # Подтверждение — давнее порога ⇒ связь «потеряна».
+        pulse.write_ack(state_dir=self.state)
+        path = pulse.pulse_path(self.state)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["at_ms"] = pulse.now_ms() - (40 * 60) * 1000
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+        orig_check = rescue.check_vendor
+        orig_restart = rescue.restart_lite
+        orig_raise = rescue.raise_lite
+        orig_nudge = rescue.nudge_bunny
+        try:
+            rescue.check_vendor = lambda c: (calls.append("vendor"),
+                                              {"ok": True, "why": "ок"})[1]
+            rescue.restart_lite = lambda c, s=None: (
+                calls.append("restart"), {"daemon": "поднят"})[1]
+            rescue.raise_lite = lambda c, s=None: (
+                calls.append("raise"), {"daemon": "поднят"})[1]
+            rescue.nudge_bunny = lambda s=None: (
+                calls.append("nudge"), {"ok": True, "why": "ушёл"})[1]
+            rep = rescue.one_pass(FakeCore(), state_dir=self.state)
+        finally:
+            rescue.check_vendor = orig_check
+            rescue.restart_lite = orig_restart
+            rescue.raise_lite = orig_raise
+            rescue.nudge_bunny = orig_nudge
+
+        self.assertIsNotNone(rep["trigger"], "связь потеряна — восстановитель сработал")
+        self.assertIn("vendor", calls)
+        self.assertNotIn("restart", calls, "лайт по умолчанию не поднимаем")
+        self.assertNotIn("raise", calls, "лайт по умолчанию не поднимаем")
+        self.assertNotIn("nudge", calls, "нити по умолчанию не продолжаем")
+        self.assertFalse(rep.get("nudge", {}).get("ok"))
 
 
 class SimulationTests(unittest.TestCase):
