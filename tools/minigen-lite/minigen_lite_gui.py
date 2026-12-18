@@ -224,9 +224,21 @@ class LiteService:
             return {"ok": True, "action": "уступка", "why": why}
         cool, cool_why = self.core.in_cooldown()
         hit = self.core.detect_exhaustion()
+        # ⚠️ **Досрочная замена по остатку** (решение владельца 15.12.2026):
+        # карточка пула в общей паре живёт ≈30 минут (расход ≈132,6 очка/мин),
+        # и ждать отказа 50110 нельзя — нитка к тому моменту уже упала.
+        # Проверяем остаток и меняем карточку заранее.
+        try:
+            probe = getattr(self.core, "balance_margin", None)
+            margin = probe() if callable(probe) else {"swap": False, "why": ""}
+        except Exception:  # noqa: BLE001 — проверка остатка не роняет окно
+            margin = {"swap": False, "why": ""}
+        proactive = bool(margin.get("swap"))
+        if proactive:
+            self.emit("остаток на исходе: %s" % margin.get("why"))
         if hit:
             self.emit("отказ по очкам: %s" % hit["why"])
-        if cool and not hit and not force:
+        if cool and not hit and not proactive and not force:
             self.emit("кулдаун: %s" % cool_why)
             self._clear_error()
             return {"ok": True, "action": "кулдаун", "why": cool_why}

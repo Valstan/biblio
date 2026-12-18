@@ -107,13 +107,32 @@ def serve_once(core: LiteCore) -> None:
         emit("ошибка прохода: детектор отказа не отвечает: %s: %s"
              % (type(exc).__name__, exc), core.state_dir)
         hit = None
+    # ⚠️ **Досрочная замена по остатку** (решение владельца 15.12.2026).
+    # Общая пара профиля тратит ≈132,6 очка/мин ⇒ карточка пула живёт
+    # ≈30 минут. Ждать отказа 50110 нельзя — нитка к этому моменту уже упала.
+    # Значит остаток проверяем **каждый проход** и меняем карточку заранее,
+    # пока очки ещё есть.
+    try:
+        probe = getattr(core, "balance_margin", None)
+        margin = probe() if callable(probe) else {"swap": False, "why": ""}
+    except Exception as exc:  # noqa: BLE001 — проверка остатка не роняет службу
+        emit("ошибка прохода: остаток не проверился: %s: %s"
+             % (type(exc).__name__, exc), core.state_dir)
+        margin = {"swap": False, "why": ""}
+    proactive = bool(margin.get("swap"))
+    if proactive:
+        emit("остаток на исходе: %s" % margin.get("why"), core.state_dir)
     if hit:
         emit("отказ по очкам: %s" % hit.get("why"), core.state_dir)
-    if cool and not hit:
+    if cool and not hit and not proactive:
         # ⚠️ **Кулдаун не мешает живому отказу.** Если отказ по очкам есть
         # (`hit`), идём лечить независимо от кулдауна: смена аккаунта по
         # живому отказу — это как раз то, ради чего всё затевалось, а кулдаун
         # защищает от повторного лечения **без причины**.
+        #
+        # ⚠️ То же и для **досрочной замены** (`proactive`): она обоснована
+        # остатком, а не пустым отказом ⇒ кулдаун её тоже не должен блокировать
+        # (иначе карточка успеет кончиться и нитка словит 50110).
         emit("кулдаун: %s" % cool_why, core.state_dir)
         return
     try:

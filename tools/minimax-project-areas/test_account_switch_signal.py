@@ -180,6 +180,15 @@ class FakeLiteSwitch:
                      "expires_at_ms": now + 8 * 3600 * 1000,
                      "account": {"id": 77, "email": "new@example.invalid"}}
 
+    # ⚠️ Живая линия (18.12.2026) сама ходит в Карман: адрес и токен комнаты берёт
+    # у переключателя. В приёмке сеть не нужна — метод ядра подменяется, а эти два
+    # адреса нужны, чтобы подделка выглядела полной.
+    def karman_base(self) -> str:
+        return "https://karman.invalid"
+
+    def karman_token(self) -> str:
+        return "room-token"
+
     def area_project(self, area) -> str:
         return "brain_matrica"
 
@@ -427,21 +436,43 @@ def test_closed_session_guard_is_lifted(sig) -> list[str]:
     return failures
 
 
-def test_lite_renew_sends_one_signal(lite) -> list[str]:
-    """Лайт-версия: успешная смена ⇒ ровно одно сообщение с маркером."""
+def _lite_core(lite, root, switch):
+    """Ядро лайт-версии с подменённой сетью — без Кармана и без вендора.
+
+    ⚠️ Живая линия (18.12.2026): аккаунт берём **у Кармана** (по кругу, без
+    проверок с его стороны), свежую пару — из своей карточки, а очки проверяем
+    **у себя** (`credit/details`). В приёмке сети нет ⇒ подменяем ровно эти
+    четыре места.
+    """
+    profile = root / "profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    state_dir = root / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    make_runtime_db(profile)
+    core = lite.LiteCore(profile_dir=profile, switch=switch,
+                         state_dir=state_dir, log=lambda m: None)
+    core.karman_available = lambda project="", area="": switch.karman_available(project, area)
+    core.local_card_by_email = lambda email: None
+    core.points_state = lambda access: {"state": "alive", "why": "стенд: очки есть",
+                                        "remaining": 500.0}
+    core.probe_token = lambda access: ("ok", "стенд: модель отвечает")
+    core.vendor_panel = lambda token, action="status": switch.panel(token, action)
+    return core
+
+
+def test_lite_renew_sends_no_signal(lite) -> list[str]:
+    """Лайт-версия: успешная смена — и **никакого** сообщения в Bunny.
+
+    ⚠️ Заказ владельца 18.12.2026: «пусть этого не делает больше, я вручную
+    продлеваю сессии». Значит, лайт-версия сигнал `[account-switch]` НЕ шлёт
+    (модуль остаётся ради полной версии МиниГена).
+    """
     failures: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
-        profile = root / "profile"
-        profile.mkdir(parents=True, exist_ok=True)
-        state_dir = root / "state"
-        state_dir.mkdir(parents=True, exist_ok=True)
         switch = FakeLiteSwitch()
-        make_runtime_db(profile)
-
         signal = RecordingSignal()
-        core = lite.LiteCore(profile_dir=profile, switch=switch,
-                             state_dir=state_dir, log=lambda m: None)
+        core = _lite_core(lite, root, switch)
         orig = lite.load_account_signal
         lite.load_account_signal = lambda *a, **kw: signal
         try:
@@ -451,45 +482,69 @@ def test_lite_renew_sends_one_signal(lite) -> list[str]:
         if res.get("action") != "аккаунт заменён":
             failures.append("смена не состоялась: %r" % res)
             return failures
-        if len(signal.calls) != 1:
-            failures.append("сообщений после успешной смены: %d (ожидался 1)"
+        if len(signal.calls) != 0:
+            failures.append("сообщений после смены: %d (ожидался 0 — сигнал отключён)"
                             % len(signal.calls))
-        elif signal.calls[0].get("email") != "new@example.invalid":
-            failures.append("в сообщении не тот аккаунт: %r" % signal.calls[0])
-    return failures
-
-
-def test_lite_renew_survives_broken_signal(lite) -> list[str]:
-    """Если сигнал падает — смена аккаунта всё равно считается выполненной."""
-    failures: list[str] = []
-    with tempfile.TemporaryDirectory() as tmp:
-        root = pathlib.Path(tmp)
-        profile = root / "profile"
-        profile.mkdir(parents=True, exist_ok=True)
-        state_dir = root / "state"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        switch = FakeLiteSwitch()
-        make_runtime_db(profile)
-
-        core = lite.LiteCore(profile_dir=profile, switch=switch,
-                             state_dir=state_dir, log=lambda m: None)
-        orig = lite.load_account_signal
-        lite.load_account_signal = lambda *a, **kw: RecordingSignal(boom=True)
-        try:
-            # ⚠️ `renew()` не должен падать из-за сигнала: смена уже состоялась
-            res = core.renew(extend_first=False)
-        except Exception as exc:  # noqa: BLE001 — падение = провал приёмки
-            failures.append("renew() упал из-за сигнала: %r" % (exc,))
-            return failures
-        finally:
-            lite.load_account_signal = orig
-        if not res.get("ok"):
-            failures.append("смена не засчитана: %r" % res)
-        if res.get("action") != "аккаунт заменён":
-            failures.append("смена не состоялась: %r" % res)
         if len(switch.installed) != 1:
             failures.append("вход не поставился: %r" % switch.installed)
     return failures
+
+
+def test_lite_renew_takes_account_from_karman(lite) -> list[str]:
+    """Лайт-версия берёт аккаунт **у Кармана** и подменяет десктоп.
+
+    ⚠️ Заказ владельца 17.12.2026: «карман отдает, а минигенлайт проверяет» —
+    проверка очков у себя (`credit/details`), и если очков нет — просим у Кармана
+    следующий аккаунт.
+    """
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        switch = FakeLiteSwitch()
+        core = _lite_core(lite, root, switch)
+        res = core.renew(extend_first=False)
+        if res.get("action") != "аккаунт заменён":
+            failures.append("смена не состоялась: %r" % res)
+            return failures
+        if len(switch.installed) != 1:
+            failures.append("вход не поставился: %r" % switch.installed)
+            return failures
+        if switch.installed[0].get("email") != "new@example.invalid":
+            failures.append("поставлен не тот аккаунт: %r" % switch.installed[0])
+    return failures
+
+
+def test_lite_renew_asks_next_when_no_points(lite) -> list[str]:
+    """Очков у аккаунта нет ⇒ lite просит у Кармана **следующий**.
+
+    ⚠️ Проверка очков — у нас, на машине потребителя (на боевом боксе вендор
+    режет проверки по IP, поэтому проверять на стороне Кармана бессмысленно).
+    """
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        switch = FakeLiteSwitch()
+        core = _lite_core(lite, root, switch)
+        calls = {"n": 0}
+
+        def _karman(project: str = "", area: str = "") -> tuple:
+            calls["n"] += 1
+            now = int(time.time() * 1000)
+            return 200, {"access_token": "acc-new", "refresh_token": "ref-new",
+                         "expires_at_ms": now + 8 * 3600 * 1000,
+                         "account": {"id": 77, "email": "new@example.invalid"}}
+
+        core.karman_available = _karman
+        core.points_state = lambda access: {"state": "empty", "why": "остаток 0",
+                                            "remaining": 0.0}
+        ok, why, _acc = core.acquire()
+        if ok:
+            failures.append("аккаунт без очков взят: %r" % why)
+        if calls["n"] < 2:
+            failures.append("у Кармана спросили %d раз(а) — а должны были спросить "
+                            "следующий аккаунт (очков нет)" % calls["n"])
+    return failures
+
 
 
 def test_full_version_sends_signal(autheal) -> list[str]:
@@ -650,10 +705,12 @@ def main() -> int:
          lambda: test_retry_after_miss_is_allowed(sig)),
         ("сбой отправки не ломает смену",
          lambda: test_send_failure_does_not_break_switch(sig)),
-        ("лайт-версия шлёт ровно одно сообщение после смены",
-         lambda: test_lite_renew_sends_one_signal(lite)),
-        ("лайт-версия переживает падение сигнала",
-         lambda: test_lite_renew_survives_broken_signal(lite)),
+        ("лайт-версия НЕ шлёт сигнал в Bunny (заказ владельца 18.12.2026)",
+         lambda: test_lite_renew_sends_no_signal(lite)),
+        ("лайт-версия берёт аккаунт у Кармана и подменяет десктоп",
+         lambda: test_lite_renew_takes_account_from_karman(lite)),
+        ("очков у аккаунта нет — lite просит у Кармана следующий",
+         lambda: test_lite_renew_asks_next_when_no_points(lite)),
         ("полная версия шлёт сигнал после смены",
          lambda: test_full_version_sends_signal(autheal)),
         ("доставка — существующий путь сторожа сессий",

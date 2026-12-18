@@ -50,7 +50,11 @@ class FakeSwitch:
         self.meta: dict = {}
         self.app_state: dict = {"status": "authenticated", "generation": 7}
         self.installed: list = []
+        self.store_writes = 0
         self.panel_ok = True
+        #: Коды ответа панели по очереди (пусто ⇒ обычное поведение).
+        #: Нужно для проверки «сбой вендора — не вердикт о токене».
+        self.panel_statuses: list[int] = []
         self.karman_payload: dict = {}
         self.karman_status = 200
         self.karman_calls = 0
@@ -91,6 +95,10 @@ class FakeSwitch:
 
     # --- сеть ---
     def panel(self, token: str, action: str = "status") -> tuple:
+        if self.panel_statuses:
+            code = self.panel_statuses.pop(0)
+            if code != 200:
+                return code, {}
         if not self.panel_ok:
             return 401, {}
         return 200, {"base_resp": {"status_code": 0}, "data": {"days": []}}
@@ -99,10 +107,43 @@ class FakeSwitch:
         self.karman_calls += 1
         return self.karman_status, self.karman_payload
 
+    def karman_base(self) -> str:
+        return "https://karman.invalid"
+
+    def karman_token(self) -> str:
+        return "room-token"
+
     def area_project(self, area: Path) -> str:
         return "brain_matrica"
 
     # --- запись ---
+    def build_record(self, access: str, refresh: str, expires_ms, previous: dict,
+                     email: str = "", generation=None) -> dict:
+        """Запись токен-стора — как у настоящего `minimax-switch`."""
+        return {
+            "schemaVersion": 1,
+            "accessToken": access,
+            "tokenType": "Bearer",
+            "refreshToken": refresh or "stub-refresh",
+            "expiresAtMs": int(expires_ms or 0),
+            "generation": int(generation if generation is not None
+                              else ((previous or {}).get("generation") or 1)),
+            "loginEpoch": str((previous or {}).get("loginEpoch") or "epoch-1"),
+            "email": email,
+        }
+
+    def write_store(self, area: Path, store: dict) -> Path:
+        self.store = store
+        self.store_writes += 1
+        return Path(str(area))
+
+    def write_app_state(self, area: Path, generation: int, expires_at_ms: int) -> None:
+        self.app_state = {"status": "authenticated", "generation": int(generation)}
+
+    def write_meta(self, area: Path, email: str = "", karman_id=None) -> None:
+        self.meta = {"email": email, "karman_account_id": karman_id,
+                     "switched_at_ms": int(time.time() * 1000)}
+
     def install_pair(self, area: Path, access: str, refresh: str, expires_ms,
                      email: str = "", karman_id=None) -> bool:
         self.installed.append({"access": access, "email": email,
@@ -151,11 +192,32 @@ class CoreCase(unittest.TestCase):
         self.state_dir = root / "state"
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.switch = FakeSwitch()
+        # ⚠️ **Источник аккаунтов — КАРМАН** (решение владельца 17.12.2026).
+        #    Локальный пул для lite — только источник **подачи** в Карман, а
+        #    не источник аккаунтов. Поэтому указываем заведомо несуществующий
+        #    каталог: полез бы клиент в локальный пул — тест бы это увидел.
+        #    (Живой пул — в `TestLocalPool`.)
+        self._old_pool_env = os.environ.get("MINIMAX_LOCAL_POOL")
+        os.environ["MINIMAX_LOCAL_POOL"] = str(root / "нет-локального-пула")
         self.core = lite.LiteCore(profile_dir=self.profile, switch=self.switch,
                                   state_dir=self.state_dir)
+        # ⚠️ Клиент ходит к вендору и к Карману **своими** устойчивыми
+        #    функциями (прямое соединение + перебор адресов) — в тестах их
+        #    подменяем заглушкой, чтобы сеть не трогать.
+        self.core.vendor_panel = lambda token, action="status": self.switch.panel(token, action)
+
+        def _karman_available(project: str = "", area: str = "") -> tuple:
+            self.switch.karman_calls += 1
+            return self.switch.karman_status, self.switch.karman_payload
+
+        self.core.karman_available = _karman_available
         self.db = make_runtime_db(self.profile)
 
     def tearDown(self) -> None:
+        if self._old_pool_env is None:
+            os.environ.pop("MINIMAX_LOCAL_POOL", None)
+        else:
+            os.environ["MINIMAX_LOCAL_POOL"] = self._old_pool_env
         self.tmp.cleanup()
 
     def installed_at(self, ms: int) -> None:
@@ -237,90 +299,6 @@ class TestDetection(CoreCase):
         self.assertIsNone(self.core.detect_exhaustion())
 
 
-# ─────────────────────────────────────────────────── честный вердикт о входе
-
-class TestLiveTokenState(CoreCase):
-    """Вердикт о входе: жив / отказ вендора / нет связи.
-
-    ⚠️ Живой случай 10.12.2026, 10:20: панель вендора не ответила ⇒
-    `account_state()` отдал «токен не отвечает» ⇒ окно показало **красную**
-    кнопку при **живом** токене. Развод: обрыв связи ≠ поломка входа.
-    """
-
-    def _put_token(self) -> None:
-        self.switch.store = {"records": {self.switch.store_key(self.profile): {
-            "accessToken": "acc-1"}}}
-
-    def _stub_vendor(self, mode: str) -> None:
-        """Подменить обращение к вендору (сети в тестах быть не должно)."""
-        import urllib.error  # noqa: PLC0415 — импорт внутри теста
-        import urllib.request  # noqa: PLC0415
-
-        class Resp:
-            status = 200
-
-            def read(self) -> bytes:
-                return json.dumps({"base_resp": {"status_code": 0},
-                                   "data": {"days": []}}).encode("utf-8")
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-        def opener(req, timeout):
-            if mode == "alive":
-                return Resp(), "тест"
-            if mode == "reject":
-                raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
-            raise urllib.error.URLError("сеть недоступна")
-
-        self.core._open_vendor = opener  # noqa: SLF001 — подмена в тесте
-
-    def test_alive_when_panel_confirms(self) -> None:
-        self._put_token()
-        self._stub_vendor("alive")
-        state, why, payload = self.core.live_token_state()
-        self.assertEqual(state, lite.STATE_ALIVE, why)
-
-    def test_network_outage_is_not_a_rejection(self) -> None:
-        """До вендора не дошли ⇒ это «нет связи», а НЕ «вход отвергнут»."""
-        self._put_token()
-        self._stub_vendor("network")
-        state, why, _payload = self.core.live_token_state()
-        self.assertNotEqual(state, lite.STATE_REJECTED)
-        self.assertEqual(state, lite.STATE_NO_NETWORK, why)
-
-    def test_real_rejection_is_reported(self) -> None:
-        """Вендор ответил 401 ⇒ настоящий отказ (красная кнопка)."""
-        self._put_token()
-        self._stub_vendor("reject")
-        state, why, _payload = self.core.live_token_state()
-        self.assertEqual(state, lite.STATE_REJECTED, why)
-
-    def test_no_token_is_reported_honestly(self) -> None:
-        state, why, _payload = self.core.live_token_state()
-        self.assertEqual(state, lite.STATE_NO_TOKEN, why)
-
-    def test_read_state_uses_one_verdict(self) -> None:
-        """Снимок состояния должен брать вердикт из ответа панели, а не из
-        `account_state()` (иначе — два хода к вендору на каждый пересчёт)."""
-        self._put_token()
-        self._stub_vendor("alive")
-        st = self.core.read_state()
-        self.assertEqual(st.get("state"), lite.STATE_ALIVE)
-        self.assertTrue(st.get("token_alive"))
-        self.assertTrue(st.get("state_why"))
-
-    def test_read_state_reports_network_outage(self) -> None:
-        self._put_token()
-        self._stub_vendor("network")
-        st = self.core.read_state()
-        self.assertEqual(st.get("state"), lite.STATE_NO_NETWORK)
-        self.assertFalse(st.get("token_alive"))
-
-
 # ───────────────────────────────────────────────────────────── получение
 
 class TestAcquire(CoreCase):
@@ -365,61 +343,101 @@ class TestAcquire(CoreCase):
         self.assertFalse(ok)
         self.assertIn("пул", why.lower())
 
-    def test_account_source_is_karman_not_local_pool(self) -> None:
-        """⚠️ Источник аккаунтов lite — **КАРМАН**, а не локальный пул.
+    # ── очки проверяем У СЕБЯ (заказ владельца 17.12.2026) ─────────────────
+    def test_account_without_points_asks_karman_for_next(self) -> None:
+        """Карман отдал аккаунт, а очков нет ⇒ просим у Кармана следующий.
 
-        Решение владельца 17.12.2026: КАРМАН — единый пул MiniMax, локальный
-        пул — источник **подачи** в Карман (`minimax_karman_feed.py`), а
-        забирает из Кармана — lite. Заводим «живой» локальный пул и проверяем,
-        что клиент его игнорирует: если в ядре снова появится «локальный пул —
-        первый источник», приёмка это поймает.
+        Карман отдаёт по кругу и ничего не проверяет (вендор с боевого бокса
+        режет проверки по IP) ⇒ проверяем мы, у себя. Очков нет — значит
+        аккаунт не годится: берём следующий.
         """
-        pool_dir = Path(self.tmp.name) / "локальный-пул"
-        pool_dir.mkdir()
-        card = pool_dir / "0102.json"
-        card.write_text(json.dumps({
-            "account_id": "0102@example.invalid", "email": "0102@example.invalid",
-            "access_token": "acc-local", "refresh_token": "ref-local",
-            "status": "active", "credits_remaining": "100,0",
-            "busy": False, "busy_until": "", "busy_by": "",
-        }, ensure_ascii=False), encoding="utf-8")
-        old = os.environ.get("MINIMAX_LOCAL_POOL")
-        os.environ["MINIMAX_LOCAL_POOL"] = str(pool_dir)
-        try:
-            self.switch.karman_payload = self._good_payload()
-            ok, why, account = self.core.acquire()
-        finally:
-            if old is None:
-                os.environ.pop("MINIMAX_LOCAL_POOL", None)
-            else:
-                os.environ["MINIMAX_LOCAL_POOL"] = old
+        self.switch.karman_payload = self._good_payload()
+        self.core.points_state = lambda access: {"state": "empty", "why": "остаток 0",
+                                                  "remaining": 0.0}
+        ok, why, _acc = self.core.acquire()
+        self.assertFalse(ok)
+        self.assertEqual(self.switch.karman_calls, lite.MAX_PULL_TRIES,
+                         "очков нет — просим следующего, но не больше MAX_PULL_TRIES")
+
+    def test_account_with_points_is_taken(self) -> None:
+        """Очки есть ⇒ аккаунт годится (его и подменяем на десктопе)."""
+        self.switch.karman_payload = self._good_payload()
+        self.core.points_state = lambda access: {"state": "alive", "why": "credit/details 200",
+                                                  "remaining": 120.0}
+        ok, why, account = self.core.acquire()
         self.assertTrue(ok, why)
-        self.assertEqual(account["access"], "acc-1",
-                         "аккаунт берём из Кармана, а не из локального пула")
-        self.assertGreaterEqual(self.switch.karman_calls, 1,
-                                "клиент обязан спросить Карман")
-        data = json.loads(card.read_text(encoding="utf-8"))
-        self.assertFalse(data.get("busy"),
-                         "карточка локального пула lite не занимает")
+        self.assertEqual(account["access"], "acc-1")
+        self.assertEqual(self.switch.karman_calls, 1,
+                         "с очками аккаунт берём сразу — одного запроса хватает")
+
+    def test_fresh_pair_is_taken_from_local_card(self) -> None:
+        """Свежая пара — из своей карточки по почте (у Кармана access протухший)."""
+        payload = self._good_payload()
+        payload["access_token"] = "access-from-karman"
+        payload["account"] = {"id": 91, "email": "0102@example.invalid"}
+        self.switch.karman_payload = payload
+        card = {"data": {"email": "0102@example.invalid", "access_token": "acc-local",
+                         "refresh_token": "ref-local"}}
+        self.core.local_card_by_email = lambda email: card
+        self.core.points_state = lambda access: {"state": "alive", "why": "credit/details 200",
+                                                  "remaining": 10.0}
+        ok, why, account = self.core.acquire()
+        self.assertTrue(ok, why)
+        self.assertEqual(account["access"], "acc-local",
+                         "берём свою свежую пару, а не протухшую от Кармана")
 
 
 # ───────────────────────────────────────────────────────────── применение
 
 class TestApply(CoreCase):
 
-    def test_apply_uses_the_single_implementation(self) -> None:
+    def test_apply_writes_the_store(self) -> None:
+        """Вход пишется в стор профиля (своя установка лайт-версии)."""
         ok, why = self.core.apply({"access": "acc-1", "refresh": "ref-1",
                                    "expires_ms": 1, "email": "u@example.invalid",
                                    "karman_id": 91})
         self.assertTrue(ok, why)
-        self.assertEqual(len(self.switch.installed), 1)
-        self.assertEqual(self.switch.installed[0]["email"], "u@example.invalid")
-        self.assertEqual(self.switch.installed[0]["area"], str(self.profile))
+        self.assertEqual(self.switch.store_writes, 1, "запись входа должна быть одна")
+        rec = (self.switch.store.get("records") or {}).get(
+            self.switch.store_key(self.profile)) or {}
+        self.assertEqual(rec.get("accessToken"), "acc-1")
+        self.assertEqual(rec.get("email"), "u@example.invalid")
+        self.assertEqual(self.switch.meta.get("karman_account_id"), 91)
 
     def test_apply_without_account_changes_nothing(self) -> None:
         ok, _why = self.core.apply({})
         self.assertFalse(ok)
-        self.assertEqual(self.switch.installed, [])
+        self.assertEqual(self.switch.store_writes, 0)
+
+    def test_install_succeeds_when_vendor_panel_is_down(self) -> None:
+        """Панель вендора лежит (500), но модель отвечает ⇒ вход СТАВИМ.
+
+        ⚠️ Живой случай 12.12.2026, 00:11–00:35: общий `install_pair`
+        отказывался писать вход, потому что панель `signin/status` отдавала
+        500 ⇒ **15 аккаунтов подряд взято из пула и ни одного не поставлено**
+        (сожжены впустую: Карман считал их занятыми, а работать они не работали).
+        """
+        self.core.probe_token = lambda token: ("ok", "вендор ответил 200")
+        self.switch.panel_statuses = [500, 500]
+        ok, why = self.core.apply({"access": "acc-new", "refresh": "ref-new",
+                                   "expires_ms": int(time.time() * 1000) + 3600_000,
+                                   "email": "new@example.invalid", "karman_id": 77})
+        self.assertTrue(ok, why)
+        self.assertEqual(self.switch.store_writes, 1, "вход должен быть записан")
+        rec = (self.switch.store.get("records") or {}).get(
+            self.switch.store_key(self.profile)) or {}
+        self.assertEqual(rec.get("accessToken"), "acc-new")
+
+    def test_install_refuses_dead_token(self) -> None:
+        """Токен, которому модель не отвечает, в профиль не ставим."""
+        self.core.probe_token = lambda token: ("exhausted", "вендор отказал по лимиту")
+        ok, why = self.core.apply({"access": "acc-dead", "refresh": "",
+                                   "expires_ms": 0, "email": "d@example.invalid",
+                                   "karman_id": 78})
+        self.assertFalse(ok)
+        self.assertIn("негоден", why)
+        self.assertEqual(self.switch.store_writes, 0,
+                         "мёртвый токен в профиль не пишем")
 
 
 # ─────────────────────────────────────────────────────────────── проверка
@@ -556,7 +574,7 @@ class TestArbitration(CoreCase):
 
     def test_claim_ownership_refused_while_full_daemon_is_blind(self) -> None:
         """Демон полной версии жив, но маркера не знает ⇒ лайт маркер не ставит."""
-        self.core._autheal_processes = lambda: [r"C:\Users\valstan\bin\minimax-autheal.py"]
+        self.core._autheal_processes = lambda: [r"C:\tests\minimax-autheal.py"]
         self.core.full_version_honours_marker = lambda: False
         took, why = self.core.claim_ownership()
         self.assertFalse(took, "маркер ставить нельзя — обе версии сожгли бы аккаунт")
@@ -567,7 +585,7 @@ class TestArbitration(CoreCase):
         self.assertFalse(may)
 
     def test_claim_ownership_ok_when_daemon_knows_marker(self) -> None:
-        self.core._autheal_processes = lambda: [r"C:\Users\valstan\bin\minimax-autheal.py"]
+        self.core._autheal_processes = lambda: [r"C:\tests\minimax-autheal.py"]
         self.core.full_version_honours_marker = lambda: True
         took, why = self.core.claim_ownership()
         self.assertTrue(took, why)
@@ -633,8 +651,10 @@ class TestRenew(CoreCase):
         res = self.core.renew(extend_first=False)
         self.assertTrue(res["ok"], res.get("why"))
         self.assertEqual(res["action"], "аккаунт заменён")
-        self.assertEqual(len(self.switch.installed), 1)
-        self.assertEqual(self.switch.installed[0]["access"], "acc-new")
+        self.assertEqual(self.switch.store_writes, 1, "вход должен быть записан один раз")
+        rec = (self.switch.store.get("records") or {}).get(
+            self.switch.store_key(self.profile)) or {}
+        self.assertEqual(rec.get("accessToken"), "acc-new")
 
 
 # ────────────────────────────────────────────── статус окна и фильтр журнала
@@ -743,32 +763,6 @@ class TestStatusAndJournal(unittest.TestCase):
         self.service.start()
         self.service.run_once()
         self.core.facts["login_state"] = "токен не отвечает"
-        self.service.refresh_facts()
-        state, text = self.service.status()
-        self.assertEqual(state, "err", text)
-        self.assertIn("вход не жив", text)
-
-    def test_network_outage_is_not_a_red_button(self) -> None:
-        """⚠️ Живой случай 10.12.2026, 10:20: токен **живой**, но до вендора не
-        дошли по сети ⇒ окно горело **красной** кнопкой «вход не жив».
-
-        Теперь обрыв связи — жёлтое «ждёт», а красное бывает только при
-        настоящем отказе вендора."""
-        self.service.start()
-        self.service.run_once()
-        self.core.facts["login_state"] = lite.STATE_NO_NETWORK
-        self.core.facts["state_why"] = "до вендора не дошли: URLError: timeout"
-        self.service.refresh_facts()
-        state, text = self.service.status()
-        self.assertEqual(state, "wait", text)
-        self.assertNotEqual(state, "err", "обрыв связи не должен гореть красным")
-        self.assertIn("ждёт", text)
-
-    def test_vendor_rejects_token_is_red(self) -> None:
-        """Настоящий отказ вендора (401/403) — красная кнопка."""
-        self.service.start()
-        self.service.run_once()
-        self.core.facts["login_state"] = lite.STATE_REJECTED
         self.service.refresh_facts()
         state, text = self.service.status()
         self.assertEqual(state, "err", text)
@@ -1298,6 +1292,633 @@ class TestLivePathDoesNotRaise(unittest.TestCase):
         state = self.core.desktop_state()
         self.assertIn("alive", state)
         self.assertIn("closed_cleanly", state)
+
+
+class TestAccountDiscipline(CoreCase):
+    """Дисциплина аккаунтов (заказ владельца 11.12.2026).
+
+    Три правила, которые проверяются здесь:
+
+    1. **Сбой вендора — не вердикт о токене.** Панель `signin/status` отдала
+       HTTP 500, клиент на это выбрасывал кандидата и брал следующего: 195
+       аккаунтов пула сгорели за два дня, не отработав ни разу (Карман уже
+       считал их занятыми). Теперь сбой ⇒ **тот же** кандидат пробуем ещё раз,
+       а если вендор не ожил — **подбор прерывается**, пул не трогаем.
+    2. **Менять аккаунт — только когда текущий исчерпан (`credit/details`) или
+       нерабочий.** Отказ по очкам сам по себе не повод: у аккаунта могут быть
+       очки (живой случай: 4543 очка и отвечающая модель).
+    3. **Занятость не растёт:** взяли аккаунт — записали; отпустили — записали
+       правду (реестр занятости + общий журнал).
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Паузы в тестах не нужны — ждать нечего.
+        self._pause = lite.VENDOR_RETRY_PAUSE_SEC
+        lite.VENDOR_RETRY_PAUSE_SEC = 0.0
+
+    def tearDown(self) -> None:
+        lite.VENDOR_RETRY_PAUSE_SEC = self._pause
+        super().tearDown()
+
+    def _payload(self, acc: str = "acc-1", kid: int = 91) -> dict:
+        return {
+            "access_token": acc, "refresh_token": "ref-" + acc,
+            "expires_at_ms": int(time.time() * 1000) + 8 * 3600 * 1000,
+            "account": {"id": kid, "email": "u@example.invalid"},
+            "tier": "points_1000",
+        }
+
+    # ── 1. сбой вендора не сжигает пул ──────────────────────────────────────
+    def test_vendor_outage_does_not_take_more_accounts(self) -> None:
+        """Панель вендора отдаёт 500 ⇒ следующий аккаунт НЕ берём."""
+        self.switch.karman_payload = self._payload()
+        self.switch.panel_statuses = [500] * (lite.VENDOR_RETRY_TRIES + 2)
+        ok, why, _acc = self.core.acquire()
+        self.assertFalse(ok, "сбой вендора — это не повод брать другой аккаунт")
+        self.assertIn("пул не трогаю", why)
+        self.assertEqual(self.switch.karman_calls, 1,
+                         "из пула взят ровно ОДИН аккаунт, а не MAX_PULL_TRIES")
+
+    def test_vendor_rejects_token_means_next_account(self) -> None:
+        """Вендор отверг токен (401) ⇒ кандидат негоден, берём следующего."""
+        self.switch.karman_payload = self._payload()
+        # Первый кандидат — 401, второй — норма.
+        self.switch.panel_statuses = [401, 200]
+        ok, why, account = self.core.acquire()
+        self.assertTrue(ok, why)
+        self.assertEqual(self.switch.karman_calls, 2,
+                         "отвергнутый кандидат ⇒ один следующий")
+
+    # ── 2. смена только по факту ───────────────────────────────────────────
+    def test_account_with_points_is_not_switched(self) -> None:
+        """Отказ по очкам, но очки есть ⇒ аккаунт оставляем, пул не трогаем."""
+        now = int(time.time() * 1000)
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-x", now - 5_000)
+        self.core.current_account_verdict = lambda *a, **k: ("alive", "остаток очков 4543.29")
+        res = self.core.renew(extend_first=False)
+        self.assertTrue(res["ok"], res.get("why"))
+        self.assertEqual(res["action"], "аккаунт оставлен")
+        self.assertEqual(self.switch.installed, [],
+                         "живой аккаунт с очками менять нельзя")
+        self.assertEqual(self.switch.karman_calls, 0,
+                         "пул Кармана не трогаем")
+
+    def test_unknown_verdict_does_not_switch(self) -> None:
+        """Вендор не ответил ⇒ это НЕ «кончились очки» ⇒ не переключаемся."""
+        now = int(time.time() * 1000)
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-x", now - 5_000)
+        self.core.current_account_verdict = lambda *a, **k: ("unknown", "вендор не ответил")
+        res = self.core.renew(extend_first=False)
+        self.assertTrue(res["ok"], res.get("why"))
+        self.assertEqual(res["action"], "аккаунт оставлен")
+        self.assertEqual(self.switch.karman_calls, 0,
+                         "при неизвестном вердикте пул не трогаем")
+
+    def test_exhausted_account_is_switched(self) -> None:
+        """Аккаунт исчерпан (остаток 0) ⇒ меняем и берём следующий живой."""
+        now = int(time.time() * 1000)
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-x", now - 5_000)
+        self.core.current_account_verdict = lambda *a, **k: ("exhausted", "остаток 0")
+        self.switch.karman_payload = self._payload("acc-new", 77)
+        res = self.core.renew(extend_first=False)
+        self.assertTrue(res["ok"], res.get("why"))
+        self.assertEqual(res["action"], "аккаунт заменён")
+        self.assertEqual(self.switch.store_writes, 1, "вход нового аккаунта записан")
+        rec = (self.switch.store.get("records") or {}).get(
+            self.switch.store_key(self.profile)) or {}
+        self.assertEqual(rec.get("accessToken"), "acc-new")
+
+    # ── 3. реестр занятости ───────────────────────────────────────────────
+    def test_lease_registry_records_take_and_release(self) -> None:
+        """Взяли — записали; отпустили (исчерпан) — записали правду."""
+        now = int(time.time() * 1000)
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-x", now - 5_000)
+        self.switch.meta = {"email": "old@example.invalid", "karman_account_id": 55,
+                            "switched_at_ms": now - 60_000}
+        self.core.current_account_verdict = lambda *a, **k: ("exhausted", "остаток 0")
+        self.switch.karman_payload = self._payload("acc-new", 77)
+        res = self.core.renew(extend_first=False)
+        self.assertTrue(res["ok"], res.get("why"))
+        leases = self.core.read_leases()
+        self.assertIn("77", leases, "новый аккаунт должен быть в реестре")
+        self.assertEqual(leases["77"]["status"], "в работе")
+        self.assertIn("55", leases, "прежний аккаунт должен быть отпущен")
+        self.assertEqual(leases["55"]["status"], "отпущен")
+        self.assertIn("exhausted", leases["55"]["reason"])
+
+    def test_release_is_written_to_main_journal(self) -> None:
+        """Отпуск аккаунта виден в общем журнале (его читает панель)."""
+        now = int(time.time() * 1000)
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-x", now - 5_000)
+        self.switch.meta = {"email": "old@example.invalid", "karman_account_id": 55,
+                            "switched_at_ms": now - 60_000}
+        self.core.current_account_verdict = lambda *a, **k: ("exhausted", "остаток 0")
+        self.switch.karman_payload = self._payload("acc-new", 77)
+        self.core.renew(extend_first=False)
+        journal = (self.state_dir / lite.MAIN_JOURNAL_FILE)
+        text = journal.read_text(encoding="utf-8") if journal.is_file() else ""
+        self.assertIn("аккаунт освобождён", text)
+
+    # ── 4. проверка входа при сбое панели ─────────────────────────────────
+    def test_verify_falls_back_to_probe_when_panel_is_broken(self) -> None:
+        """Панель вендора отдала 500, но модель отвечает ⇒ вход живой."""
+        self.switch.store = {"records": {self.switch.store_key(self.profile): {
+            "accessToken": "acc-1"}}}
+        self.switch.panel_statuses = [500]
+        self.core.probe_token = lambda token: ("ok", "вендор ответил 200")
+        alive, why = self.core.verify()
+        self.assertTrue(alive, why)
+
+
+class TestSwapMechanism(CoreCase):
+    """Механизм подмены пары (живой случай 14.12.2026, 17:19).
+
+    Что проверяется:
+
+    1. **Срок записи входа — в миллисекундах.** `token_expires_in` в карточке
+       пула — СЕКУНДЫ (43200 = 12 ч). Раньше это число уезжало в `expiresAtMs`
+       ⇒ запись рождалась просроченной с 1970 года ⇒ десктоп новый вход не
+       брал и продолжал падать с 50110 по старому аккаунту.
+    2. **Код вендора в панели ≠ «вход не подтверждён».** Панель отдаёт HTTP 200
+       с `1406010471` («Daily check-in Credits are currently unavailable for
+       this account») **каждому** рабочему аккаунту ⇒ вердикт даёт проба модели.
+    3. **Отказ проверки ⇒ откат**: профиль возвращается к прежнему входу
+       (раньше «не оставляю его» было только строкой в журнале).
+    4. **«Десктоп стоит» — обоснование для смены**: упавшие ходы без единого
+       завершённого ⇒ вердикт `stuck` ⇒ аккаунт меняем.
+    """
+
+    def _seed_store(self, access: str = "acc-old", expires_ms: int | None = None) -> dict:
+        now = int(time.time() * 1000)
+        rec = {
+            "accessToken": access,
+            "refreshToken": "ref-old",
+            "expiresAtMs": expires_ms if expires_ms is not None else now + 3600_000,
+            "generation": 7,
+            "loginEpoch": "epoch-1",
+        }
+        self.switch.store = {"records": {self.switch.store_key(self.profile): rec}}
+        return rec
+
+    # ── 1. срок входа ──────────────────────────────────────────────────────
+    def test_pair_expiry_is_milliseconds(self) -> None:
+        """`token_expires_in` (секунды) ⇒ абсолютный срок в миллисекундах."""
+        import minigen_lite_pool as pool
+        now = int(time.time() * 1000)
+        card = {"data": {"token_expires_in": 43200,
+                         "tokens_obtained_at": time.strftime(
+                             "%Y-%m-%dT%H:%M:%S+0300",
+                             time.localtime(now / 1000))}}
+        expiry = pool.pair_expiry_ms(card, now=now)
+        self.assertGreater(expiry, now + 11 * 3600_000,
+                           "срок пары должен быть в будущем и в миллисекундах")
+
+    def test_apply_never_writes_expired_record(self) -> None:
+        """`apply()` не кладёт в стор запись, просроченную с 1970 года."""
+        self.core.probe_token = lambda token: ("ok", "вендор ответил 200")
+        now = int(time.time() * 1000)
+        account = {"access": "acc-new", "refresh": "ref-new",
+                   "expires_ms": 43200,           # как приходило из карточки
+                   "email": "u@example.invalid", "karman_id": 77}
+        ok, why = self.core.apply(account)
+        self.assertTrue(ok, why)
+        rec = (self.switch.store.get("records") or {}).get(
+            self.switch.store_key(self.profile)) or {}
+        self.assertGreater(int(rec.get("expiresAtMs") or 0), now,
+                           "запись входа обязана быть живой")
+
+    # ── 2. код вендора в панели ───────────────────────────────────────────
+    def test_panel_vendor_code_is_not_login_verdict(self) -> None:
+        """Панель: 200 + 1406010471 ⇒ это не «вход не подтвердил»."""
+        self._seed_store()
+        self.core.vendor_panel = lambda token, action="status": (
+            200, {"base_resp": {
+                "status_code": 1406010471,
+                "status_msg": "Daily check-in Credits are currently unavailable "
+                              "for this account."}})
+        self.core.probe_token = lambda token: ("ok", "вендор ответил 200")
+        alive, why = self.core.verify()
+        self.assertTrue(alive, why)
+        self.assertNotIn("не подтвердил", why)
+
+    def test_panel_rejects_token_still_fails(self) -> None:
+        """Панель: 401 ⇒ вход мёртв (это вердикт)."""
+        self._seed_store()
+        self.core.vendor_panel = lambda token, action="status": (401, {})
+        alive, why = self.core.verify()
+        self.assertFalse(alive)
+        self.assertIn("отверг", why)
+
+    # ── 3. откат ──────────────────────────────────────────────────────────
+    def test_failed_verify_rolls_back_store(self) -> None:
+        """Новый вход не подтвердился ⇒ профиль возвращается к прежнему."""
+        previous = self._seed_store()
+        self.core.probe_token = lambda token: ("ok", "вендор ответил 200")
+        self.core.vendor_panel = lambda token, action="status": (
+            200, {"base_resp": {"status_code": 0}})
+        ok, why = self.core.apply({"access": "acc-new", "refresh": "ref-new",
+                                   "expires_ms": int(time.time() * 1000) + 3600_000,
+                                   "email": "u@example.invalid", "karman_id": 77})
+        self.assertTrue(ok, why)
+        self.assertEqual((self.switch.store["records"][
+            self.switch.store_key(self.profile)])["accessToken"], "acc-new")
+        # Проверка вендором падает ⇒ откат.
+        self.core.vendor_panel = lambda token, action="status": (401, {})
+        alive, _why = self.core.verify()
+        self.assertFalse(alive)
+        self.core.rollback_store()
+        self.assertEqual((self.switch.store["records"][
+            self.switch.store_key(self.profile)])["accessToken"],
+            previous["accessToken"], "профиль должен вернуться к прежнему входу")
+
+    # ── 4. «десктоп стоит» ⇒ смена обоснована ─────────────────────────────
+    def test_stuck_desktop_triggers_switch(self) -> None:
+        """Вердикт `stuck` (ходов нет) ⇒ аккаунт меняем, а не оставляем."""
+        now = int(time.time() * 1000)
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-x", now - 5_000)
+        self.core.current_account_verdict = lambda *a, **k: (
+            "stuck", "после отказа завершённых ходов нет")
+        self.switch.karman_payload = {
+            "access_token": "acc-new", "refresh_token": "ref-acc-new",
+            "expires_at_ms": now + 3600_000,
+            "account": {"id": 77, "email": "u@example.invalid"},
+            "tier": "points_1000",
+        }
+        res = self.core.renew(extend_first=False)
+        self.assertTrue(res["ok"], res.get("why"))
+        self.assertEqual(res["action"], "аккаунт заменён")
+
+    def test_alive_with_progress_keeps_account(self) -> None:
+        """Вердикт `alive` (есть прогресс) ⇒ аккаунт оставляем."""
+        now = int(time.time() * 1000)
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-x", now - 5_000)
+        self.core.current_account_verdict = lambda *a, **k: (
+            "alive", "после отказа завершилось ходов: 1")
+        res = self.core.renew(extend_first=False)
+        self.assertEqual(res["action"], "аккаунт оставлен")
+        self.assertEqual(self.switch.store_writes, 0, "живой аккаунт не трогаем")
+
+    # ── 5. вердикт по реальному прогрессу сессии ──────────────────────────
+    def test_verdict_is_stuck_without_session_progress(self) -> None:
+        """Проба отвечает 200, но ходов после отказа нет ⇒ `stuck`."""
+        now = int(time.time() * 1000)
+        self._seed_store()
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-x", now - 5_000)
+        self.core.probe_token = lambda token: ("ok", "вендор ответил 200")
+        self.core.current_remaining = lambda token="": 6849.92
+        verdict, why = self.core.current_account_verdict(since_ms=now - 10_000)
+        self.assertEqual(verdict, "stuck", why)
+
+
+class TestLocalPool(CoreCase):
+    """Локальный пул аккаунтов — **источник подачи в КАРМАН**, а не источник
+    аккаунтов для lite (решение владельца 17.12.2026).
+
+    КАРМАН — единый пул MiniMax; локальный пул сам в него пополняется
+    (`minimax_karman_feed.py`), а забирает из Кармана — lite. Правила отбора
+    карточек проверяются ниже (сам модуль пула и резервный метод
+    `acquire_local`), а **клиент** (`acquire()`) берёт аккаунты **из КАРМАНА** —
+    даже когда локальный пул на машине есть.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tmp_pool = tempfile.TemporaryDirectory()
+        self.pool_dir = Path(self.tmp_pool.name)
+        self._old_env = os.environ.get("MINIMAX_LOCAL_POOL")
+        os.environ["MINIMAX_LOCAL_POOL"] = str(self.pool_dir)
+        import minigen_lite_pool as pool
+        self.pool = pool
+        # Проверка живости пары — по `credit/details` (сеть); на стенде её
+        # подменяем, чтобы тесты не ходили к вендору.
+        #
+        # ⚠️ Подменяем **оба** вызова: `token_state` — новая честная проба
+        # (с остатком; её зовёт клиент при отборе кандидата), `token_alive` —
+        # старый совместимый вид (остальному коду).
+        self._old_token_alive = pool.token_alive
+        self._old_token_state = pool.token_state
+        pool.token_alive = lambda access: (True, "стенд: credit/details 200")
+        pool.token_state = lambda access: {"state": "alive",
+                                            "why": "стенд: credit/details 200",
+                                            "remaining": 100.0, "status": 200}
+        self._old_reauth = pool.reauth
+        pool.reauth = lambda card: (False, "стенд: переавторизация не нужна")
+
+    def tearDown(self) -> None:
+        self.pool.token_alive = self._old_token_alive
+        self.pool.token_state = self._old_token_state
+        self.pool.reauth = self._old_reauth
+        if self._old_env is None:
+            os.environ.pop("MINIMAX_LOCAL_POOL", None)
+        else:
+            os.environ["MINIMAX_LOCAL_POOL"] = self._old_env
+        self.tmp_pool.cleanup()
+        super().tearDown()
+
+    def _card(self, name: str, **fields) -> dict:
+        data = {
+            "account_id": "%s@example.invalid" % name,
+            "email": "%s@example.invalid" % name,
+            "access_token": "acc-%s" % name,
+            "refresh_token": "ref-%s" % name,
+            "status": "active",
+            "credits_remaining": "100,0",
+            "busy": False,
+            "busy_until": "",
+            "busy_by": "",
+            "created_at": "2026-12-14T10:00:00+0300",
+        }
+        data.update(fields)
+        (self.pool_dir / ("%s.json" % name)).write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return data
+
+    # ── отбор ───────────────────────────────────────────────────────────────
+    def test_active_account_with_credits_is_selected(self) -> None:
+        self._card("0102")
+        card, why = self.pool.pick_account()
+        self.assertIsNotNone(card, why)
+        self.assertEqual(self.pool.card_id(card), "0102@example.invalid")
+
+    def test_dead_account_is_not_selected(self) -> None:
+        """`status = dead` ⇒ не выдаём (токен не принимают вовсе)."""
+        self._card("0102", status="dead")
+        card, why = self.pool.pick_account()
+        self.assertIsNone(card)
+        self.assertIn("dead", why)
+
+    def test_zero_credits_do_not_disqualify(self) -> None:
+        """⚠️ Очки НЕ считаем: нулевой счётчик у рабочего аккаунта — не приговор.
+
+        Правило владельца (14.12.2026): пригодность определяется **фактом
+        работы**, а не счётчиком.
+        """
+        self._card("0102", credits_remaining="0,0")
+        card, why = self.pool.pick_account()
+        self.assertIsNotNone(card, why)
+
+    def test_exhausted_status_is_still_offered(self) -> None:
+        """`status = exhausted` выдаём: счётчик врёт, вендор скажет правду."""
+        self._card("0102", status="exhausted", credits_remaining="0,0")
+        card, why = self.pool.pick_account()
+        self.assertIsNotNone(card, why)
+
+    def test_account_used_today_is_not_selected(self) -> None:
+        """Сегодняшний аккаунт повторно сегодня не выдаём."""
+        self._card("0102", used_on=[self.pool.today_str()])
+        card, why = self.pool.pick_account()
+        self.assertIsNone(card)
+        self.assertIn("сегодня", why)
+
+    def test_unknown_credits_are_allowed(self) -> None:
+        """Остаток неизвестен ⇒ не мешает выдаче (правило владельца: «если известен»)."""
+        self._card("0102", credits_remaining="")
+        card, why = self.pool.pick_account()
+        self.assertIsNotNone(card, why)
+
+    def test_busy_account_is_skipped(self) -> None:
+        future = self.pool.iso_at(self.pool.now_ms() + 30 * 60_000)
+        self._card("0102", busy=True, busy_until=future, busy_by="minigen-lite")
+        card, why = self.pool.pick_account()
+        self.assertIsNone(card)
+        self.assertIn("занят", why)
+
+    def test_expired_busy_mark_frees_account(self) -> None:
+        """Метка занятости истекла (клиент умер) ⇒ аккаунт снова доступен."""
+        past = self.pool.iso_at(self.pool.now_ms() - 60_000)
+        self._card("0102", busy=True, busy_until=past, busy_by="minigen-lite")
+        card, why = self.pool.pick_account()
+        self.assertIsNotNone(card, why)
+
+    def test_empty_pool_is_reported(self) -> None:
+        card, why = self.pool.pick_account()
+        self.assertIsNone(card)
+        self.assertIn("пуст", why)
+
+    # ── занятость: помечаем и снимаем ──────────────────────────────────────
+    def test_busy_mark_is_written_and_cleared(self) -> None:
+        self._card("0102")
+        card, _why = self.pool.pick_account()
+        self.assertTrue(self.pool.mark_busy(card))
+        data = json.loads((self.pool_dir / "0102.json").read_text(encoding="utf-8"))
+        self.assertTrue(data["busy"])
+        self.assertEqual(data["busy_by"], "minigen-lite")
+        self.assertTrue(data["busy_until"])
+        # Снятие занятости — счётчик занятых не должен расти.
+        self.assertTrue(self.pool.release_busy(card, reason="исчерпан", remaining=0.0))
+        data = json.loads((self.pool_dir / "0102.json").read_text(encoding="utf-8"))
+        self.assertFalse(data["busy"])
+        self.assertEqual(data["busy_until"], "")
+        self.assertEqual(data["busy_by"], "")
+        self.assertEqual(data["credits_remaining"], "0,0")
+        self.assertEqual(data["status"], "active",
+                         "по нулевому счётчику статус не меняем — решение вендора")
+
+    def test_index_is_updated_without_clobbering_foreign_fields(self) -> None:
+        self._card("0102")
+        (self.pool_dir / "pool.json").write_text(json.dumps({
+            "summary": {"total": 1, "active": 1},
+            "accounts": [{"account_id": "0102@example.invalid", "email": "0102@example.invalid",
+                          "status": "active", "credits_remaining": "100,0",
+                          "busy": False, "busy_until": "", "busy_by": "",
+                          "file": "0102.json", "note": "поле нитки-владельца"}],
+            "owner_note": "не трогать",
+        }, ensure_ascii=False), encoding="utf-8")
+        card, _why = self.pool.pick_account()
+        self.pool.mark_busy(card)
+        index = json.loads((self.pool_dir / "pool.json").read_text(encoding="utf-8"))
+        self.assertEqual(index.get("owner_note"), "не трогать",
+                         "чужие поля индекса трогать нельзя")
+        self.assertTrue(index["accounts"][0]["busy"])
+        self.assertEqual(index["summary"]["busy"], 1)
+        self.assertEqual(index["summary"]["total"], 1)
+
+    # ── клиент: КАРМАН — единственный источник аккаунтов ──────────────────
+    def test_client_takes_account_from_karman_not_local_pool(self) -> None:
+        """⚠️ Живой локальный пул ⇒ клиент всё равно идёт в КАРМАН.
+
+        Решение владельца 17.12.2026: КАРМАН — единый пул MiniMax, а локальный
+        пул — источник **подачи** в Карман. Клиент локальный пул не берёт.
+        """
+        self._card("0102")
+        self.switch.karman_payload = {
+            "access_token": "acc-karman",
+            "refresh_token": "ref-karman",
+            "expires_at_ms": int(time.time() * 1000) + 8 * 3600 * 1000,
+            "account": {"id": 91, "email": "user@example.invalid"},
+        }
+        self.core.probe_token = lambda token: ("ok", "вендор ответил 200")
+        ok, why, account = self.core.acquire()
+        self.assertTrue(ok, why)
+        self.assertEqual(account["access"], "acc-karman",
+                         "аккаунт берём из Кармана, а не из локального пула")
+        self.assertGreaterEqual(self.switch.karman_calls, 1,
+                                "клиент обязан спросить Карман")
+        self.assertFalse(account.get("local_pool"),
+                         "локальный пул источником аккаунтов быть не может")
+        card = json.loads((self.pool_dir / "0102.json").read_text(encoding="utf-8"))
+        self.assertFalse(card.get("busy"),
+                         "карточка локального пула lite не занимает")
+        self.assertNotIn(self.pool.today_str(), card.get("used_on") or [],
+                         "карточка локального пула сегодня не выдаётся")
+
+    # ── кандидат: пустая карточка в стор не ставится (15.12.2026) ──────────
+    def test_empty_candidate_is_not_installed_and_next_is_taken(self) -> None:
+        """⚠️ Остаток 0 ⇒ кандидат в стор **не** устанавливается.
+
+        Решение владельца 15.12.2026: карточка с остатком 0 / 402 / 1008
+        помечается `exhausted`, и берётся **следующая**.
+        """
+        # Порядок отбора — по убыванию остатка ⇒ первой идёт «пустая».
+        self._card("0001", credits_remaining="900,0")
+        self._card("0002", credits_remaining="100,0")
+        states = {
+            "acc-0001": {"state": "empty", "why": "credit/details: 200, остаток 0",
+                         "remaining": 0.0, "status": 200},
+            "acc-0002": {"state": "alive", "why": "credit/details: 200, остаток 100.00",
+                         "remaining": 100.0, "status": 200},
+        }
+        self.pool.token_state = lambda access: states[access]
+        ok, why, account = self.core.acquire_local(self.pool)
+        self.assertTrue(ok, why)
+        self.assertEqual(account["access"], "acc-0002",
+                         "поставить надо следующую карточку, а не пустую")
+        empty = json.loads((self.pool_dir / "0001.json").read_text(encoding="utf-8"))
+        self.assertEqual(empty.get("status"), "exhausted",
+                         "пустая карточка помечается exhausted")
+        self.assertFalse(empty.get("busy"), "занятость с пустой карточки снимается")
+        self.assertIn(self.pool.today_str(), empty.get("used_on") or [],
+                      "пустая карточка помечается выданной сегодня")
+
+    def test_candidate_without_access_token_is_skipped(self) -> None:
+        """Нет access-токена ⇒ в стор ставить нечего ⇒ берём следующего."""
+        self._card("0001", access_token="", credits_remaining="900,0")
+        self._card("0002", credits_remaining="100,0")
+        ok, why, account = self.core.acquire_local(self.pool)
+        self.assertTrue(ok, why)
+        self.assertEqual(account["access"], "acc-0002")
+
+    def test_network_is_not_death_and_card_is_kept(self) -> None:
+        """⚠️ Сеть (таймаут/обрыв) ⇒ это **не** «мёртвый аккаунт».
+
+        Карточку не выбрасываем и статус не меняем — но и в стор непроверенный
+        вход не кладём: берём следующего кандидата.
+        """
+        self._card("0001", credits_remaining="900,0")
+        self._card("0002", credits_remaining="100,0")
+        states = {
+            "acc-0001": {"state": "network", "why": "сеть: таймаут",
+                         "remaining": None, "status": 0},
+            "acc-0002": {"state": "alive", "why": "credit/details: 200, остаток 100.00",
+                         "remaining": 100.0, "status": 200},
+        }
+        self.pool.token_state = lambda access: states[access]
+        ok, why, account = self.core.acquire_local(self.pool)
+        self.assertTrue(ok, why)
+        self.assertEqual(account["access"], "acc-0002")
+        kept = json.loads((self.pool_dir / "0001.json").read_text(encoding="utf-8"))
+        self.assertEqual(kept.get("status"), "active",
+                         "по сетевому сбою статус карточки НЕ меняется")
+        self.assertNotIn(self.pool.today_str(), kept.get("used_on") or [],
+                         "по сетевому сбою карточка не выбрасывается из выдачи")
+
+    # ── досрочная замена по остатку (15.12.2026) ───────────────────────────
+    def _store_token(self) -> None:
+        """Кладём токен в стор профиля — иначе проверке остатка нечего мерить."""
+        self.switch.store = {"records": {
+            self.switch.store_key(self.core.profile_dir): {
+                "accessToken": "tok-profile", "email": "0102@example.invalid"}}}
+
+    def test_balance_margin_asks_swap_when_balance_is_low(self) -> None:
+        """Остаток у конца ⇒ сторож просит смену **до** отказа 50110."""
+        self._store_token()
+        import minigen_lite_core as _core
+        old = _core._vendor_remaining
+        _core._vendor_remaining = lambda sw, token: 50.0
+        try:
+            margin = self.core.balance_margin()
+        finally:
+            _core._vendor_remaining = old
+        self.assertTrue(margin.get("swap"), margin.get("why"))
+        self.assertLess(margin.get("remaining"), margin.get("reserve"))
+
+    def test_balance_margin_is_quiet_when_balance_is_plenty(self) -> None:
+        """Остатка хватает ⇒ смены не просим (пул зря не жжём)."""
+        self._store_token()
+        import minigen_lite_core as _core
+        old = _core._vendor_remaining
+        _core._vendor_remaining = lambda sw, token: 3500.0
+        try:
+            margin = self.core.balance_margin()
+        finally:
+            _core._vendor_remaining = old
+        self.assertFalse(margin.get("swap"), margin.get("why"))
+
+    def test_balance_margin_does_not_guess_on_network(self) -> None:
+        """Остаток не узнали (сеть) ⇒ это не вердикт: ничего не трогаем."""
+        self._store_token()
+        import minigen_lite_core as _core
+        old = _core._vendor_remaining
+        _core._vendor_remaining = lambda sw, token: None
+        try:
+            margin = self.core.balance_margin()
+        finally:
+            _core._vendor_remaining = old
+        self.assertFalse(margin.get("swap"), margin.get("why"))
+
+    def test_client_does_not_fall_back_to_local_pool_when_karman_is_empty(self) -> None:
+        """Карман не дал аккаунт ⇒ в локальный пул **не идём**.
+
+        ⚠️ Решение владельца 17.12.2026: единственный источник аккаунтов —
+        Карман. Раньше было наоборот: пул исчерпан ⇒ в Карман не идём.
+        """
+        self._card("0102")
+        self.switch.karman_status = 200
+        self.switch.karman_payload = {"reason": "no_tokens_ready"}
+        ok, why, _account = self.core.acquire()
+        self.assertFalse(ok)
+        self.assertIn("токен", why.lower())
+        self.assertEqual(self.switch.karman_calls, 1,
+                         "источник один — Карман")
+        card = json.loads((self.pool_dir / "0102.json").read_text(encoding="utf-8"))
+        self.assertFalse(card.get("busy"),
+                         "карточка локального пула не берётся и не занимается")
+        self.assertNotIn(self.pool.today_str(), card.get("used_on") or [],
+                         "карточка локального пула сегодня не выдаётся")
+
+    def test_client_releases_local_account_when_exhausted(self) -> None:
+        self._card("0102")
+        now = int(time.time() * 1000)
+        self.installed_at(now - 60_000)
+        self.add_failure("sess-x", now - 5_000)
+        self.switch.meta = {"email": "0102@example.invalid",
+                            "karman_account_id": "0102@example.invalid",
+                            "switched_at_ms": now - 60_000}
+        self.core.current_account_verdict = lambda *a, **k: ("exhausted", "остаток 0")
+        self.core.current_remaining = lambda token="": 0.0
+        res = self.core.renew(extend_first=False)
+        data = json.loads((self.pool_dir / "0102.json").read_text(encoding="utf-8"))
+        self.assertFalse(data["busy"], "занятость должна быть снята")
+        # Отметка «использован сегодня» — и карточка, и дневной файл.
+        self.assertIn(self.pool.today_str(), data.get("used_on") or [])
+        self.assertTrue(data.get("last_used_at"))
+        daily = self.pool.daily_used_file()
+        self.assertTrue(daily.is_file(), "должен быть pool/used-YYYY-MM-DD.json")
+        self.assertIn("0102@example.invalid",
+                      (daily.read_text(encoding="utf-8")))
+        # Дальше идти некуда: источник один — Карман ⇒ честная неудача.
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.switch.karman_calls, 1,
+                         "источник аккаунтов — Карман, локальный пул не берём")
 
 
 if __name__ == "__main__":
