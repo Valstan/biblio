@@ -1810,6 +1810,12 @@ class LiteCore:
             self.log("предохранитель Кармана открыт, но аккаунт нужен сейчас — "
                      "иду в Карман")
         project, target = self.karman_target()
+        # ⚠️ **Не долбим один и тот же аккаунт** (живой случай 18.12.2026,
+        # 13:19): Карман отдаёт по кругу, а в кругу сейчас один аккаунт с нулём
+        # очков ⇒ lite спрашивал 25 раз подряд и получал его же. Хватит двух:
+        # если Карман **повторил** аккаунт — все, что он может дать, мы уже
+        # видели ⇒ ждём следующего прохода (или подачи в Карман).
+        seen_ids: set[str] = set()
         for attempt in range(1, MAX_PULL_TRIES + 1):
             status, payload = self.karman_available(project, target)
             if status != 200:
@@ -1838,6 +1844,16 @@ class LiteCore:
                 self.note_karman_ok()
                 return False, "готовых токенов нет (reason=%s)" % reason, {}
             karman_id = account.get("id")
+            email_hint = str(account.get("email") or "")
+            seen_key = str(karman_id or email_hint or "")
+            if seen_key and seen_key in seen_ids:
+                # ⚠️ Карман **повторил** аккаунт ⇒ дальше круга идти некуда.
+                self.log("Карман отдаёт тот же аккаунт (%s) — прошу следующий позже"
+                         % (email_hint or seen_key))
+                return False, ("Карман отдаёт тот же аккаунт (%s) — беру следующий "
+                               "позже" % (email_hint or seen_key)), {}
+            if seen_key:
+                seen_ids.add(seen_key)
             try:
                 expires = int(payload.get("expires_at_ms") or 0)
             except (TypeError, ValueError):
