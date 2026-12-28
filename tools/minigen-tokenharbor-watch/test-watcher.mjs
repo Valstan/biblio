@@ -265,7 +265,7 @@ await sleep(150);
 assert.equal(prompts.length, beforeF, 'no free account -> no resume');
 // Даём пулу аккаунт — pending-сессия должна сама подхватить его на повторе.
 availableQueue.push(offer(20, 'retry-f', 'thk_retry_f'));
-for (let i = 0; i < 20 && !prompts.some((p) => p.sessionId === 'session-f'); i += 1) await sleep(20);
+for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-f'); i += 1) await sleep(25);
 assert.ok(prompts.some((p) => p.sessionId === 'session-f'), 'pending session resumed after key appears');
 
 // 8. Credential cannot be confirmed -> no resume.
@@ -286,7 +286,7 @@ ctx.credentials.resolve = async (ref) => {
   return value ? { value, source: 'stored' } : undefined;
 };
 availableQueue.push(offer(21, 'retry-g', 'thk_retry_g'));
-for (let i = 0; i < 20 && !prompts.some((p) => p.sessionId === 'session-g'); i += 1) await sleep(20);
+for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-g'); i += 1) await sleep(25);
 assert.ok(prompts.some((p) => p.sessionId === 'session-g'), 'pending session resumed after credential restored');
 
 // 9. Duplicate key already used by another provider -> released, next account taken.
@@ -353,11 +353,14 @@ assert.ok(
 assert.ok(catalogCalls > 0, 'catalog was requested');
 assert.ok(setCalls.length > setBeforeJ, 'credential set');
 
-// 12. По умолчанию частотный лимит пережидаем, а не меняем аккаунт.
-const dirWait = mkdtempSync(join(tmpdir(), 'minigen-th-wait-'));
+// 12. Частотный лимит: берём самый старый по использованию аккаунт с остатком
+// лимита, а не ждём и не крутим тот же ключ.
+const dirWait = mkdtempSync(join(tmpdir(), 'minigen-th-rate-'));
 const ctxWait = makeContext();
 await sleep(600);
-const tWait = Date.now();
+credentials.set('P1_API_KEY', 'thk_rate_old');
+credentials.set('P2_API_KEY', 'thk_rate_other');
+const tWait = Date.now() + 1000;
 const errWait = {
   type: 'turn/end',
   seq: 3,
@@ -370,7 +373,7 @@ const errWait = {
         message: '429: {"message":"Rate limit reached. You can send your next request in 30 s.","type":"rate_limit_exceeded","code":"rate_limit_exceeded"}',
         code: 'RATE_LIMIT',
         status: 429,
-        providerRetryAfterMs: 100,
+        providerRetryAfterMs: 30000,
       },
     },
   },
@@ -378,6 +381,35 @@ const errWait = {
 addSession('session-wait', [turnStart(0, tWait - 10, 1), requestHeader(1, 'p1', 1), errWait]);
 const setBeforeWait = setCalls.length;
 const reportBeforeWait = reportCalls.length;
+catalogQueue.push([
+  {
+    id: 41,
+    name: 'recent',
+    project: 'Test',
+    used_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    available_at: null,
+    used_pct: 10,
+    exhausted: false,
+    reset_at: null,
+    invalid: false,
+    checked_at: null,
+    key_hash: 'hash-recent',
+  },
+  {
+    id: 40,
+    name: 'oldest',
+    project: 'Test',
+    used_at: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
+    available_at: null,
+    used_pct: 10,
+    exhausted: false,
+    reset_at: null,
+    invalid: false,
+    checked_at: null,
+    key_hash: 'hash-oldest',
+  },
+]);
+availableQueue.push(offer(40, 'oldest', 'thk_rate_new'));
 apply(ctxWait, {
   statePath: join(dirWait, 'state.json'),
   logPath: join(dirWait, 'watch.log'),
@@ -394,10 +426,13 @@ apply(ctxWait, {
 });
 await sleep(80);
 eventHandler({ id: 'session-wait', header: { id: 'session-wait' } }, errWait);
-for (let i = 0; i < 20 && !prompts.some((p) => p.sessionId === 'session-wait'); i += 1) await sleep(20);
-assert.equal(setCalls.length, setBeforeWait, 'rate limit must not rotate account by default');
-assert.equal(reportCalls.length, reportBeforeWait, 'rate limit must not report key by default');
-assert.ok(prompts.some((p) => p.sessionId === 'session-wait'), 'session resumed after retry-after');
+for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-wait'); i += 1) await sleep(25);
+assert.equal(setCalls.length, setBeforeWait + 1, 'rate limit rotates account by default');
+assert.equal(reportCalls.length, reportBeforeWait + 1, 'rate limit reports old key');
+assert.equal(reportCalls[reportBeforeWait].outcome, 'rate_limited');
+assert.equal(reportCalls[reportBeforeWait].key, 'thk_rate_old');
+assert.equal(credentials.get('P1_API_KEY'), 'thk_rate_new', 'oldest idle account installed');
+assert.ok(prompts.some((p) => p.sessionId === 'session-wait'), 'session resumed after rotation');
 ctxWait._cleanup?.();
 
 // State must not contain raw keys.

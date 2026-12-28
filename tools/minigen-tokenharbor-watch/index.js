@@ -64,11 +64,15 @@ const DEFAULTS = {
   // Если старше 2 часов свободных нет — берём самый старый свободный, чтобы
   // работа не вставала.
   fallbackToAnyFree: true,
-  // Частотный лимит TokenHarbor оказался общим по IP: перебор аккаунтов его
-  // не лечит. По умолчанию ждём retry-after и продолжаем ту же сессию.
-  // true — старое поведение: менять аккаунт и на частотном лимите.
-  rotateOnRateLimit: false,
+  // Частотный лимит: берём другой аккаунт из пула — самый старый по
+  // использованию, но с неисчерпанным лимитом, чтобы пауза у него уже
+  // закончилась. false — ждать retry-after и продолжать с тем же ключом.
+  rotateOnRateLimit: true,
   rateLimitMarginMs: 5000,
+  // Аккаунт с ответом «No active plan» / выключенными free-моделями не
+  // помечаем исчерпанным: его нужно активировать в TokenHarbor. Пропускаем
+  // его в подборе на это время.
+  unavailableSkipMs: 30 * 60 * 1000,
   // Сколько раз подряд пробовать получить другой аккаунт, если вендор/проверка
   // забраковали выданный.
   maxKeyPickAttempts: 4,
@@ -107,6 +111,7 @@ function emptyState() {
     providers: {},
     handled: {},
     attempts: {},
+    skipped: {},
     nextSweepAt: 0,
     nextKeyRetryAt: 0,
     lastError: null,
@@ -208,6 +213,18 @@ function providerOfTurn(events, turn, boundarySeq) {
   return null;
 }
 
+/** Последний выбор модели в сессии до конца хода: провайдер/модель. */
+function selectedModelOfSession(events, boundarySeq) {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (boundarySeq !== undefined && typeof ev.seq === 'number' && ev.seq > boundarySeq) continue;
+    if (ev.type === 'model/selection' && ev.data?.provider) {
+      return { provider: ev.data.provider, model: ev.data.model ?? null };
+    }
+  }
+  return null;
+}
+
 function turnStartTime(events, turn, boundarySeq) {
   let fallback = null;
   for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -254,6 +271,7 @@ export function apply(ctx, config) {
   let sweepTimer = null;
   let heartbeatTimer = null;
   let retryTimer = null;
+  let retryTimerAt = null;
   let disposeEvent = null;
   let providerRoutesCache = {};
 
@@ -291,6 +309,7 @@ export function apply(ctx, config) {
       if (!state.providers || typeof state.providers !== 'object') state.providers = {};
       if (!state.handled || typeof state.handled !== 'object') state.handled = {};
       if (!state.attempts || typeof state.attempts !== 'object') state.attempts = {};
+      if (!state.skipped || typeof state.skipped !== 'object') state.skipped = {};
       return state;
     } catch (error) {
       log('state: не прочитан (' + String(error?.message ?? error) + '), начинаю с пустого');
@@ -598,13 +617,14 @@ export function apply(ctx, config) {
       if (a.id === reportedAccountId) continue;
       if (a.invalid) continue;
       if (a.exhausted) continue;
+      if (state.skipped[a.id]?.until > now) continue;
       const resetAt = a.reset_at ? Date.parse(a.reset_at) : 0;
       const resetPassed = resetAt > 0 && resetAt <= now;
       if (typeof a.used_pct === 'number' && a.used_pct >= 100 && !resetPassed) continue;
       if (usedHashes.has(a.key_hash)) continue;
-      const availableAt = a.available_at ? Date.parse(a.available_at) : 0;
-      const busy = availableAt > now;
-      if (busy && a.project && a.project !== cfg.consumer) continue;
+      // Занятость в КАРМАНе (7-суточное окно другого проекта) не мешает
+      // использовать аккаунт: важно, что лимит не исчерпан, ключ не стоит
+      // в провайдерах DSH и аккаунт давно не использовался (пауза прошла).
       candidates.push(a);
     }
     const idle = candidates.filter((a) => {
@@ -725,9 +745,26 @@ export function apply(ctx, config) {
           lastReason = 'ключ отклонён вендором';
           continue;
         }
-        if (check.kind === 'exhausted' || check.kind === 'unavailable') {
+        if (check.kind === 'exhausted') {
           await reportKey(data.key, 'exhausted', data.account.id);
           lastReason = 'лимит уже исчерпан';
+          continue;
+        }
+        if (check.kind === 'unavailable') {
+          // «No active plan» / free-модели выключены — это не исчерпанный лимит.
+          // Аккаунт нужно активировать в TokenHarbor; не сжигаем ему 7 дней.
+          await reportKey(data.key, 'released', data.account.id);
+          state.skipped[data.account.id] = {
+            until: nowMs() + cfg.unavailableSkipMs,
+            reason: 'no_active_plan',
+          };
+          saveState();
+          log(
+            'аккаунт #' +
+              data.account.id +
+              ' без активного плана (free models не включены) — пропускаю; включите free models в TokenHarbor',
+          );
+          lastReason = 'нет активного плана';
           continue;
         }
         // Сеть/429/непонятный ответ: доверяем данным КАРМАНа, но не берём
@@ -840,7 +877,24 @@ export function apply(ctx, config) {
       markHandled(item);
       return null;
     }
-    item.providerId = providerId;
+    const selected = selectedModelOfSession(snapshot.events, item.seq);
+    if (selected && selected.provider && selected.provider !== providerId) {
+      log(
+        'сессия ' +
+          shortId(item.sessionId) +
+          ': в сессии выбрана модель провайдера ' +
+          selected.provider +
+          ', а ошибка пришла от ' +
+          providerId +
+          ' — ключ упавшего провайдера не меняю, продолжаю с выбранным',
+      );
+      item.providerId = selected.provider;
+      item.failedProviderId = providerId;
+      item.modelMismatch = true;
+    } else {
+      item.providerId = providerId;
+      item.failedProviderId = providerId;
+    }
     item.outcome = outcome;
     item.turnStartedAt = turnStartTime(snapshot.events, item.turn, item.seq);
     if (outcome === 'rate_limited' && !cfg.rotateOnRateLimit) {
@@ -881,7 +935,8 @@ export function apply(ctx, config) {
       markHandled(item);
       return true;
     }
-    const providerId = providerOfTurn(snapshot.events, item.turn, item.seq);
+    const selected = selectedModelOfSession(snapshot.events, item.seq);
+    const providerId = selected?.provider ?? providerOfTurn(snapshot.events, item.turn, item.seq);
     if (providerId && providerId !== item.providerId) {
       log(
         'сессия ' +
@@ -895,17 +950,23 @@ export function apply(ctx, config) {
       markHandled(item);
       return true;
     }
+    pruneState();
     const arr = Array.isArray(state.attempts[item.sessionId]) ? state.attempts[item.sessionId] : [];
     if (arr.length >= cfg.maxAttemptsPerSession) {
+      // Не хороним сессию навсегда: после окна попыток ждём ещё раз.
+      // Иначе одна серия частых ошибок оставляла нитку висеть до ручного вмешательства.
+      item.notBefore = nowMs() + cfg.attemptWindowMs + 1000;
+      pending.set(item.key, item);
       log(
         'сессия ' +
           shortId(item.sessionId) +
           ': ' +
           arr.length +
-          ' продолжений за окно — останавливаюсь, нужен человек',
+          ' продолжений за окно — пауза до ' +
+          iso(item.notBefore),
       );
-      markHandled(item);
-      return true;
+      saveState();
+      return false;
     }
     try {
       await ctx.sessionController.prompt(
@@ -953,31 +1014,39 @@ export function apply(ctx, config) {
   async function processPending() {
     if (!ready || stopped || processing) return;
     if (pending.size === 0) return;
-    if (nowMs() < state.nextKeyRetryAt) return;
+    if (nowMs() < state.nextKeyRetryAt) {
+      scheduleWakeAt(state.nextKeyRetryAt);
+      return;
+    }
     processing = (async () => {
       try {
+        pruneState();
         const allItems = [...pending.values()];
         if (allItems.length === 0) return;
         const now = nowMs();
         const items = allItems.filter((item) => !item.notBefore || item.notBefore <= now);
-        if (items.length === 0) {
-          state.nextKeyRetryAt = Math.min(...allItems.map((item) => item.notBefore || now));
-          saveState();
-          return;
-        }
+        if (items.length === 0) return;
         const byProvider = new Map();
+        let nextWake = null;
         for (const item of items) {
           const prepared = await prepareItem(item);
           if (!prepared) continue;
+          if (prepared.notBefore && prepared.notBefore > nowMs()) {
+            // Частотный лимит: ждём retry-after, а не шлём «продолжай» сразу.
+            if (nextWake === null || prepared.notBefore < nextWake) nextWake = prepared.notBefore;
+            continue;
+          }
           if (!byProvider.has(prepared.providerId)) byProvider.set(prepared.providerId, []);
           byProvider.get(prepared.providerId).push(prepared);
         }
+        if (nextWake !== null) scheduleWakeAt(nextWake);
         for (const [providerId, group] of byProvider) {
           if (stopped) return;
+          const rotateGroup = group.filter((item) => !item.modelMismatch);
           let needsFresh = false;
-          for (const item of group) {
-            // Частотный лимит по умолчанию пережидаем, а не меняем аккаунт:
-            // он общий по IP, свежий ключ не помогает.
+          for (const item of rotateGroup) {
+            // Частотный лимит по умолчанию лечим сменой аккаунта на самый
+            // старый по использованию с остатком лимита.
             if (item.outcome === 'rate_limited' && !cfg.rotateOnRateLimit) continue;
             if (itemNeedsFreshKey(item)) {
               needsFresh = true;
@@ -986,7 +1055,15 @@ export function apply(ctx, config) {
           }
           const ref = credentialRefFor(providerId);
           let ok = true;
-          if (needsFresh) {
+          if (rotateGroup.length === 0) {
+            // Выбор модели в сессии указывает на другого провайдера:
+            // ключ упавшего не трогаем, только проверяем, что у выбранного есть ключ.
+            ok = await credentialReady(ref);
+            if (!ok) {
+              const oldKey = await resolveCredential(ref);
+              ok = await rotateProvider(providerId, group[0].outcome, oldKey);
+            }
+          } else if (needsFresh) {
             const oldKey = await resolveCredential(ref);
             ok = await rotateProvider(providerId, group[0].outcome, oldKey);
           } else {
@@ -1011,12 +1088,15 @@ export function apply(ctx, config) {
       } finally {
         processing = null;
         if (pending.size && ready && !stopped) {
-          if (nowMs() >= state.nextKeyRetryAt) {
+          const wake = nextPendingWakeAt();
+          const retryAt = state.nextKeyRetryAt > nowMs() ? state.nextKeyRetryAt : 0;
+          const target = wake && retryAt ? Math.min(wake, retryAt) : wake || retryAt;
+          if (target) {
+            scheduleWakeAt(target);
+          } else {
             queueMicrotask(() => {
               void processPending();
             });
-          } else {
-            scheduleRetry();
           }
         }
       }
@@ -1024,14 +1104,34 @@ export function apply(ctx, config) {
     await processing;
   }
 
-  function scheduleRetry() {
-    if (retryTimer || stopped) return;
-    const delay = Math.max(0, state.nextKeyRetryAt - nowMs());
+  function nextPendingWakeAt() {
+    let earliest = null;
+    for (const item of pending.values()) {
+      if (item.notBefore && item.notBefore > nowMs()) {
+        if (earliest === null || item.notBefore < earliest) earliest = item.notBefore;
+      }
+    }
+    return earliest;
+  }
+
+  function scheduleWakeAt(timestamp) {
+    if (stopped) return;
+    if (retryTimer) {
+      if (retryTimerAt !== null && retryTimerAt <= timestamp) return;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryTimerAt = timestamp;
     retryTimer = setTimeout(() => {
       retryTimer = null;
+      retryTimerAt = null;
       void processPending();
-    }, delay);
+    }, Math.max(0, timestamp - nowMs()));
     retryTimer.unref?.();
+  }
+
+  function scheduleRetry() {
+    scheduleWakeAt(state.nextKeyRetryAt);
   }
 
   function enqueue(item) {
