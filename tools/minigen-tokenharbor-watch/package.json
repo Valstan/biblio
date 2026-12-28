@@ -1,0 +1,24 @@
+{
+  "name": "@local/minigen-tokenharbor-watch",
+  "version": "1.4.1",
+  "private": true,
+  "type": "module",
+  "description": "MiniGen watcher: rotates the TokenHarbor key on quota errors and resumes interrupted DSH sessions.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

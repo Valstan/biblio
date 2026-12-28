@@ -1,0 +1,9 @@
+# MiniGen — сторож TokenHarbor-ключа для DSH.
+# Плагин следит за turn/end с ошибкой free_tier_limit_reached (и 401/403),
+# берёт свежий ключ у КАРМАНа, кладёт его в TOKENHARBOR_API_KEY и шлёт «продолжай».
+- insert:
+    - id: minigen-tokenharbor-watch
+      name: '@local/minigen-tokenharbor-watch'
+      config:
+        consumer: MiniGen-DSH
+        resumeExistingOnStart: true

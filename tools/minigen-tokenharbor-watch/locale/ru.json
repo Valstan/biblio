@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Сторож TokenHarbor в MiniGen",
+    "description": "Берёт свежий ключ TokenHarbor у КАРМАНа, когда кончился бесплатный лимит, и продолжает прерванные сессии DSH.",
+    "detail": "docs/DETAIL.md"
+  }
+}
