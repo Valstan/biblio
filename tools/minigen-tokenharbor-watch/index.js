@@ -1055,6 +1055,7 @@ export function apply(ctx, config) {
           }
           const ref = credentialRefFor(providerId);
           let ok = true;
+          let rotated = false;
           if (rotateGroup.length === 0) {
             // Выбор модели в сессии указывает на другого провайдера:
             // ключ упавшего не трогаем, только проверяем, что у выбранного есть ключ.
@@ -1062,20 +1063,27 @@ export function apply(ctx, config) {
             if (!ok) {
               const oldKey = await resolveCredential(ref);
               ok = await rotateProvider(providerId, group[0].outcome, oldKey);
+              rotated = ok;
             }
           } else if (needsFresh) {
             const oldKey = await resolveCredential(ref);
             ok = await rotateProvider(providerId, group[0].outcome, oldKey);
+            rotated = ok;
           } else {
             ok = await credentialReady(ref);
             if (!ok) {
               const oldKey = await resolveCredential(ref);
               ok = await rotateProvider(providerId, group[0].outcome, oldKey);
+              rotated = ok;
             }
           }
           if (!ok) continue; // элементы остаются в pending до следующей попытки
           for (const item of group) {
             if (stopped) return;
+            // Смена аккаунта — это не повтор той же ошибки: сессии даётся
+            // новая попытка, иначе пять смен подряд останавливали работу
+            // на полчаса, хотя аккаунты ещё есть.
+            if (rotated) delete state.attempts[item.sessionId];
             pending.delete(item.key);
             await resumeSession(item);
           }
