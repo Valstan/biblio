@@ -17,6 +17,7 @@
 | [video-downloader](tools/video-downloader/) | Скачать все видео со страницы (yt-dlp + ffmpeg из pip) |
 | [net-monitor](tools/net-monitor/) | Трей Windows: жив ли интернет (IP и DNS раздельно), статус VPN, смена DNS |
 | [minigen-gui](tools/minigen-gui/) | «МиниГен» одной программой: окно с областями, статистикой, сетью и чатом с нейросетью (Electron + React, ядро на Python) |
+| [minigen-tokenharbor-watch](tools/minigen-tokenharbor-watch/) | Сторож TokenHarbor для DSH: ловит ошибки лимита, меняет ключ провайдера из пула КАРМАНа, продолжает сессии |
 
 ## Музей: старые наработки
 

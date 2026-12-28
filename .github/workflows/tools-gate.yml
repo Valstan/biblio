@@ -21,11 +21,13 @@ on:
       # нечитаем для PowerShell — задача планировщика не создалась, а CI
       # молчал, потому что эта папка не запускала гейт).
       - 'tools/minigen-lite/**'
+      - 'tools/minigen-tokenharbor-watch/**'
   push:
     branches: [master]
     paths:
       - 'tools/minimax-project-areas/**'
       - 'tools/minigen-lite/**'
+      - 'tools/minigen-tokenharbor-watch/**'
       - '.github/workflows/tools-gate.yml'
       - 'docs/SESSION_HANDOFF.md'
       - 'docs/brain/**'
@@ -168,3 +170,7 @@ jobs:
       # дублирует) и сбой отправки НЕ роняет саму смену аккаунта.
       - name: Приёмка «сигнал смены аккаунта [account-switch]» (заказ владельца 10.12.2026)
         run: python3 tools/minimax-project-areas/test_account_switch_signal.py
+      - name: Приёмка сторожа TokenHarbor для DSH
+        run: |
+          node --check tools/minigen-tokenharbor-watch/index.js
+          node tools/minigen-tokenharbor-watch/test-watcher.mjs

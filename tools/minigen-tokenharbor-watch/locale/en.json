@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MiniGen TokenHarbor watcher",
+    "description": "Rotates the TokenHarbor API key from Karman when the free allowance runs out and resumes interrupted DSH sessions.",
+    "detail": "docs/DETAIL.md"
+  }
+}
