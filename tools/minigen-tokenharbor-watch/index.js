@@ -952,7 +952,7 @@ export function apply(ctx, config) {
     }
     pruneState();
     const arr = Array.isArray(state.attempts[item.sessionId]) ? state.attempts[item.sessionId] : [];
-    if (arr.length >= cfg.maxAttemptsPerSession) {
+    if (arr.length >= cfg.maxAttemptsPerSession && item.outcome !== 'rate_limited') {
       // Не хороним сессию навсегда: после окна попыток ждём ещё раз.
       // Иначе одна серия частых ошибок оставляла нитку висеть до ручного вмешательства.
       item.notBefore = nowMs() + cfg.attemptWindowMs + 1000;
