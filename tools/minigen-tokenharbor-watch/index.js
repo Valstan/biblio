@@ -64,10 +64,10 @@ const DEFAULTS = {
   // Если старше 2 часов свободных нет — берём самый старый свободный, чтобы
   // работа не вставала.
   fallbackToAnyFree: true,
-  // Частотный лимит: берём другой аккаунт из пула — самый старый по
-  // использованию, но с неисчерпанным лимитом, чтобы пауза у него уже
-  // закончилась. false — ждать retry-after и продолжать с тем же ключом.
-  rotateOnRateLimit: true,
+  // Частотный лимит free-моделей фактически общий (как минимум по IP):
+  // перебор аккаунтов его не обходит и только жжёт пул. По умолчанию ждём
+  // retry-after и продолжаем с тем же ключом; true — менять аккаунт.
+  rotateOnRateLimit: false,
   rateLimitMarginMs: 5000,
   // Аккаунт с ответом «No active plan» / выключенными free-моделями не
   // помечаем исчерпанным: его нужно активировать в TokenHarbor. Пропускаем
@@ -897,7 +897,7 @@ export function apply(ctx, config) {
     }
     item.outcome = outcome;
     item.turnStartedAt = turnStartTime(snapshot.events, item.turn, item.seq);
-    if (outcome === 'rate_limited' && !cfg.rotateOnRateLimit) {
+    if (outcome === 'rate_limited' && !cfg.rotateOnRateLimit && !item.notBefore) {
       item.retryAfterMs = rateLimitWaitMs(boundary.data?.reason);
       item.notBefore = nowMs() + item.retryAfterMs + cfg.rateLimitMarginMs;
     }
@@ -1096,20 +1096,34 @@ export function apply(ctx, config) {
       } finally {
         processing = null;
         if (pending.size && ready && !stopped) {
-          const wake = nextPendingWakeAt();
-          const retryAt = state.nextKeyRetryAt > nowMs() ? state.nextKeyRetryAt : 0;
-          const target = wake && retryAt ? Math.min(wake, retryAt) : wake || retryAt;
-          if (target) {
-            scheduleWakeAt(target);
-          } else {
+          if (hasReadyPending() && nowMs() >= state.nextKeyRetryAt) {
             queueMicrotask(() => {
               void processPending();
             });
+          } else {
+            const wake = nextPendingWakeAt();
+            const retryAt = state.nextKeyRetryAt > nowMs() ? state.nextKeyRetryAt : 0;
+            const target = wake && retryAt ? Math.min(wake, retryAt) : wake || retryAt;
+            if (target) {
+              scheduleWakeAt(target);
+            } else {
+              queueMicrotask(() => {
+                void processPending();
+              });
+            }
           }
         }
       }
     })();
     await processing;
+  }
+
+  function hasReadyPending() {
+    const now = nowMs();
+    for (const item of pending.values()) {
+      if (!item.notBefore || item.notBefore <= now) return true;
+    }
+    return false;
   }
 
   function nextPendingWakeAt() {

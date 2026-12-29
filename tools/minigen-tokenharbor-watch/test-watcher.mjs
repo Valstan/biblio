@@ -423,6 +423,7 @@ apply(ctxWait, {
   noKeyRetryMs: 80,
   retryDelayMs: 80,
   rateLimitMarginMs: 50,
+  rotateOnRateLimit: true,
 });
 await sleep(80);
 eventHandler({ id: 'session-wait', header: { id: 'session-wait' } }, errWait);
@@ -434,6 +435,59 @@ assert.equal(reportCalls[reportBeforeWait].key, 'thk_rate_old');
 assert.equal(credentials.get('P1_API_KEY'), 'thk_rate_new', 'oldest idle account installed');
 assert.ok(prompts.some((p) => p.sessionId === 'session-wait'), 'session resumed after rotation');
 ctxWait._cleanup?.();
+
+// 13. По умолчанию частотный лимит пережидаем, аккаунт не меняем.
+const dirWaitDefault = mkdtempSync(join(tmpdir(), 'minigen-th-wait-default-'));
+const ctxWaitDefault = makeContext();
+const tWaitDefault = Date.now() + 1000;
+const errWaitDefault = {
+  type: 'turn/end',
+  seq: 3,
+  time: tWaitDefault,
+  data: {
+    turn: 1,
+    reason: {
+      kind: 'error',
+      error: {
+        message: '429: {"message":"Rate limit reached. You can send your next request in 1 s.","type":"rate_limit_exceeded","code":"rate_limit_exceeded"}',
+        code: 'RATE_LIMIT',
+        status: 429,
+        providerRetryAfterMs: 100,
+      },
+    },
+  },
+};
+addSession('session-wait-default', [
+  turnStart(0, tWaitDefault - 10, 1),
+  requestHeader(1, 'p1', 1),
+  errWaitDefault,
+]);
+const setBeforeWaitDefault = setCalls.length;
+const reportBeforeWaitDefault = reportCalls.length;
+apply(ctxWaitDefault, {
+  statePath: join(dirWaitDefault, 'state.json'),
+  logPath: join(dirWaitDefault, 'watch.log'),
+  secretsEnvPath: envPath,
+  consumer: 'Test',
+  sweepIntervalMs: 100000,
+  heartbeatMs: 100000,
+  resumeExistingOnStart: false,
+  existingMaxAgeMs: 100000000,
+  minIdleMinutes: 120,
+  noKeyRetryMs: 80,
+  retryDelayMs: 80,
+  rateLimitMarginMs: 50,
+});
+await sleep(80);
+eventHandler({ id: 'session-wait-default', header: { id: 'session-wait-default' } }, errWaitDefault);
+for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-wait-default'); i += 1) await sleep(25);
+assert.equal(setCalls.length, setBeforeWaitDefault, 'rate limit must not rotate by default');
+assert.equal(reportCalls.length, reportBeforeWaitDefault, 'rate limit must not report key by default');
+assert.ok(
+  prompts.some((p) => p.sessionId === 'session-wait-default'),
+  'session resumed after retry-after by default',
+);
+ctxWaitDefault._cleanup?.();
 
 // State must not contain raw keys.
 const st = JSON.parse(readFileSync(statePath, 'utf8'));
