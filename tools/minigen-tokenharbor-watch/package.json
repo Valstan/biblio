@@ -1,6 +1,6 @@
 {
   "name": "@local/minigen-tokenharbor-watch",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "type": "module",
   "description": "MiniGen watcher: rotates the TokenHarbor key on quota errors and resumes interrupted DSH sessions.",

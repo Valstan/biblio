@@ -384,6 +384,9 @@ export function apply(ctx, config) {
               apiKeyEnv: p.apiKeyEnv,
               baseURL: p.baseURL,
               displayName: p.displayName,
+              models: Array.isArray(p.models)
+                ? p.models.map((m) => (typeof m === 'string' ? m : m?.id)).filter(Boolean)
+                : [],
             };
           }
         }
@@ -397,6 +400,9 @@ export function apply(ctx, config) {
             apiKeyEnv: raw.apiKeyEnv,
             baseURL: raw.baseURL,
             displayName: raw.displayName,
+            models: Array.isArray(raw.models)
+              ? raw.models.map((m) => (typeof m === 'string' ? m : m?.id)).filter(Boolean)
+              : [],
           };
         }
       }
@@ -889,13 +895,39 @@ export function apply(ctx, config) {
       markHandled(item);
       return null;
     }
-    if (outcome === 'invalid' && !isTokenHarborProvider(providerId)) {
+    const selected = selectedModelOfSession(snapshot.events, item.seq);
+    const configured = refreshProviderRoutes();
+    const configuredIds = Object.keys(configured);
+    const selectedIsRemoved =
+      selected?.provider &&
+      configuredIds.length === 1 &&
+      !configured[selected.provider] &&
+      selected.provider !== configuredIds[0];
+    if (selectedIsRemoved) {
+      const targetProvider = configuredIds[0];
+      const targetModels = configured[targetProvider]?.models ?? [];
+      const targetModel = targetModels.includes(selected.model)
+        ? selected.model
+        : targetModels[0] ?? selected.model ?? 'deepseek-v4.1-flash:free';
+      item.rebind = { provider: targetProvider, model: targetModel };
+      item.providerId = targetProvider;
+      item.failedProviderId = providerId;
+      item.modelMismatch = true;
+      log(
+        'сессия ' +
+          shortId(item.sessionId) +
+          ': провайдер ' +
+          selected.provider +
+          ' удалён из настроек — переключаю на ' +
+          targetProvider +
+          '/' +
+          targetModel,
+      );
+    } else if (outcome === 'invalid' && !isTokenHarborProvider(providerId)) {
       log('сессия ' + shortId(item.sessionId) + ': 401/403 у провайдера ' + providerId + ' не TokenHarbor — не трогаю');
       markHandled(item);
       return null;
-    }
-    const selected = selectedModelOfSession(snapshot.events, item.seq);
-    if (selected && selected.provider && selected.provider !== providerId) {
+    } else if (selected && selected.provider && selected.provider !== providerId) {
       log(
         'сессия ' +
           shortId(item.sessionId) +
@@ -952,9 +984,9 @@ export function apply(ctx, config) {
       markHandled(item);
       return true;
     }
-    const selected = selectedModelOfSession(snapshot.events, item.seq);
+    const selected = item.rebind ? null : selectedModelOfSession(snapshot.events, item.seq);
     const providerId = selected?.provider ?? providerOfTurn(snapshot.events, item.turn, item.seq);
-    if (providerId && providerId !== item.providerId) {
+    if (!item.rebind && providerId && providerId !== item.providerId) {
       log(
         'сессия ' +
           shortId(item.sessionId) +
@@ -966,6 +998,36 @@ export function apply(ctx, config) {
       );
       markHandled(item);
       return true;
+    }
+    if (item.rebind) {
+      try {
+        if (typeof ctx.sessionController.selectModel === 'function') {
+          await ctx.sessionController.selectModel({
+            sessionId: item.sessionId,
+            provider: item.rebind.provider,
+            model: item.rebind.model,
+          });
+          log(
+            'сессия ' +
+              shortId(item.sessionId) +
+              ': модель переключена на ' +
+              item.rebind.provider +
+              '/' +
+              item.rebind.model,
+          );
+        } else {
+          log('сессия ' + shortId(item.sessionId) + ': selectModel недоступен — продолжаю как есть');
+        }
+      } catch (error) {
+        log(
+          'сессия ' +
+            shortId(item.sessionId) +
+            ': не удалось переключить модель — ' +
+            String(error?.message ?? error),
+        );
+        pending.set(item.key, item);
+        return false;
+      }
     }
     pruneState();
     const arr = Array.isArray(state.attempts[item.sessionId]) ? state.attempts[item.sessionId] : [];
