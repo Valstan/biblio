@@ -85,6 +85,9 @@ const DEFAULTS = {
   attemptWindowMs: 30 * 60 * 1000,
   // Запасное сравнение по времени, если в логе сессии нет turn/start.
   swapGraceMs: 2 * 60 * 1000,
+  // Один активный контур: free-модели TokenHarbor упираются в общий лимит на IP,
+  // поэтому одновременно продолжается только одна сессия.
+  singleSession: true,
   // Явный список провайдеров TokenHarbor (если baseURL в конфиге не прочитать).
   providers: [],
 };
@@ -274,6 +277,7 @@ export function apply(ctx, config) {
   let retryTimerAt = null;
   let disposeEvent = null;
   let providerRoutesCache = {};
+  const running = new Set();
 
   mkdirSync(dirname(cfg.statePath), { recursive: true });
   mkdirSync(dirname(cfg.logPath), { recursive: true });
@@ -380,6 +384,9 @@ export function apply(ctx, config) {
               apiKeyEnv: p.apiKeyEnv,
               baseURL: p.baseURL,
               displayName: p.displayName,
+              models: Array.isArray(p.models)
+                ? p.models.map((m) => (typeof m === 'string' ? m : m?.id)).filter(Boolean)
+                : [],
             };
           }
         }
@@ -393,11 +400,27 @@ export function apply(ctx, config) {
             apiKeyEnv: raw.apiKeyEnv,
             baseURL: raw.baseURL,
             displayName: raw.displayName,
+            models: Array.isArray(raw.models)
+              ? raw.models.map((m) => (typeof m === 'string' ? m : m?.id)).filter(Boolean)
+              : [],
           };
         }
       }
     }
-    if (Object.keys(next).length > 0) providerRoutesCache = next;
+    if (Object.keys(next).length > 0) {
+      providerRoutesCache = next;
+      // Провайдеры, удалённые из настроек DSH, забываем и в state: иначе
+      // они продолжают исключать свои аккаунты из подбора.
+      let changed = false;
+      for (const pid of Object.keys(state.providers)) {
+        if (!next[pid]) {
+          delete state.providers[pid];
+          changed = true;
+          log('провайдер ' + pid + ' больше не настроен — убираю из состояния');
+        }
+      }
+      if (changed) saveState();
+    }
     return providerRoutesCache;
   }
 
@@ -872,13 +895,39 @@ export function apply(ctx, config) {
       markHandled(item);
       return null;
     }
-    if (outcome === 'invalid' && !isTokenHarborProvider(providerId)) {
+    const selected = selectedModelOfSession(snapshot.events, item.seq);
+    const configured = refreshProviderRoutes();
+    const configuredIds = Object.keys(configured);
+    const selectedIsRemoved =
+      selected?.provider &&
+      configuredIds.length === 1 &&
+      !configured[selected.provider] &&
+      selected.provider !== configuredIds[0];
+    if (selectedIsRemoved) {
+      const targetProvider = configuredIds[0];
+      const targetModels = configured[targetProvider]?.models ?? [];
+      const targetModel = targetModels.includes(selected.model)
+        ? selected.model
+        : targetModels[0] ?? selected.model ?? 'deepseek-v4.1-flash:free';
+      item.rebind = { provider: targetProvider, model: targetModel };
+      item.providerId = targetProvider;
+      item.failedProviderId = providerId;
+      item.modelMismatch = true;
+      log(
+        'сессия ' +
+          shortId(item.sessionId) +
+          ': провайдер ' +
+          selected.provider +
+          ' удалён из настроек — переключаю на ' +
+          targetProvider +
+          '/' +
+          targetModel,
+      );
+    } else if (outcome === 'invalid' && !isTokenHarborProvider(providerId)) {
       log('сессия ' + shortId(item.sessionId) + ': 401/403 у провайдера ' + providerId + ' не TokenHarbor — не трогаю');
       markHandled(item);
       return null;
-    }
-    const selected = selectedModelOfSession(snapshot.events, item.seq);
-    if (selected && selected.provider && selected.provider !== providerId) {
+    } else if (selected && selected.provider && selected.provider !== providerId) {
       log(
         'сессия ' +
           shortId(item.sessionId) +
@@ -935,9 +984,9 @@ export function apply(ctx, config) {
       markHandled(item);
       return true;
     }
-    const selected = selectedModelOfSession(snapshot.events, item.seq);
+    const selected = item.rebind ? null : selectedModelOfSession(snapshot.events, item.seq);
     const providerId = selected?.provider ?? providerOfTurn(snapshot.events, item.turn, item.seq);
-    if (providerId && providerId !== item.providerId) {
+    if (!item.rebind && providerId && providerId !== item.providerId) {
       log(
         'сессия ' +
           shortId(item.sessionId) +
@@ -949,6 +998,36 @@ export function apply(ctx, config) {
       );
       markHandled(item);
       return true;
+    }
+    if (item.rebind) {
+      try {
+        if (typeof ctx.sessionController.selectModel === 'function') {
+          await ctx.sessionController.selectModel({
+            sessionId: item.sessionId,
+            provider: item.rebind.provider,
+            model: item.rebind.model,
+          });
+          log(
+            'сессия ' +
+              shortId(item.sessionId) +
+              ': модель переключена на ' +
+              item.rebind.provider +
+              '/' +
+              item.rebind.model,
+          );
+        } else {
+          log('сессия ' + shortId(item.sessionId) + ': selectModel недоступен — продолжаю как есть');
+        }
+      } catch (error) {
+        log(
+          'сессия ' +
+            shortId(item.sessionId) +
+            ': не удалось переключить модель — ' +
+            String(error?.message ?? error),
+        );
+        pending.set(item.key, item);
+        return false;
+      }
     }
     pruneState();
     const arr = Array.isArray(state.attempts[item.sessionId]) ? state.attempts[item.sessionId] : [];
@@ -980,6 +1059,7 @@ export function apply(ctx, config) {
       );
       arr.push(nowMs());
       state.attempts[item.sessionId] = arr;
+      running.add(item.sessionId);
       log(
         'сессия ' +
           shortId(item.sessionId) +
@@ -1014,6 +1094,7 @@ export function apply(ctx, config) {
   async function processPending() {
     if (!ready || stopped || processing) return;
     if (pending.size === 0) return;
+    if (cfg.singleSession && running.size > 0) return;
     if (nowMs() < state.nextKeyRetryAt) {
       scheduleWakeAt(state.nextKeyRetryAt);
       return;
@@ -1086,6 +1167,7 @@ export function apply(ctx, config) {
             if (rotated) delete state.attempts[item.sessionId];
             pending.delete(item.key);
             await resumeSession(item);
+            if (cfg.singleSession && running.has(item.sessionId)) return;
           }
         }
       } catch (error) {
@@ -1124,6 +1206,43 @@ export function apply(ctx, config) {
       if (!item.notBefore || item.notBefore <= now) return true;
     }
     return false;
+  }
+
+  /** При старте подхватить уже идущие ходы, чтобы не запустить вторую сессию. */
+  async function hydrateRunning() {
+    if (!cfg.singleSession) return;
+    try {
+      const records = await ctx.sessionQuery.listSessions();
+      for (const record of records) {
+        if (!record?.live) continue;
+        const header = record.header;
+        if (!header || header.origin === 'subagent') continue;
+        let snapshot;
+        try {
+          snapshot = await ctx.sessionQuery.readSession(header.id);
+        } catch {
+          continue;
+        }
+        const boundary = lastTurnBoundary(snapshot.events);
+        if (boundary && boundary.type !== 'turn/end') running.add(header.id);
+      }
+    } catch (error) {
+      log('hydrateRunning: ' + String(error?.message ?? error));
+    }
+  }
+
+  /** Убрать сессии, у которых ход уже закончился, но событие не дошло. */
+  async function reconcileRunning() {
+    if (!cfg.singleSession || running.size === 0) return;
+    for (const id of [...running]) {
+      try {
+        const snapshot = await ctx.sessionQuery.readSession(id);
+        const boundary = lastTurnBoundary(snapshot.events);
+        if (!boundary || boundary.type === 'turn/end') running.delete(id);
+      } catch {
+        running.delete(id);
+      }
+    }
   }
 
   function nextPendingWakeAt() {
@@ -1168,6 +1287,7 @@ export function apply(ctx, config) {
     if (nowMs() < state.nextSweepAt) return;
     state.nextSweepAt = nowMs() + cfg.sweepIntervalMs;
     saveState();
+    await reconcileRunning();
     let records;
     try {
       records = await ctx.sessionQuery.listSessions();
@@ -1221,16 +1341,28 @@ export function apply(ctx, config) {
 
   ctx.effect(() => {
     (async () => {
-      log('сторож запущен (consumer=' + cfg.consumer + ', пул провайдеров)');
+      log('сторож запущен (consumer=' + cfg.consumer + ', пул провайдеров' + (cfg.singleSession ? ', одна сессия' : '') + ')');
       refreshProviderRoutes();
+      await hydrateRunning();
       ready = true;
 
       disposeEvent = ctx.on('session/event', (session, event) => {
         try {
+          if (event?.type === 'turn/start') {
+            running.add(session.id);
+            return;
+          }
           if (event?.type !== 'turn/end') return;
-          if (session?.header?.origin === 'subagent') return;
+          running.delete(session.id);
+          if (session?.header?.origin === 'subagent') {
+            void processPending();
+            return;
+          }
           const outcome = classifyError(event.data?.reason);
-          if (!outcome) return;
+          if (!outcome) {
+            void processPending();
+            return;
+          }
           enqueue({
             sessionId: session.id,
             turn: event.data.turn,

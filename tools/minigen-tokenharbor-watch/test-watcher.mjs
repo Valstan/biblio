@@ -133,6 +133,7 @@ apply(ctx, {
   logPath,
   secretsEnvPath: envPath,
   consumer: 'Test',
+  singleSession: false,
   sweepIntervalMs: 100000,
   heartbeatMs: 100000,
   resumeExistingOnStart: true,
@@ -415,6 +416,7 @@ apply(ctxWait, {
   logPath: join(dirWait, 'watch.log'),
   secretsEnvPath: envPath,
   consumer: 'Test',
+  singleSession: false,
   sweepIntervalMs: 100000,
   heartbeatMs: 100000,
   resumeExistingOnStart: false,
@@ -469,6 +471,7 @@ apply(ctxWaitDefault, {
   logPath: join(dirWaitDefault, 'watch.log'),
   secretsEnvPath: envPath,
   consumer: 'Test',
+  singleSession: false,
   sweepIntervalMs: 100000,
   heartbeatMs: 100000,
   resumeExistingOnStart: false,
@@ -488,6 +491,51 @@ assert.ok(
   'session resumed after retry-after by default',
 );
 ctxWaitDefault._cleanup?.();
+
+// 14. Одна активная сессия: вторая ждёт завершения первой.
+sessions.clear();
+const dirSingle = mkdtempSync(join(tmpdir(), 'minigen-th-single-'));
+const ctxSingle = makeContext();
+const tS = Date.now() - 2000;
+const errS1 = errorEnd(3, tS, 1, WEEKLY);
+const errS2 = errorEnd(3, tS + 1, 1, WEEKLY);
+addSession('session-single-1', [turnStart(0, tS - 10, 1), requestHeader(1, 'p1', 1), errS1]);
+addSession('session-single-2', [turnStart(0, tS - 10, 1), requestHeader(1, 'p1', 1), errS2]);
+availableQueue.push(offer(70, 'single', 'thk_single'));
+apply(ctxSingle, {
+  statePath: join(dirSingle, 'state.json'),
+  logPath: join(dirSingle, 'watch.log'),
+  secretsEnvPath: envPath,
+  consumer: 'Test',
+  singleSession: true,
+  sweepIntervalMs: 100000,
+  heartbeatMs: 100000,
+  resumeExistingOnStart: false,
+  existingMaxAgeMs: 100000000,
+  minIdleMinutes: 120,
+  noKeyRetryMs: 80,
+  retryDelayMs: 80,
+});
+await sleep(80);
+eventHandler({ id: 'session-single-1', header: { id: 'session-single-1' } }, errS1);
+for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-single-1'); i += 1) await sleep(25);
+assert.ok(prompts.some((p) => p.sessionId === 'session-single-1'), 'first session resumed');
+eventHandler({ id: 'session-single-2', header: { id: 'session-single-2' } }, errS2);
+await sleep(150);
+assert.ok(
+  !prompts.some((p) => p.sessionId === 'session-single-2'),
+  'second session must wait for the first',
+);
+eventHandler(
+  { id: 'session-single-1', header: { id: 'session-single-1' } },
+  completed(4, Date.now(), 1),
+);
+for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-single-2'); i += 1) await sleep(25);
+assert.ok(
+  prompts.some((p) => p.sessionId === 'session-single-2'),
+  'second session resumed after the first completed',
+);
+ctxSingle._cleanup?.();
 
 // State must not contain raw keys.
 const st = JSON.parse(readFileSync(statePath, 'utf8'));
