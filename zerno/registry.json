@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "updated_at": "2027-01-02",
+  "description": "Реестр локальных сетей ЗЕРНО: версия, формат, статус, где лежит пакет, опубликованы ли веса.",
+  "source": {
+    "repo": "Valstan/sarafan",
+    "catalog": "neural_nets/catalog.json",
+    "commit": "4b9d8674eba94463f4c9316e9836fdee566321a0",
+    "pr": 1494,
+    "note": "снимок закоммиченного каталога; живой рабочий каталог Сарафана может быть новее — сверять при обновлении"
+  },
+  "models": [
+    {
+      "id": "zernosp",
+      "name": "ZernoSP",
+      "version": "1.0.0",
+      "format": "zernosp/1",
+      "status": "prod",
+      "package": "packages/zernosp/1.0.0",
+      "weights_published": false,
+      "model_bytes": 30982471,
+      "model_sha256": "afe144b8b08dbdf44bcaf4ed68145495f2693f17e668154ae3dc3b7a14b9dc7b"
+    },
+    {
+      "id": "zernodc",
+      "name": "ZernoDC",
+      "version": "1.0.0",
+      "format": "zernodc/1",
+      "status": "prod",
+      "package": null,
+      "weights_published": false,
+      "model_bytes": 1252557,
+      "model_sha256": "fca8b853c1f693939189644b2825ad6d1e1fa11be4593e75134916f96a3089f9"
+    },
+    {
+      "id": "zernocv",
+      "name": "ZernoCV",
+      "version": "0.1.0",
+      "format": "zernocnv/1",
+      "status": "prod",
+      "package": null,
+      "weights_published": false,
+      "model_bytes": 946494,
+      "model_sha256": "a5ece125cf51f33b10bec1015ed24430a7e2de2a2d368ed7125622d03a5dde13"
+    },
+    {
+      "id": "zernoaj",
+      "name": "ZernoAJ",
+      "version": "0.1.0",
+      "format": "zernoadj/1",
+      "status": "prod",
+      "package": null,
+      "weights_published": false,
+      "model_bytes": 91589,
+      "model_sha256": "4aab67bc2bbd7fc6fe7b53b98ddfad8ffe8643406cb1e742e5d229964e6f2da6"
+    },
+    {
+      "id": "zernor",
+      "name": "ZernoR",
+      "version": "0.1.0",
+      "format": "zerne-rating/2",
+      "status": "experimental",
+      "package": null,
+      "weights_published": false,
+      "model_bytes": 476,
+      "model_sha256": "5c683a66c7f7de9e22485d36a837f9d3d5a175ec5875d3650116f81f753c3729"
+    }
+  ]
+}

@@ -1,6 +1,37 @@
 # SESSION_HANDOFF — biblio
 
-Updated: 2027-01-01 (Зерно-Мозг: read-only FTS5-прототип и gold-набор в tools/zerno-mozg/; ветка feat/zerno-mozg-prototype)
+Updated: 2027-01-02 (Зерно: сухой пакет ZernoSP и реестр моделей в zerno/; веса не опубликованы; ветка feat/zerno-dry-package)
+
+## Зерно: сухой пакет ZernoSP и реестр моделей (02.01.2027)
+
+### Статус
+
+**Сделано в репозитории.** В `zerno/` — спецификация пакета, реестр моделей и сухой пакет `packages/zernosp/1.0.0/` (manifest, MODEL_CARD, dataset manifest, WEIGHTS.md; весов нет). Веса не опубликованы, сырой корпус не входит. Проверка — `zerno/verify.py`.
+
+### Что сделано
+
+- `zerno/SPEC.md` — формат пакета/реестра, владение, веса и данные, версии, установка.
+- `zerno/registry.json` — пять сетей ЗЕРНО по закоммиченному `neural_nets/catalog.json` Сарафана (снимок `4b9d867`); пакет пока только у ZernoSP.
+- `zerno/packages/zernosp/1.0.0/` — сухой пакет: manifest (sha256/размер снимка 01.01.2027, веса не опубликованы), MODEL_CARD, dataset_manifest, WEIGHTS.md.
+- `zerno/verify.py` — проверка manifest/артефактов, sha256/размера локальных весов, согласованности реестра.
+- `zerno/test_zerno_package.py` — приёмка (в CI `tools-gate`).
+- `zerno/templates/`, `zerno/README.md` — шаблоны, границы и порядок обновления.
+
+### Проверено
+
+- `python zerno/verify.py zerno/packages/zernosp/1.0.0 --registry zerno/registry.json` — package OK (dry-run warning), registry OK.
+- `python zerno/test_zerno_package.py` — ALL OK.
+- `python tools/minimax-project-areas/test_brain_system.py` — проверено после правки передачи смены.
+
+### Следующий шаг
+
+- Экспорт весов ZernoSP с боевой машины Сарафана → `verify --weights`; canary; публикация Release asset — после слова владельца.
+- Golden-тест и `install` в пакет; пакеты остальных сетей — по мере надобности.
+
+### Открытые вопросы
+
+- Публиковать ли веса ZernoSP в публичном `biblio` после canary (или только manifest/карточку).
+- Нужно ли включать `install` в первый пакет или оставить ручную установку.
 
 ## Зерно-Мозг: FTS5-прототип и gold-набор (01.01.2027 — нитка владельца «продолжай нитку»)
 
