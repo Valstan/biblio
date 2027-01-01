@@ -22,12 +22,14 @@ on:
       # молчал, потому что эта папка не запускала гейт).
       - 'tools/minigen-lite/**'
       - 'tools/minigen-tokenharbor-watch/**'
+      - 'tools/zerno-mozg/**'
   push:
     branches: [master]
     paths:
       - 'tools/minimax-project-areas/**'
       - 'tools/minigen-lite/**'
       - 'tools/minigen-tokenharbor-watch/**'
+      - 'tools/zerno-mozg/**'
       - '.github/workflows/tools-gate.yml'
       - 'docs/SESSION_HANDOFF.md'
       - 'docs/brain/**'
@@ -174,3 +176,5 @@ jobs:
         run: |
           node --check tools/minigen-tokenharbor-watch/index.js
           node tools/minigen-tokenharbor-watch/test-watcher.mjs
+      - name: Приёмка Зерно-Мозга (FTS5-поиск, MCP, свежесть)
+        run: python3 tools/zerno-mozg/test_zerno_mozg.py

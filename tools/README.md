@@ -12,6 +12,7 @@
 | [net-monitor](net-monitor/) | Трей-значок «жив ли интернет» + VPN-статус + «через что идёт сайт» + тест/смена DNS | PowerShell + WinForms, ноль зависимостей |
 | [minigen-gui](minigen-gui/) | «МиниГен» одной программой: окно с областями, статистикой, сетью, журналом и чатом с встроенной нейросетью | Electron + React + TypeScript, ядро (сторожа) на Python |
 | [minigen-lite](minigen-lite/) | «МиниГен» лайт: одна функция — бесшовно переавторизовывать профиль десктопа по умолчанию свежими аккаунтами из кармана | Python + tkinter, ядро переиспользует `minimax-switch.py` |
+| [zerno-mozg](zerno-mozg/) | Read-only поиск по памяти Мозга и git-корпусу: SQLite FTS5, MCP-инструмент `zerno_search` с цитатами `path:line` | Python + SQLite FTS5 |
 | [minigen-tokenharbor-watch](minigen-tokenharbor-watch/) | Сторож TokenHarbor для DeepSeek Harness: ловит ошибки лимита, меняет ключ в упавшем провайдере из пула КАРМАНа, продолжает сессии | DSH Host-плагин (Node.js) |
 
 Тяжёлое (venv, модели) в git не кладётся — см. `.gitignore` внутри каждого инструмента;

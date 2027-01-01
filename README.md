@@ -18,6 +18,7 @@
 | [net-monitor](tools/net-monitor/) | Трей Windows: жив ли интернет (IP и DNS раздельно), статус VPN, смена DNS |
 | [minigen-gui](tools/minigen-gui/) | «МиниГен» одной программой: окно с областями, статистикой, сетью и чатом с нейросетью (Electron + React, ядро на Python) |
 | [minigen-tokenharbor-watch](tools/minigen-tokenharbor-watch/) | Сторож TokenHarbor для DSH: ловит ошибки лимита, меняет ключ провайдера из пула КАРМАНа, продолжает сессии |
+| [zerno-mozg](tools/zerno-mozg/) | Read-only поиск по памяти Мозга и git-корпусу (SQLite FTS5, MCP `zerno_search`, цитаты `path:line`) |
 
 ## Музей: старые наработки
 
