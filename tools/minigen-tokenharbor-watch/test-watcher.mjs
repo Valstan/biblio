@@ -459,6 +459,7 @@ const errWaitDefault = {
     },
   },
 };
+sessions.clear();
 addSession('session-wait-default', [
   turnStart(0, tWaitDefault - 10, 1),
   requestHeader(1, 'p1', 1),
