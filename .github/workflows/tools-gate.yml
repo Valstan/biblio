@@ -23,6 +23,7 @@ on:
       - 'tools/minigen-lite/**'
       - 'tools/minigen-tokenharbor-watch/**'
       - 'tools/zerno-mozg/**'
+      - 'zerno/**'
   push:
     branches: [master]
     paths:
@@ -30,6 +31,7 @@ on:
       - 'tools/minigen-lite/**'
       - 'tools/minigen-tokenharbor-watch/**'
       - 'tools/zerno-mozg/**'
+      - 'zerno/**'
       - '.github/workflows/tools-gate.yml'
       - 'docs/SESSION_HANDOFF.md'
       - 'docs/brain/**'
@@ -178,3 +180,5 @@ jobs:
           node tools/minigen-tokenharbor-watch/test-watcher.mjs
       - name: Приёмка Зерно-Мозга (FTS5-поиск, MCP, свежесть)
         run: python3 tools/zerno-mozg/test_zerno_mozg.py
+      - name: Приёмка реестра и сухого пакета ЗЕРНО
+        run: python3 zerno/test_zerno_package.py

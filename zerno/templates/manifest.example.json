@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "package_status": "dry-run",
+  "id": "example",
+  "name": "Example",
+  "version": "0.1.0",
+  "format": "example/1",
+  "status": "experimental",
+  "purpose": "Что делает сеть.",
+  "source": {
+    "repo": "Valstan/owner-repo",
+    "commit": "0000000000000000000000000000000000000000",
+    "pr": 0,
+    "catalog": "path/to/catalog.json",
+    "card": "path/to/card.md",
+    "paths": [
+      "path/to/code.py"
+    ]
+  },
+  "weights": {
+    "file": "model.bin",
+    "bytes": 1,
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "snapshot_at": "2027-01-02",
+    "published": false,
+    "storage": "не опубликованы",
+    "note": ""
+  },
+  "runtime": {
+    "python": "3.12",
+    "inference": "stdlib",
+    "training": "?",
+    "model_path_env": "EXAMPLE_MODEL_PATH",
+    "deploy_env": []
+  },
+  "eval": {
+    "holdout": "?",
+    "action": 0,
+    "theme": 0,
+    "measurement": "?",
+    "note": "?"
+  },
+  "artifacts": {
+    "model_card": "MODEL_CARD.md",
+    "dataset_manifest": "dataset_manifest.json",
+    "weights": null,
+    "golden_test": null,
+    "install": null
+  },
+  "publication": {
+    "weights": "not published",
+    "raw_data": "never",
+    "canary": "pending"
+  },
+  "created_at": "2027-01-02",
+  "updated_at": "2027-01-02"
+}

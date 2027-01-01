@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "model": "zernosp",
+  "version": "1.0.0",
+  "sources": [
+    {
+      "name": "content_classifications",
+      "kind": "verdicts",
+      "note": "тексты постов и вердикты классификатора"
+    },
+    {
+      "name": "classification_corrections",
+      "kind": "operator_corrections",
+      "note": "последняя правка оператора главнее; вес 2.0"
+    }
+  ],
+  "period": "не экспортирован; holdout 20–27.12.2026",
+  "filters": [
+    "тексты короче 20 символов отбрасываются",
+    "правка оператора весит 2.0, согласие 1.0"
+  ],
+  "volumes": {
+    "limit": 500000,
+    "holdout_days": 7,
+    "measurement_posts": 2000
+  },
+  "splits": {
+    "holdout": "последние 7 дней",
+    "train": "остальное"
+  },
+  "classes": {
+    "action": [
+      "publish",
+      "delete",
+      "hold"
+    ],
+    "theme": "канонический список тем Сарафана (9 тем, D-282); точный словарь — в весах/экспорте"
+  },
+  "feature_space": "2^21 корзин; слова/биграммы, район, сообщество, топонимы, дубли; см. MODEL_CARD.md",
+  "raw_data_included": false,
+  "pii": "сырой корпус и правки оператора в пакет не входят; экспорт — только с боевой машины Сарафана",
+  "publication": "dataset manifest публичен; сырые данные — нет"
+}

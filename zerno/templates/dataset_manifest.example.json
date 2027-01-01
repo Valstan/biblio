@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "model": "example",
+  "version": "0.1.0",
+  "sources": [
+    {
+      "name": "source_table",
+      "kind": "verdicts",
+      "note": "что это за данные"
+    }
+  ],
+  "period": "какой период",
+  "filters": [
+    "какие фильтры"
+  ],
+  "volumes": {
+    "rows": 0
+  },
+  "splits": {
+    "holdout": "как режется"
+  },
+  "classes": {
+    "action": [
+      "a",
+      "b"
+    ],
+    "theme": "список тем"
+  },
+  "feature_space": "какие признаки",
+  "raw_data_included": false,
+  "pii": "почему сырые данные не входят",
+  "publication": "что публично, что нет"
+}

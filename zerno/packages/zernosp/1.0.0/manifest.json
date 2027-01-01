@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "package_status": "dry-run",
+  "id": "zernosp",
+  "name": "ZernoSP",
+  "version": "1.0.0",
+  "format": "zernosp/1",
+  "status": "prod",
+  "purpose": "Сортировка постов: publish/delete/hold и тема; движок классификатора, фильтр уверенного delete (0.95) и подсказка в ленте.",
+  "source": {
+    "repo": "Valstan/sarafan",
+    "commit": "4b9d8674eba94463f4c9316e9836fdee566321a0",
+    "pr": 1494,
+    "catalog": "neural_nets/catalog.json",
+    "card": "neural_nets/ZernoSP.md",
+    "paths": [
+      "modules/classifier/zerne/sortpost.py",
+      "modules/classifier/zerne/net.py",
+      "modules/classifier/zerne/linear.py",
+      "modules/classifier/zerne/grains.py",
+      "modules/classifier/zerne/corpus.py",
+      "modules/classifier/zerne/engine.py",
+      "modules/classifier/zerne/filter.py",
+      "modules/classifier/zerne/hook.py",
+      "modules/classifier/zerne/cleaning.py",
+      "modules/classifier/zerne/retrain.py",
+      "modules/classifier/zerne/store.py",
+      "scripts/zerne_train.py",
+      "docs/ZERNO.md"
+    ]
+  },
+  "weights": {
+    "file": "model.zrn",
+    "bytes": 30982471,
+    "sha256": "afe144b8b08dbdf44bcaf4ed68145495f2693f17e668154ae3dc3b7a14b9dc7b",
+    "snapshot_at": "2027-01-01",
+    "published": false,
+    "storage": "не опубликованы: экспорт только с боевой машины Сарафана; публикация — Release asset после canary и решения владельца",
+    "note": "живая модель обновляется онлайн-хуком и недельным переобучением — sha256 справочный"
+  },
+  "runtime": {
+    "python": "3.12",
+    "inference": "stdlib",
+    "training": "PostgreSQL + requirements.txt",
+    "model_path_env": "ZERNE_MODEL_PATH",
+    "deploy_env": [
+      "ZERNE_ENGINE_ENABLED=1",
+      "ZERNE_FILTER_ENABLED=1",
+      "ZERNE_FILTER_THRESHOLD=0.95"
+    ]
+  },
+  "eval": {
+    "holdout": "20–27.12.2026",
+    "action": 0.847,
+    "theme": 0.736,
+    "measurement": "31.12.2026, 2000 реальных постов: модель 31 019 515 Б; загрузка 0,40–0,46 с; RSS ~72,7 МБ, пик при загрузке ~227 МБ; assess ~0,55 мс/пост",
+    "note": "потолок качества — шум меток (согласие учителя с оператором ~86 %); тема только у publish; hold — честное «не знаю»"
+  },
+  "artifacts": {
+    "model_card": "MODEL_CARD.md",
+    "dataset_manifest": "dataset_manifest.json",
+    "weights": null,
+    "golden_test": null,
+    "install": null
+  },
+  "publication": {
+    "weights": "not published",
+    "raw_data": "never",
+    "canary": "pending"
+  },
+  "created_at": "2027-01-02",
+  "updated_at": "2027-01-02"
+}
