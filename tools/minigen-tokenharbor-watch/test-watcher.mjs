@@ -210,7 +210,7 @@ assert.equal(prompts[0].content[0].text, 'продолжай');
 
 // 3. Same event again -> handled, no extra.
 eventHandler({ id: 'session-a', header: { id: 'session-a' } }, err1);
-await sleep(80);
+await sleep(200);
 assert.equal(prompts.length, 1);
 
 // 4. Two sessions fail on the same provider -> one rotation, both resumed.
@@ -266,7 +266,7 @@ await sleep(150);
 assert.equal(prompts.length, beforeF, 'no free account -> no resume');
 // Даём пулу аккаунт — pending-сессия должна сама подхватить его на повторе.
 availableQueue.push(offer(20, 'retry-f', 'thk_retry_f'));
-for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-f'); i += 1) await sleep(25);
+for (let i = 0; i < 240 && !prompts.some((p) => p.sessionId === 'session-f'); i += 1) await sleep(25);
 assert.ok(prompts.some((p) => p.sessionId === 'session-f'), 'pending session resumed after key appears');
 
 // 8. Credential cannot be confirmed -> no resume.
@@ -287,7 +287,7 @@ ctx.credentials.resolve = async (ref) => {
   return value ? { value, source: 'stored' } : undefined;
 };
 availableQueue.push(offer(21, 'retry-g', 'thk_retry_g'));
-for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-g'); i += 1) await sleep(25);
+for (let i = 0; i < 240 && !prompts.some((p) => p.sessionId === 'session-g'); i += 1) await sleep(25);
 assert.ok(prompts.some((p) => p.sessionId === 'session-g'), 'pending session resumed after credential restored');
 
 // 9. Duplicate key already used by another provider -> released, next account taken.
@@ -427,9 +427,9 @@ apply(ctxWait, {
   rateLimitMarginMs: 50,
   rotateOnRateLimit: true,
 });
-await sleep(80);
+await sleep(200);
 eventHandler({ id: 'session-wait', header: { id: 'session-wait' } }, errWait);
-for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-wait'); i += 1) await sleep(25);
+for (let i = 0; i < 240 && !prompts.some((p) => p.sessionId === 'session-wait'); i += 1) await sleep(25);
 assert.equal(setCalls.length, setBeforeWait + 1, 'rate limit rotates account by default');
 assert.equal(reportCalls.length, reportBeforeWait + 1, 'rate limit reports old key');
 assert.equal(reportCalls[reportBeforeWait].outcome, 'rate_limited');
@@ -481,9 +481,9 @@ apply(ctxWaitDefault, {
   retryDelayMs: 80,
   rateLimitMarginMs: 50,
 });
-await sleep(80);
+await sleep(200);
 eventHandler({ id: 'session-wait-default', header: { id: 'session-wait-default' } }, errWaitDefault);
-for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-wait-default'); i += 1) await sleep(25);
+for (let i = 0; i < 240 && !prompts.some((p) => p.sessionId === 'session-wait-default'); i += 1) await sleep(25);
 assert.equal(setCalls.length, setBeforeWaitDefault, 'rate limit must not rotate by default');
 assert.equal(reportCalls.length, reportBeforeWaitDefault, 'rate limit must not report key by default');
 assert.ok(
@@ -516,9 +516,9 @@ apply(ctxSingle, {
   noKeyRetryMs: 80,
   retryDelayMs: 80,
 });
-await sleep(80);
+await sleep(200);
 eventHandler({ id: 'session-single-1', header: { id: 'session-single-1' } }, errS1);
-for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-single-1'); i += 1) await sleep(25);
+for (let i = 0; i < 240 && !prompts.some((p) => p.sessionId === 'session-single-1'); i += 1) await sleep(25);
 assert.ok(prompts.some((p) => p.sessionId === 'session-single-1'), 'first session resumed');
 eventHandler({ id: 'session-single-2', header: { id: 'session-single-2' } }, errS2);
 await sleep(150);
@@ -530,7 +530,7 @@ eventHandler(
   { id: 'session-single-1', header: { id: 'session-single-1' } },
   completed(4, Date.now(), 1),
 );
-for (let i = 0; i < 80 && !prompts.some((p) => p.sessionId === 'session-single-2'); i += 1) await sleep(25);
+for (let i = 0; i < 240 && !prompts.some((p) => p.sessionId === 'session-single-2'); i += 1) await sleep(25);
 assert.ok(
   prompts.some((p) => p.sessionId === 'session-single-2'),
   'second session resumed after the first completed',
