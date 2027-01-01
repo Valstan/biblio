@@ -1,0 +1,30 @@
+{"id": "q01", "question": "Что решили на совете по семейству «Зерно» 01.01.2027?", "expected": [{"path": "docs/council/2027-01-01-zerno-family/99-verdict.md", "line": 9}]}
+{"id": "q02", "question": "Где живёт код Зерно-Мозга и что он делает?", "expected": [{"path": "docs/plans/brain-librarian-mcp.md", "line": 18}, {"path": "docs/council/2027-01-01-zerno-family/99-verdict.md", "line": 17}]}
+{"id": "q03", "question": "Что известно про «Зерно ДС»?", "expected": [{"path": "docs/council/2027-01-01-zerno-family/00-brief.md", "line": 26}, {"path": "docs/council/2027-01-01-zerno-family/99-verdict.md", "line": 92}, {"path": "docs/SESSION_HANDOFF.md", "line": 14}]}
+{"id": "q04", "question": "Кто из проектов использует TokenHarbor?", "expected": [{"path": "cross-project-ideas/reference/R61.md", "line": 24}, {"path": "cross-project-ideas/ideas/488-quota-window-and-occupancy-are-two-clocks-of-a-key-pool.md", "line": 43}, {"path": "cross-project-ideas/ideas/488-quota-window-and-occupancy-are-two-clocks-of-a-key-pool.md", "line": 44}]}
+{"id": "q05", "question": "Как устроено окно квоты TokenHarbor?", "expected": [{"path": "cross-project-ideas/reference/R61.md", "line": 9}, {"path": "cross-project-ideas/ideas/488-quota-window-and-occupancy-are-two-clocks-of-a-key-pool.md", "line": 12}]}
+{"id": "q06", "question": "Что за формат zernosp/1 и что внутри модели?", "expected": [{"path": "cross-project-ideas/reference/R62.md", "line": 9}]}
+{"id": "q07", "question": "Какие замеры у ZernoSP на 31.12.2026?", "expected": [{"path": "cross-project-ideas/reference/R62.md", "line": 15}]}
+{"id": "q08", "question": "Какие новые грабли нашлись у ЗЕРНО 31.12?", "expected": [{"path": "cross-project-ideas/reference/R62.md", "line": 19}, {"path": "cross-project-ideas/GOTCHAS.md", "line": 853}]}
+{"id": "q09", "question": "Почему нельзя писать в чужой репозиторий напрямую?", "expected": [{"path": "AGENTS.md", "line": 93}, {"path": "adr/0014-write-to-a-foreign-repo-on-request-remotely.md", "line": 1}, {"path": "adr/0007-direct-tactical-reads-curated-knowledge.md", "line": 50}]}
+{"id": "q10", "question": "Что значит «одно намерение = одна запись»?", "expected": [{"path": "adr/0014-write-to-a-foreign-repo-on-request-remotely.md", "line": 16}]}
+{"id": "q11", "question": "Что решили по единому списку тем Сарафана (D-282)?", "expected": [{"path": "docs/DECISIONS.md", "line": 9}]}
+{"id": "q12", "question": "Что такое трек B Матрицы РМЗ (D-281)?", "expected": [{"path": "docs/DECISIONS.md", "line": 10}, {"path": "docs/SESSION_HANDOFF.md", "line": 24}, {"path": "projects/MatricaRMZ.md", "line": 41}]}
+{"id": "q13", "question": "Что с PR #361 Интера?", "expected": [{"path": "projects/trener.md", "line": 24}, {"path": "docs/SESSION_HANDOFF.md", "line": 25}]}
+{"id": "q14", "question": "Какой потолок одновременных агентов на машине?", "expected": [{"path": "docs/POSTULATES.md", "line": 95}]}
+{"id": "q15", "question": "Что такое «необратимый хвост вне рабочего дерева»?", "expected": [{"path": "docs/POSTULATES.md", "line": 87}]}
+{"id": "q16", "question": "Что такое ночная смена?", "expected": [{"path": "AGENTS.md", "line": 48}, {"path": "docs/NIGHT_MODE.md", "line": 1}]}
+{"id": "q17", "question": "Какой WORKSPACE_ROOT у PC79?", "expected": [{"path": "docs/machines/PC79.md", "line": 12}]}
+{"id": "q18", "question": "Где живёт дом утилит (D-048)?", "expected": [{"path": "AGENTS.md", "line": 113}, {"path": "projects/biblio.md", "line": 26}, {"path": "tools/README.md", "line": 3}]}
+{"id": "q19", "question": "Как устроен почтовый канал brain и проектов?", "expected": [{"path": "adr/0001-brain-projects-mailboxes.md", "line": 12}, {"path": "adr/0001-brain-projects-mailboxes.md", "line": 24}]}
+{"id": "q20", "question": "Что такое TICKLER и как он читается?", "expected": [{"path": "docs/TICKLER.md", "line": 3}]}
+{"id": "q21", "question": "Почему мандат D-190 у Казанской ждёт клика владельца?", "expected": [{"path": "docs/TICKLER.md", "line": 19}]}
+{"id": "q22", "question": "Что решили по VK-ключам Сарафана за Q4?", "expected": [{"path": "docs/TICKLER.md", "line": 10}, {"path": "projects/setka.md", "line": 37}, {"path": "docs/map/owner.md", "line": 10}]}
+{"id": "q23", "question": "Какая машина выбрана для продолжения Зерна?", "expected": [{"path": "docs/DECISIONS.md", "line": 6}, {"path": "docs/council/2027-01-01-zerno-family/99-verdict.md", "line": 89}]}
+{"id": "q24", "question": "Когда следующий квартальный самоосмотр Гоньбы?", "expected": [{"path": "projects/GONBA.md", "line": 66}]}
+{"id": "q25", "question": "Что такое PR-only flow и какие гейты перед мержем?", "expected": [{"path": "AGENTS.md", "line": 96}, {"path": "adr/0002-pr-only-flow-no-direct-push.md", "line": 26}]}
+{"id": "q26", "question": "Что решили по потолку живых агентов (D-272)?", "expected": [{"path": "docs/DECISIONS.md", "line": 21}]}
+{"id": "q27", "question": "Что известно про ZernoR и его метрику?", "expected": [{"path": "cross-project-ideas/reference/R62.md", "line": 5}, {"path": "docs/council/2027-01-01-zerno-family/99-verdict.md", "line": 35}]}
+{"id": "q28", "question": "Какие три слоя предложены по Зерну?", "expected": [{"path": "docs/council/2027-01-01-zerno-family/00-brief.md", "line": 49}, {"path": "docs/council/2027-01-01-zerno-family/99-verdict.md", "line": 11}]}
+{"id": "q29", "question": "Почему устаревший постулат не удаляют?", "expected": [{"path": "docs/POSTULATES.md", "line": 46}]}
+{"id": "q30", "question": "Где и как искать по индексам памяти Мозга?", "expected": [{"path": "adr/0013-memory-layout-index-plus-chunk-files.md", "line": 42}, {"path": "AGENTS.md", "line": 29}]}
