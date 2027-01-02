@@ -48,7 +48,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Зависимости Python
-        run: pip install pyyaml
+        run: pip install pyyaml numpy
       - name: Приёмка панели «МиниГен» (архив)
         run: python3 tools/minimax-project-areas/archive/check_panel.py --source-only
       - name: Приёмка переключения серверов Happ

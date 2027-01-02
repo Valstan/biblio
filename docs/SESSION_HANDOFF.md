@@ -1,6 +1,38 @@
 # SESSION_HANDOFF — biblio
 
-Updated: 2027-01-02 (Зерно: веса ZernoSP опубликованы в Release zernosp-1.0.0, MCP zerno подключён в DSH и проверен в MiniMax Code; ветка feat/zerno-publish-weights)
+Updated: 2027-01-02 (Зерно-Мозг: эмбеддинги e5-small и гибридный поиск; ветка feat/zerno-embeddings)
+
+## Зерно-Мозг: эмбеддинги e5-small и гибридный поиск (02.01.2027)
+
+### Статус
+
+**Сделано в ветке `feat/zerno-embeddings`.** Добавлен опциональный слой эмбеддингов: `multilingual-e5-small` (MIT, int8 ONNX ~113 МБ) + sidecar-кэш векторов `index.vectors.sqlite` (55 328 уникальных чанков, ~118 МБ); режимы `auto|fts|hybrid|semantic`; `auto` использует hybrid при полном кэше векторов, иначе FTS. Замер на gold (30 вопросов): FTS 96,7 / 76,7 / 66,7 / 43,3 (путь любой/первый, строка любой/первый), hybrid 96,7 / **80,0** / 70,0 / 50,0; semantic 66,7 / 53,3 / 46,7 / 33,3. Строгий путь 80,0 % — планка 0,8 достигнута; строгая строка 50 %. Ссылки на строки gold обновлены после правок документов Мозга (PR #1199).
+
+### Что сделано
+
+- `tools/zerno-mozg/zerno_embed.py` — модель, загрузка/проверка sha256, ONNX-инференс, sidecar-векторы, semantic/hybrid; `models.json` — ревизия/URL/размеры/sha256, `requirements-embeddings.txt`.
+- `zerno_mozg.py`: схема индекса 4 (`text_sha256` у чанков), режимы `auto|fts|hybrid|semantic`, в футере `mode=...`; `zerno_mcp.py`/`zerno_cli.py` — параметр `mode`; `zerno_cli.py embed` — сборка векторов; `eval_gold.py --mode`.
+- `hybrid`: FTS top-20 + RRF с semantic-рангом (boost 0.3), для пересечения путей — семантически лучший чанк; настраивается env `ZERNO_MOZG_HYBRID_*`.
+- Тесты: `test_zerno_mozg.py` — манифест модели, fake-embedder semantic/hybrid/auto/scope, MCP `mode=fts`; CI `tools-gate` ставит `numpy`.
+
+### Проверено
+
+- `python tools/zerno-mozg/test_zerno_mozg.py` — ALL OK.
+- `python tools/zerno-mozg/eval_gold.py --no-baseline --mode fts|semantic|hybrid|auto` — цифры выше.
+- `zerno_cli.py embed --json`: 64 497 чанков, 55 328 уникальных, 0 missing; vector cache 118 259 712 Б.
+- `python tools/minimax-project-areas/test_brain_system.py` — PASS.
+- DSH: MCP-процесс перезапущен (cwd в профиле — workspace); `mcp__zerno__zerno_search` вернул `mode=hybrid`.
+
+### Следующий шаг
+
+- Строгая строка 50 %: кандидат — реранкер по top-20 или настройка чанков; решать после пилота.
+- Векторный кэш 118 МБ: при необходимости сжать до int8/float16; сейчас float32.
+
+### Открытые вопросы
+
+- Нужен ли реранкер поверх гибрида для строгой строки (50 %) или достаточно текущего.
+- Какие ещё харнессы проверить живыми после обновления `zerno_mcp.py`.
+- Сжимать ли векторный кэш до int8/float16 (сейчас float32, 118 МБ).
 
 ## Зерно: веса ZernoSP опубликованы, MCP подключён (02.01.2027)
 
@@ -28,14 +60,14 @@ Updated: 2027-01-02 (Зерно: веса ZernoSP опубликованы в Re
 
 ### Следующий шаг
 
-- Эмбеддинги/реранкер: строгий recall 73,3 % < 0,8; модель e5-small ~113 МБ int8; владелец не против включать, если нужно — реализация не начата.
+- Эмбеддинги/реранкер: реализовано в разделе «Зерно-Мозг: эмбеддинги e5-small и гибридный поиск»; реранкер для строгой строки — открытый вопрос.
 - Другие харнессы на машинах: `mcp_setup.py --harness <...> --write`; проверить Claude Code/Cursor/Codex/OpenCode/Gemini CLI на реальных проектах.
 - `golden_test`/`install` в пакет; пакеты остальных сетей — по мере надобности.
 
 ### Открытые вопросы
 
 - Подключать ли MCP в профили других машин автоматически или по команде владельца.
-- Нужен ли реранкер поверх эмбеддингов или сначала только гибридный поиск.
+- Нужен ли реранкер поверх гибрида для строгой строки (50 %) или достаточно текущего.
 
 ## Зерно: сухой пакет ZernoSP и реестр моделей (02.01.2027)
 

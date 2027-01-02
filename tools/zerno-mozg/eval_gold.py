@@ -84,6 +84,7 @@ def main(argv=None) -> int:
     parser.add_argument("--repos", default=None)
     parser.add_argument("--k", type=int, default=5)
     parser.add_argument("--no-baseline", action="store_true")
+    parser.add_argument("--mode", choices=["auto", "fts", "hybrid", "semantic"], default="auto")
     parser.add_argument("--out", default=None)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -95,7 +96,7 @@ def main(argv=None) -> int:
     rows = []
     for item in gold:
         res = zm.search(item["question"], k=args.k, index_path=args.index,
-                        workspace=str(workspace), repos_spec=args.repos)
+                        workspace=str(workspace), repos_spec=args.repos, mode=args.mode)
         text = zm.format_result(res)
         paths = [hit["path"] for hit in res.get("hits", [])]
         path_hit = any(exp["path"] in paths for exp in item["expected"])
@@ -139,6 +140,8 @@ def main(argv=None) -> int:
         return values[idx]
     summary = {
         "questions": n,
+        "mode": args.mode,
+        "modes": sorted({r.get("mode") for r in rows if r.get("mode")}),
         "recall_path_at_5": rate("path_hit"),
         "recall_line_at_5": rate("line_hit"),
         "recall_primary_path_at_5": rate("primary_path_hit"),
