@@ -36,15 +36,16 @@ def main() -> int:
         print("1) dry ZernoSP package and registry verify")
         res = zv.verify_package(dry)
         check(res["ok"], "dry package is valid: %s" % res["errors"])
-        check(any("dry-run" in w for w in res["warnings"]), "dry-run warning is present")
+        check(any("published" in w for w in res["warnings"]), "published-weights warning is present")
         reg = zv.verify_registry(HERE / "registry.json")
         check(reg["ok"], "registry is valid: %s" % reg["errors"])
 
         print("2) dry manifest keeps weights private and raw data out")
         manifest = json.loads((dry / "manifest.json").read_text(encoding="utf-8"))
         dataset = json.loads((dry / "dataset_manifest.json").read_text(encoding="utf-8"))
-        check(manifest["package_status"] == "dry-run", "package_status is dry-run")
-        check(manifest["weights"]["published"] is False, "weights are not published")
+        check(manifest["package_status"] == "published", "package_status is published")
+        check(manifest["weights"]["published"] is True, "weights are published")
+        check(manifest["weights"].get("url", "").startswith("https://github.com/Valstan/biblio/releases/"), "weights have a public release URL")
         check(manifest["publication"]["raw_data"] == "never", "raw data is never published")
         check(dataset["raw_data_included"] is False, "dataset manifest has no raw data")
         check(manifest["id"] == "zernosp" and manifest["version"] == "1.0.0", "id/version are ZernoSP 1.0.0")
@@ -99,7 +100,7 @@ def main() -> int:
         res = zv.verify_package(good, wrong)
         check(not res["ok"], "wrong weights fail")
         res = zv.verify_package(good)
-        check(res["ok"], "dry package still passes without weights")
+        check(res["ok"], "published package still passes without local weights (warning only)")
 
         print("6) package files have no host-specific absolute paths")
         for path in dry.rglob("*"):
@@ -116,6 +117,9 @@ def main() -> int:
         )
         check(proc.returncode == 0, "CLI exit 0: %s" % (proc.stdout + proc.stderr)[-200:])
         check("package: OK" in proc.stdout and "registry: OK" in proc.stdout, "CLI says OK")
+        reg = json.loads((HERE / "registry.json").read_text(encoding="utf-8"))
+        z = next(m for m in reg["models"] if m["id"] == "zernosp")
+        check(z["weights_published"] is True, "registry marks ZernoSP weights published")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if failures:

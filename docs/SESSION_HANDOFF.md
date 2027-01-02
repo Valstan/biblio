@@ -1,6 +1,41 @@
 # SESSION_HANDOFF — biblio
 
-Updated: 2027-01-02 (Зерно: сухой пакет ZernoSP и реестр моделей в zerno/; веса не опубликованы; ветка feat/zerno-dry-package)
+Updated: 2027-01-02 (Зерно: веса ZernoSP опубликованы в Release zernosp-1.0.0, MCP zerno подключён в DSH и проверен в MiniMax Code; ветка feat/zerno-publish-weights)
+
+## Зерно: веса ZernoSP опубликованы, MCP подключён (02.01.2027)
+
+### Статус
+
+**Сделано.** Веса ZernoSP 1.0.0 опубликованы в GitHub Release `zernosp-1.0.0` (asset `model.zrn`, sha256 совпал со снимком 01.01.2027); `biblio/zerno` переведён в `published` (manifest, registry, WEIGHTS, verify, тесты). Зерно-Мозг MCP подключён в профиль DSH: сервер `zerno`, инструмент `mcp__zerno__zerno_search`. Добавлен `tools/zerno-mozg/mcp_setup.py` для DSH, MiniMax Code, Claude Code, Cursor, Codex, OpenCode и Gemini CLI.
+
+### Что сделано
+
+- Release `zernosp-1.0.0`: `model.zrn`, 30 982 471 Б, sha256 `afe144b8…dc7b` (публичный, сырой корпус не входит).
+- Canary отдельно не проводился: владелец 02.01.2027 разрешил открытую публикацию, т.к. опасно ценных данных нет; проверены JSON-шапка, размер и sha256.
+- `zerno/packages/zernosp/1.0.0/manifest.json`: `package_status: published`, `weights.published: true`, `url`/`release_tag`; `registry.json` — `weights_published: true`.
+- `zerno/verify.py`: для опубликованных весов без локального файла — предупреждение (sha256 не сверен), с `--weights` — проверка размера/sha256; тесты обновлены.
+- `tools/zerno-mozg/mcp_setup.py`: `--harness dsh|minimax|claude|cursor|codex|opencode|gemini`; без `--write` печатает, с `--write` пишет/мержит конфиг (DSH — insert `mcp-server-zerno` в `cordis.patch.yml`).
+- DSH профиль desktop: `mcp-server-zerno` добавлен в `cordis.patch.yml` (бэкап `cordis.patch.yml.bak-zerno-20270102`), сервер поднялся без рестарта.
+
+### Проверено
+
+- `gh release view zernosp-1.0.0` — asset `model.zrn`, 30 982 471 Б, digest sha256 совпал.
+- `python zerno/verify.py zerno/packages/zernosp/1.0.0 --registry zerno/registry.json` — package OK (published warning), registry OK.
+- `python zerno/test_zerno_package.py` — ALL OK; `python tools/zerno-mozg/test_zerno_mozg.py` — ALL OK.
+- DSH: `mcp__zerno__zerno_search` вернул `path:line` и свежесть индекса (brain_matrica@d9d6c759, fresh).
+- MiniMax Code: `mcp_setup.py --harness minimax` создал `.mcp.json` во временном проекте; `mcode exec` увидел `zerno_search` и вернул цитаты.
+- `python tools/minimax-project-areas/test_brain_system.py` — проверено после правки передачи смены.
+
+### Следующий шаг
+
+- Эмбеддинги/реранкер: строгий recall 73,3 % < 0,8; модель e5-small ~113 МБ int8; владелец не против включать, если нужно — реализация не начата.
+- Другие харнессы на машинах: `mcp_setup.py --harness <...> --write`; проверить Claude Code/Cursor/Codex/OpenCode/Gemini CLI на реальных проектах.
+- `golden_test`/`install` в пакет; пакеты остальных сетей — по мере надобности.
+
+### Открытые вопросы
+
+- Подключать ли MCP в профили других машин автоматически или по команде владельца.
+- Нужен ли реранкер поверх эмбеддингов или сначала только гибридный поиск.
 
 ## Зерно: сухой пакет ZernoSP и реестр моделей (02.01.2027)
 

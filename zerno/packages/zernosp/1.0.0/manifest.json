@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "package_status": "dry-run",
+  "package_status": "published",
   "id": "zernosp",
   "name": "ZernoSP",
   "version": "1.0.0",
@@ -34,9 +34,11 @@
     "bytes": 30982471,
     "sha256": "afe144b8b08dbdf44bcaf4ed68145495f2693f17e668154ae3dc3b7a14b9dc7b",
     "snapshot_at": "2027-01-01",
-    "published": false,
-    "storage": "не опубликованы: экспорт только с боевой машины Сарафана; публикация — Release asset после canary и решения владельца",
-    "note": "живая модель обновляется онлайн-хуком и недельным переобучением — sha256 справочный"
+    "published": true,
+    "storage": "GitHub Release asset",
+    "note": "живая модель обновляется онлайн-хуком и недельным переобучением — sha256 справочный",
+    "release_tag": "zernosp-1.0.0",
+    "url": "https://github.com/Valstan/biblio/releases/download/zernosp-1.0.0/model.zrn"
   },
   "runtime": {
     "python": "3.12",
@@ -64,9 +66,11 @@
     "install": null
   },
   "publication": {
-    "weights": "not published",
+    "weights": "published",
     "raw_data": "never",
-    "canary": "pending"
+    "canary": "waived_by_owner",
+    "owner_decision": "2027-01-02",
+    "note": "решение владельца 02.01.2027: опасно ценных данных нет, открытая публикация разрешена; отдельный canary не проводился — проверены JSON-шапка, размер и sha256"
   },
   "created_at": "2027-01-02",
   "updated_at": "2027-01-02"
