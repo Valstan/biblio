@@ -4,10 +4,12 @@
 
 MVP of the council verdict 2027-01-01: the index is a local cache, git is the
 truth; one tool zerno_search returns path:line, a verbatim quote and freshness.
-No write path, no LLM, no embeddings until recall@5 says otherwise.
+No write path, no LLM. Optional e5-small embeddings live in a sidecar cache
+and are used when mode=auto/hybrid/semantic.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -18,8 +20,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-TOOL_VERSION = "0.1.0"
-SCHEMA_VERSION = 3
+TOOL_VERSION = "0.2.0"
+SCHEMA_VERSION = 4
 DEFAULT_K = 5
 MAX_K = 5
 QUOTE_MAX = 360
@@ -322,7 +324,7 @@ def build_index(repos: dict, index_path, workspace=None) -> dict:
             "CREATE TABLE chunks ("
             "id INTEGER PRIMARY KEY, repo TEXT NOT NULL, path TEXT NOT NULL, "
             "line_start INTEGER NOT NULL, line_end INTEGER NOT NULL, text TEXT NOT NULL, "
-            "title_stems TEXT NOT NULL)"
+            "title_stems TEXT NOT NULL, text_sha256 TEXT NOT NULL)"
         )
         conn.execute(
             "CREATE VIRTUAL TABLE chunks_fts USING fts5("
@@ -343,10 +345,11 @@ def build_index(repos: dict, index_path, workspace=None) -> dict:
                     body_stems = stems_of(ctext)
                     if not body_stems:
                         continue
+                    text_sha256 = hashlib.sha256(ctext.encode("utf-8")).hexdigest()
                     cur = conn.execute(
-                        "INSERT INTO chunks(repo, path, line_start, line_end, text, title_stems) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        (name, rel, line_start, line_end, ctext, title_stems),
+                        "INSERT INTO chunks(repo, path, line_start, line_end, text, title_stems, text_sha256) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (name, rel, line_start, line_end, ctext, title_stems, text_sha256),
                     )
                     conn.execute(
                         "INSERT INTO chunks_fts(rowid, stems) VALUES (?, ?)",
@@ -607,7 +610,8 @@ def _index_block(status: dict) -> dict:
 
 
 def search(query: str, k: int = DEFAULT_K, scope=None, index_path=None,
-           workspace=None, repos_spec=None, fallback: bool = True) -> dict:
+           workspace=None, repos_spec=None, fallback: bool = True,
+           mode: str = "auto", embedder=None) -> dict:
     t0 = time.perf_counter()
     index_path = resolve_index_path(index_path)
     repos = resolve_repos(workspace, repos_spec, index_path)
@@ -630,26 +634,59 @@ def search(query: str, k: int = DEFAULT_K, scope=None, index_path=None,
             "terms": [], "mode": "none",
             "index": _index_block(index_status(index_path, repos)),
         }
+    requested_mode = (mode or "auto").lower()
+    mode_error = ""
+    if requested_mode not in ("auto", "fts", "semantic", "hybrid"):
+        mode_error = "неизвестный режим поиска: %s; используется auto" % requested_mode
+        requested_mode = "auto"
     status = ensure_index(repos, index_path, rebuild=True, workspace=workspace)
     hits = []
-    mode = "index"
+    result_mode = "index"
     error = status.get("error") or ""
-    if status.get("exists") and not status.get("schema_bad"):
+    if mode_error:
+        error = (error + "; " if error else "") + mode_error
+    semantic_attempted = False
+    if requested_mode != "fts":
         try:
-            hits = fts_search(index_path, terms, k, scope, repos)
-        except (sqlite3.Error, OSError) as exc:
-            error = str(exc)
+            import zerno_embed as ze
+            vpath = ze.resolve_vectors_path(index_path)
+            check_model = getattr(embedder, "model_id", None) if embedder is not None else None
+            require_complete = requested_mode == "auto"
+            if not ze.has_vectors(vpath, check_model, require_complete=require_complete):
+                raise ze.EmbeddingUnavailable("эмбеддинги не построены; запусти zerno_cli.py embed --download")
+            embedder_obj = embedder or ze.get_embedder(download=False)
+            if not ze.has_vectors(vpath, getattr(embedder_obj, "model_id", None), require_complete=require_complete):
+                raise ze.EmbeddingUnavailable("эмбеддинги для этой модели не построены")
+            semantic_attempted = True
+            if requested_mode == "semantic":
+                hits = ze.semantic_search(query, k, scope, repos, index_path, vpath, embedder_obj)
+                result_mode = "semantic"
+            else:
+                hits = ze.hybrid_search(query, k, scope, repos, index_path, vpath, embedder_obj)
+                result_mode = "hybrid"
+        except Exception as exc:
+            if requested_mode in ("semantic", "hybrid"):
+                error = (error + "; " if error else "") + "эмбеддинги недоступны: %s" % exc
+                result_mode = "fts-fallback"
+            else:
+                result_mode = "index"
+    if not semantic_attempted:
+        if status.get("exists") and not status.get("schema_bad"):
+            try:
+                hits = fts_search(index_path, terms, k, scope, repos)
+            except (sqlite3.Error, OSError) as exc:
+                error = (error + "; " if error else "") + str(exc)
     if fallback and not hits and (time.perf_counter() - t0) < FALLBACK_AFTER_S:
         try:
             hits = grep_fallback(repos, terms, k, scope)
             if hits:
-                mode = "grep-fallback"
+                result_mode = "grep-fallback"
         except (OSError, sqlite3.Error) as exc:
             error = (error + "; " if error else "") + str(exc)
     result = {
         "found": bool(hits),
         "hits": hits,
-        "mode": mode,
+        "mode": result_mode,
         "terms": terms,
         "query": query,
         "index": _index_block(status),
@@ -679,8 +716,8 @@ def format_result(result: dict) -> str:
         tail += "; STALE: %s" % (idx.get("stale_reason") or "устарел")
     else:
         tail += "; fresh"
-    if result.get("mode") == "grep-fallback":
-        tail += "; mode=grep-fallback"
+    if result.get("mode") not in (None, "index"):
+        tail += "; mode=%s" % result.get("mode")
     if result.get("error"):
         tail += "; error: %s" % result["error"]
     lines.append(tail)

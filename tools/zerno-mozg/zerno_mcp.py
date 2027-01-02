@@ -19,7 +19,8 @@ TOOL = {
     "description": (
         "Поиск по памяти Мозга и соседних git-репозиториев (read-only). "
         "Возвращает до 5 попаданий: path:line и дословную цитату; если ничего нет — "
-        "явно пишет НЕ НАЙДЕНО. В конце — свежесть индекса (repo@HEAD, время сборки, dirty)."
+        "явно пишет НЕ НАЙДЕНО. В конце — свежесть индекса (repo@HEAD, время сборки, dirty). "
+        "mode=auto/hybrid/semantic использует эмбеддинги, если они построены; иначе FTS."
     ),
     "inputSchema": {
         "type": "object",
@@ -27,6 +28,8 @@ TOOL = {
             "query": {"type": "string", "description": "Вопрос или ключевые слова по-русски/английски"},
             "k": {"type": "integer", "minimum": 1, "maximum": 5, "default": 5, "description": "Сколько попаданий (1–5)"},
             "scope": {"type": "string", "description": "Необязательно: имя репо или префикс пути"},
+            "mode": {"type": "string", "enum": ["auto", "fts", "hybrid", "semantic"], "default": "auto",
+                     "description": "auto: гибрид, если эмбеддинги построены, иначе FTS; fts — только слова; hybrid/semantic — с эмбеддингами"},
         },
         "required": ["query"],
     },
@@ -35,7 +38,7 @@ TOOL = {
 INSTRUCTIONS = (
     "Зерно-Мозг — read-only поиск по git-корпусу. Один вызов zerno_search на вопрос; "
     "цитаты дословные (path:line); при НЕ НАЙДЕНО — fallback на brain_find.py или grep. "
-    "Записи в память у инструмента нет."
+    "Записи в память у инструмента нет. По умолчанию mode=auto: гибрид, если векторы есть, иначе FTS."
 )
 
 
@@ -75,6 +78,7 @@ def handle_request(req: dict, options: dict):
                 args.get("query", ""),
                 k=args.get("k", zm.DEFAULT_K),
                 scope=args.get("scope"),
+                mode=args.get("mode", "auto"),
                 index_path=options.get("index"),
                 workspace=options.get("workspace"),
                 repos_spec=options.get("repos"),

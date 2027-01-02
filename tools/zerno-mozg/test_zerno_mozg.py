@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import zerno_mozg as zm
 import zerno_mcp
+import zerno_embed as ze
 import mcp_setup
 
 failures = []
@@ -74,6 +75,8 @@ def mcp_session(index_path: Path, repo: Path, workspace: Path) -> tuple:
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
             "name": "zerno_search", "arguments": {"query": "чужой репозиторий запись", "k": 5}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "zerno_search", "arguments": {"query": "TICKLER читается", "k": 2, "mode": "fts"}}},
         {"jsonrpc": "2.0", "id": 4, "method": "nope"},
     ]
     proc = subprocess.Popen(
@@ -159,7 +162,7 @@ def main() -> int:
         replies, code, err = mcp_session(index_path, repo, tmp)
         by_id = {r.get("id"): r for r in replies}
         check(code == 0, "MCP process exits cleanly: code=%s err=%s" % (code, err[:200]))
-        check(len(replies) == 4, "4 replies (notification has no reply): %s" % len(replies))
+        check(len(replies) == 5, "5 replies (notification has no reply): %s" % len(replies))
         check(by_id.get(1, {}).get("result", {}).get("protocolVersion") == "2026-07-28", "protocolVersion is echoed")
         tools = by_id.get(2, {}).get("result", {}).get("tools", [])
         check(len(tools) == 1 and tools[0].get("name") == "zerno_search", "one tool zerno_search")
@@ -168,6 +171,9 @@ def main() -> int:
         check(not call.get("isError"), "tools/call is not an error")
         check("docs/rule.md:3" in call_text, "MCP answer has path:line: %s" % call_text[:120])
         check("fresh" in call_text, "MCP answer carries freshness")
+        call5 = by_id.get(5, {}).get("result", {})
+        text5 = call5.get("content", [{}])[0].get("text", "")
+        check(not call5.get("isError") and "docs/tickler.md" in text5, "MCP mode=fts is accepted")
         check(by_id.get(4, {}).get("error", {}).get("code") == -32601, "unknown method is -32601")
 
         print("6) grep fallback")
@@ -204,6 +210,78 @@ def main() -> int:
         mcp_setup.merge_opencode(oc, sys.executable, str(tmp))
         oc_data = json.loads((oc / "opencode.json").read_text(encoding="utf-8"))
         check("zerno" in oc_data["mcp"] and oc_data["mcp"]["zerno"]["type"] == "local", "OpenCode local MCP entry")
+
+        print("9) embedding manifest and fake-embedder semantic/hybrid search")
+        manifest = ze.load_manifest()
+        check(manifest["id"] == "intfloat/multilingual-e5-small", "embedding manifest model id")
+        check(manifest["license"] == "MIT", "embedding manifest license")
+        check(all(len(item["sha256"]) == 64 and item["bytes"] > 0 for item in manifest["files"]),
+              "embedding manifest has hashes and sizes")
+        if ze.np is None:
+            print("   skip: numpy is not installed; fake embedding test skipped")
+        else:
+            np = ze.np
+            sem_repo = tmp / "sem_repo"
+            sem_repo.mkdir()
+            run_git(sem_repo, "init")
+            run_git(sem_repo, "config", "user.email", "test@example.invalid")
+            run_git(sem_repo, "config", "user.name", "Test")
+            (sem_repo / "docs").mkdir()
+            (sem_repo / "docs" / "fruit.md").write_text(
+                "# Фрукты\n\nЯблоко и груша — сочные фрукты.\n", encoding="utf-8")
+            (sem_repo / "docs" / "car.md").write_text(
+                "# Машины\n\nАвтомобиль и шины — техника. Двигатель и тормоза.\n", encoding="utf-8")
+            run_git(sem_repo, "add", ".")
+            run_git(sem_repo, "commit", "-m", "semantic corpus")
+            sem_index = tmp / "sem.sqlite"
+            sem_vectors = ze.resolve_vectors_path(sem_index)
+
+            class FakeEmbedder:
+                model_id = "fake-e5"
+                dim = 4
+                info = {"id": "fake-e5", "dim": 4}
+
+                def _vec(self, text):
+                    low = text.lower()
+                    if "фрукт" in low or "яблок" in low or "груш" in low:
+                        return [1.0, 0.0, 0.0, 0.0]
+                    if "машин" in low or "автомоб" in low or "шин" in low:
+                        return [0.0, 1.0, 0.0, 0.0]
+                    return [0.0, 0.0, 1.0, 0.0]
+
+                def embed_query(self, text):
+                    return np.asarray(self._vec(text), dtype=np.float32)
+
+                def embed_passages(self, texts, batch_size=2):
+                    return np.asarray([self._vec(t) for t in texts], dtype=np.float32)
+
+            fake = FakeEmbedder()
+            zm.build_index({"brain_matrica": sem_repo}, sem_index)
+            stats = ze.build_vectors(index_path=sem_index, workspace=str(tmp),
+                                     repos_spec="brain_matrica=" + str(sem_repo), embedder=fake)
+            check(stats["embedded"] >= 2, "fake vectors built: %s" % stats["embedded"])
+            check(ze.has_vectors(sem_vectors, "fake-e5"), "vector cache has fake-e5 rows")
+            res = zm.search("фрукты", k=2, index_path=sem_index, workspace=str(tmp),
+                            repos_spec="brain_matrica=" + str(sem_repo),
+                            mode="semantic", embedder=fake)
+            check(res["mode"] == "semantic", "semantic mode is reported")
+            check(res["found"] and res["hits"][0]["path"] == "docs/fruit.md",
+                  "semantic search finds fruit.md")
+            res = zm.search("автомобиль", k=2, index_path=sem_index, workspace=str(tmp),
+                            repos_spec="brain_matrica=" + str(sem_repo),
+                            mode="hybrid", embedder=fake)
+            check(res["mode"] == "hybrid", "hybrid mode is reported")
+            check(res["found"] and res["hits"][0]["path"] == "docs/car.md",
+                  "hybrid search finds car.md")
+            res = zm.search("фрукты", k=2, index_path=sem_index, workspace=str(tmp),
+                            repos_spec="brain_matrica=" + str(sem_repo),
+                            mode="auto", embedder=fake)
+            check(res["mode"] == "hybrid", "auto uses hybrid when vectors exist")
+            res = zm.search("фрукты", k=2, index_path=sem_index, workspace=str(tmp),
+                            repos_spec="brain_matrica=" + str(sem_repo),
+                            mode="semantic", embedder=fake, scope="docs")
+            check(res["found"] and all(h["path"].startswith("docs/") for h in res["hits"]),
+                  "semantic scope works")
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)
