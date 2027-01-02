@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import zerno_mozg as zm
 import zerno_mcp
+import mcp_setup
 
 failures = []
 
@@ -178,6 +179,31 @@ def main() -> int:
         res = zm.search("несусветная абракадабра", index_path=index_path,
                         workspace=str(tmp), repos_spec="brain_matrica=" + str(repo))
         check(zm.format_result(res).startswith("НЕ НАЙДЕНО"), "formatted NOT_FOUND starts with НЕ НАЙДЕНО")
+
+        print("8) portable MCP setup for harnesses")
+        dsh_file = tmp / "cordis.patch.yml"
+        dsh_file.write_text("- id: x\n  disabled: true\n", encoding="utf-8")
+        mcp_setup.patch_dsh(dsh_file, sys.executable, str(tmp))
+        mcp_setup.patch_dsh(dsh_file, sys.executable, str(tmp))
+        dsh_text = dsh_file.read_text(encoding="utf-8")
+        check(dsh_text.count("mcp-server-zerno") == 1, "DSH block is added once")
+        check("dsh-mcp-manager/server" in dsh_text, "DSH uses mcp-manager/server")
+        mjson = tmp / "project" / ".mcp.json"
+        mjson.parent.mkdir()
+        mjson.write_text('{"mcpServers": {"other": {"command": "x"}}}', encoding="utf-8")
+        mcp_setup.merge_json_mcp(mjson.parent, sys.executable, str(tmp))
+        data = json.loads(mjson.read_text(encoding="utf-8"))
+        check("other" in data["mcpServers"] and "zerno" in data["mcpServers"], "JSON MCP merge keeps existing servers")
+        check(data["mcpServers"]["zerno"]["env"]["ZERNO_MOZG_WORKSPACE"] == str(tmp), "JSON MCP passes workspace env")
+        codex = tmp / "codex"
+        mcp_setup.patch_codex(codex, sys.executable, str(tmp))
+        mcp_setup.patch_codex(codex, sys.executable, str(tmp))
+        codex_text = (codex / "config.toml").read_text(encoding="utf-8")
+        check(codex_text.count("[mcp_servers.zerno]") == 1, "Codex block is added once")
+        oc = tmp / "opencode"
+        mcp_setup.merge_opencode(oc, sys.executable, str(tmp))
+        oc_data = json.loads((oc / "opencode.json").read_text(encoding="utf-8"))
+        check("zerno" in oc_data["mcp"] and oc_data["mcp"]["zerno"]["type"] == "local", "OpenCode local MCP entry")
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)

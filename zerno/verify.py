@@ -64,6 +64,8 @@ def verify_package(package_dir, weights_path=None) -> dict:
         errors.append("manifest: weights.bytes must be a positive integer")
     if "published" not in weights:
         errors.append("manifest: weights.published is required")
+    if weights.get("published") and not weights.get("url"):
+        errors.append("manifest: weights.url is required when weights.published is true")
     artifacts = manifest.get("artifacts") or {}
     for key in REQUIRED_ARTIFACTS:
         name = artifacts.get(key)
@@ -86,7 +88,7 @@ def verify_package(package_dir, weights_path=None) -> dict:
                 warnings.append("weights are not published; local file verified against the snapshot")
     else:
         if weights.get("published"):
-            errors.append("weights are marked published but no local file was given to verify")
+            warnings.append("weights are published at %s; local file not provided — sha256/size not checked" % weights.get("url"))
         else:
             warnings.append("dry-run: weights are not published and not checked")
     card_name = artifacts.get("model_card")

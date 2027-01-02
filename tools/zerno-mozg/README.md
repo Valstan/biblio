@@ -17,20 +17,26 @@ python tools/zerno-mozg/zerno_cli.py serve      # MCP stdio
 - env `ZERNO_MOZG_WORKSPACE`, `ZERNO_MOZG_REPOS`, `ZERNO_MOZG_INDEX`, `ZERNO_MOZG_HOME`, `ZERNO_MOZG_CONFIG`;
 - `config.json` рядом с индексом: `{"repos": {"brain_matrica": "../brain_matrica"}}`.
 
-## MCP (DSH)
+## MCP — DSH, MiniMax Code и другие харнессы
 
-Один сервер, один инструмент. Пример записи для профиля DSH (путь к клону — свой, в публичный репозиторий не кладётся):
+MCP stdio — стандарт: сервер один, различается только место конфига. На машине с клонами `biblio` и `brain_matrica` рядом:
 
-```yaml
-- id: mcp-zerno-mozg
-  name: '@deepseek-ai/dsh-mcp-client'
-  config:
-    serverName: zerno
-    transport: stdio
-    command: python
-    args: ['-X', 'utf8', 'tools/zerno-mozg/zerno_mcp.py']
-    cwd: <путь к клону biblio>
+```bash
+python tools/zerno-mozg/mcp_setup.py --harness dsh --write          # профиль DSH: ~/.dsh/profiles/desktop
+python tools/zerno-mozg/mcp_setup.py --harness minimax --target <проект> --write  # <проект>/.mcp.json
 ```
+
+| Харнесс | Команда | Куда пишет |
+|---|---|---|
+| DSH | `--harness dsh --write` | `~/.dsh/profiles/desktop/cordis.patch.yml` (insert `mcp-server-zerno`) |
+| MiniMax Code | `--harness minimax --target <проект> --write` | `<проект>/.mcp.json` (проектный MCP из рабочей папки сессии) |
+| Claude Code | `--harness claude --target <проект> --write` | `<проект>/.mcp.json` |
+| Cursor | `--harness cursor --target <проект> --write` | `<проект>/.cursor/mcp.json` |
+| Codex | `--harness codex --write` | `~/.codex/config.toml` (`[mcp_servers.zerno]`) |
+| OpenCode | `--harness opencode --target <проект> --write` | `<проект>/opencode.json` |
+| Gemini CLI | `--harness gemini --write` | `~/.gemini/settings.json` |
+
+Без `--write` скрипт только печатает конфиг. Он сам берёт путь к Python и клонам; на другой машине достаточно клонов `biblio` + `brain_matrica` рядом и повторить команду. Сервер работает без `cwd` (workspace определяется от `zerno_mcp.py`), поэтому одна и та же запись годится для любого харнесса; `ZERNO_MOZG_WORKSPACE` можно переопределить. В DSH инструмент виден как `mcp__zerno__zerno_search`.
 
 `zerno_search(query, k=1..5, scope=repo|path-prefix)` → до 5 попаданий `path:line — цитата`, в конце строка `index: repo@HEAD; built ...; fresh|STALE|dirty`. Пусто — явное `НЕ НАЙДЕНО`. Индекс пересобирается при смене `HEAD`; если пересборка не удалась — старый индекс с пометкой `STALE`. При ошибке/пустом FTS-ответе — grep-fallback (`mode=grep-fallback`), аварийный путь остаётся `brain_find.py`/grep.
 
@@ -67,6 +73,7 @@ FTS5 (`unicode61`) + BM25; сверху небольшие веса: `99-verdict
 
 - `zerno_mozg.py` — ядро: чанки, индекс, FTS-поиск, свежесть, grep-fallback.
 - `zerno_mcp.py` — MCP stdio-сервер (JSON-RPC 2.0, один инструмент).
+- `mcp_setup.py` — конфиг MCP для DSH / MiniMax Code / Claude Code / Cursor / Codex / OpenCode / Gemini CLI.
 - `zerno_cli.py` — `build | search | status | serve`.
 - `eval_gold.py` — замер на золотом наборе и baseline.
 - `test_zerno_mozg.py` — приёмка (в гейте `tools-gate`).

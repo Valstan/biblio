@@ -17,9 +17,10 @@
       "format": "zernosp/1",
       "status": "prod",
       "package": "packages/zernosp/1.0.0",
-      "weights_published": false,
+      "weights_published": true,
       "model_bytes": 30982471,
-      "model_sha256": "afe144b8b08dbdf44bcaf4ed68145495f2693f17e668154ae3dc3b7a14b9dc7b"
+      "model_sha256": "afe144b8b08dbdf44bcaf4ed68145495f2693f17e668154ae3dc3b7a14b9dc7b",
+      "weights_url": "https://github.com/Valstan/biblio/releases/download/zernosp-1.0.0/model.zrn"
     },
     {
       "id": "zernodc",
